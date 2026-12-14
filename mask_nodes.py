@@ -175,7 +175,7 @@ def render_mask_preview_video(
                         m_c = F.interpolate(
                             m_c.unsqueeze(1), size=(h, w), mode="bilinear", align_corners=False
                         ).squeeze(1)
-                    alpha = m_c.clamp(0.0, 1.0).unsqueeze(-1) * 0.5
+                    alpha = m_c.clamp(0.0, 1.0).unsqueeze(-1)
                     chunk_t = vid_c * (1.0 - alpha) + color_t * alpha
                 else:
                     chunk_t = mask3[start:end].float()
