@@ -16,6 +16,7 @@ Optimized native SAM 3.1 text detector for image/video batches (`image/detection
 
 - **Shared ViT + pre-allocated 1-ch mask buffer:** Single ViT + detector FPN pass (skips tracker FPN), writes directly into a pre-allocated `[B, H, W]` buffer (no `torch.stack` spike), and skips ViT on padded tail frames via `active_frames`.
 - **Dynamic ViT resolution & striding:** `detect_size` (`672`, `840`, `1008`), `frame_stride` gap bridging, pruned segmentation head, and optional `presence_gating`.
+- **`megapixels`-invariant mask cache:** When fed by `LoadVideoFast` (`refine_iterations=0`), caches compact `bool` masks at `detect_size` keyed by source video + frame/detector/conditioning params (`_minimax_source_key`), so changing `LoadVideoFast` `megapixels` resizes the cached mask without re-running SAM 3.1.
 
 ### `LoadVideoFast` — *Load Video (Fast)*
 Fused `ffmpeg` load + rotation-aware resize + `17k + 5` tail-pad node (`video/minimax`) with `as_mask` 1-channel grayscale mode, VFR drift handling, `skip_first_frames` / `frame_load_cap`, and silence-padded audio extraction.
@@ -24,13 +25,21 @@ Fused `ffmpeg` load + rotation-aware resize + `17k + 5` tail-pad node (`video/mi
 Single-channel mask/image resize, `17k + 5` pad/trim, threshold, cross-kernel grow/erode, Gaussian blur, and invert into one `[padded, H, W]` float32 buffer (`mask/minimax`).
 
 ### `MaskVideoPreviewFast` — *Mask Video Preview (Fast)*
-Streams 16-frame GPU mask overlay previews (when `video` is connected) or raw B&W mask videos directly to `ffmpeg` (`h264`, BT.709 tags, `active_frames` trim) with native UI preview (`mask/minimax`).
+Streams 16-frame GPU opaque mask overlay previews (when `video` is connected) or raw B&W mask videos directly to `ffmpeg` (`h264`, BT.709 tags, `active_frames` trim) with native UI preview (`mask/minimax`).
 
 ### `MiniMaxH3StreamDecodeSave` — *MiniMax H3 Stream Decode & Save*
 Streams Sol-VAE (`noncausal=True`) and stock MiniMax VAE (`noncausal=False`) 17-frame blocks directly to GPU masked composite and `ffmpeg` (`h265-10bit` `yuv420p10le` / `h264-8bit`), with BT.709 tags, `apad` audio muxing, and embedded + companion `.png` workflow metadata (`video/minimax`).
 
 ### `VideoCompareFilesFast` — *Compare Video Files (Fast)*
 Disk-to-disk `ffmpeg hstack` side-by-side comparison normalizing fps, resolution, rotation, and `skip_first_frames` with zero tensor RAM (`video/minimax`).
+
+## UI Preview Controls
+
+All four preview-capable nodes (`LoadVideoFast`, `MaskVideoPreviewFast`, `MiniMaxH3StreamDecodeSave`, `VideoCompareFilesFast`) load a lightweight frontend extension (`web/js/preview_toggle.js`) via `WEB_DIRECTORY = "./web"`:
+
+- **Hide / Show preview:** Right-click menu toggles and persists `node.properties.hidePreview`, hiding async-created DOM previews and shrinking node height.
+- **Resizable previews:** Caps preview `computeLayoutSize` min-height to `60 px` with `object-fit: contain` so you can drag-resize nodes freely.
+- **Layout placeholders:** Right-click **Show / Hide layout placeholder** (or **Show all / Clear all layout placeholders**) overlays a non-serialized `768×1344` (`1536×1344` for `VideoCompareFilesFast`) box for arranging workflows before running.
 
 ## Installation
 
