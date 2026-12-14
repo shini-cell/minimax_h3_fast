@@ -327,7 +327,7 @@ def compare_video_files(
     fc = (
         f"[0:v]fps={out_fps}{trim_part},scale={out_w}:{out_h}:flags=bicubic,setsar=1,setpts=PTS-STARTPTS[left];"
         f"[1:v]setsar=1,setpts=PTS-STARTPTS[right];"
-        f"[left][right]hstack=inputs=2{pad_even}[v]"
+        f"[left][right]hstack=inputs=2:shortest=1{pad_even}[v]"
     )
 
     cmd = [

@@ -217,6 +217,7 @@ def test_compare_video_files_mismatched_res_fps_and_rotation(rotated_mp4: Path, 
     assert (info2["width"], info2["height"]) == (128, 128)
     assert info2["has_audio"] is False
     assert info2["fps"] == pytest.approx(24.0, abs=0.5)
+    assert info2["duration"] == pytest.approx(0.5, abs=0.1)
 
 
 def test_video_compare_node_execute_temp_output(
