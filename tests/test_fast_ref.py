@@ -1,0 +1,566 @@
+"""Unit tests for MiniMaxH3ReferenceToVideoFast Option A >1MP inpaint, chunked GPU resize, and recording_clip."""
+
+from __future__ import annotations
+
+import math
+import sys
+from pathlib import Path
+from types import ModuleType, SimpleNamespace
+
+import pytest
+import torch
+import torch.nn as nn
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+
+def _ensure_pkg(name: str) -> ModuleType:
+    existing = sys.modules.get(name)
+    if existing is not None:
+        return existing
+    mod = ModuleType(name)
+    mod.__path__ = []
+    sys.modules.setdefault(name, mod)
+    if "." in name:
+        parent_name, attr = name.rsplit(".", 1)
+        parent = _ensure_pkg(parent_name)
+        if not hasattr(parent, attr):
+            setattr(parent, attr, mod)
+    return sys.modules[name]
+
+
+def _ensure_mod(name: str) -> ModuleType:
+    existing = sys.modules.get(name)
+    if existing is not None:
+        return existing
+    mod = ModuleType(name)
+    sys.modules.setdefault(name, mod)
+    if "." in name:
+        parent_name, attr = name.rsplit(".", 1)
+        parent = _ensure_pkg(parent_name)
+        if not hasattr(parent, attr):
+            setattr(parent, attr, mod)
+    return sys.modules[name]
+
+
+def _install_local_stubs() -> None:
+    """Install minimal stubs only if conftest.py has not already provided them."""
+    if "comfy_api.latest" not in sys.modules:
+        _ensure_pkg("comfy_api")
+        latest = _ensure_pkg("comfy_api.latest")
+        io_mod = _ensure_mod("comfy_api.latest.io")
+
+        class _IOItem:
+            def __init__(self, io_type: str, id: str | None = None, **kwargs):
+                self.io_type = io_type
+                self.id = id
+                for k, v in kwargs.items():
+                    setattr(self, k, v)
+
+        def _make_io(type_name: str, io_type: str):
+            class _Input(_IOItem):
+                def __init__(self, id: str, *args, **kwargs):
+                    if args and type_name == "Combo" and "options" not in kwargs:
+                        kwargs["options"] = args[0]
+                    super().__init__(io_type, id=id, **kwargs)
+
+            class _Output(_IOItem):
+                def __init__(self, id: str | None = None, *args, **kwargs):
+                    super().__init__(io_type, id=id, **kwargs)
+
+            return type(type_name, (), {"io_type": io_type, "Input": _Input, "Output": _Output})
+
+        class _TemplatePrefix:
+            def __init__(self, input, prefix: str, min: int = 1, max: int = 10):
+                self.input = input
+                self.prefix = prefix
+                self.min = min
+                self.max = max
+
+        Autogrow = _make_io("Autogrow", "COMFY_AUTOGROW_V3")
+        Autogrow.TemplatePrefix = _TemplatePrefix
+
+        class Schema:
+            def __init__(self, node_id, display_name=None, category="sd", inputs=None, outputs=None, **kwargs):
+                self.node_id = node_id
+                self.display_name = display_name
+                self.category = category
+                self.inputs = inputs or []
+                self.outputs = outputs or []
+                for k, v in kwargs.items():
+                    setattr(self, k, v)
+
+        class NodeOutput:
+            def __init__(self, *args, **kwargs):
+                self.args = args
+
+            def __getitem__(self, idx):
+                return self.args[idx]
+
+        class ComfyNode:
+            pass
+
+        io_mod.Schema = Schema
+        io_mod.NodeOutput = NodeOutput
+        io_mod.ComfyNode = ComfyNode
+        io_mod.Autogrow = Autogrow
+        for name, io_str in [
+            ("Clip", "CLIP"),
+            ("Vae", "VAE"),
+            ("String", "STRING"),
+            ("Int", "INT"),
+            ("Float", "FLOAT"),
+            ("Combo", "COMBO"),
+            ("Boolean", "BOOLEAN"),
+            ("Image", "IMAGE"),
+            ("Audio", "AUDIO"),
+            ("Conditioning", "CONDITIONING"),
+            ("Latent", "LATENT"),
+        ]:
+            setattr(io_mod, name, _make_io(name, io_str))
+        latest.io = io_mod
+        latest.ComfyExtension = type("ComfyExtension", (), {})
+
+    nodes_mod = _ensure_mod("nodes")
+    if not hasattr(nodes_mod, "MAX_RESOLUTION"):
+        nodes_mod.MAX_RESOLUTION = 16384
+
+    nh_mod = _ensure_mod("node_helpers")
+    if not hasattr(nh_mod, "conditioning_set_values"):
+        def _conditioning_set_values(cond, values):
+            out = []
+            for t in cond:
+                meta = t[1].copy()
+                meta.update(values)
+                out.append([t[0], meta])
+            return out
+
+        nh_mod.conditioning_set_values = _conditioning_set_values
+
+    _ensure_pkg("comfy")
+    for sub in (
+        "comfy.audio",
+        "comfy.model_management",
+        "comfy.model_prefetch",
+        "comfy.nested_tensor",
+        "comfy.ops",
+        "comfy.quant_ops",
+        "comfy.utils",
+    ):
+        _ensure_mod(sub)
+
+    _ensure_pkg("comfy.ldm")
+    _ensure_pkg("comfy.ldm.sam3")
+    det = _ensure_mod("comfy.ldm.sam3.detector")
+    if not hasattr(det, "box_cxcywh_to_xyxy"):
+        det.box_cxcywh_to_xyxy = lambda x: x
+    sam = _ensure_mod("comfy.ldm.sam3.sam")
+    if not hasattr(sam, "rope_2d"):
+        sam.rope_2d = lambda *a, **kw: None
+    if not hasattr(sys.modules["comfy.ops"], "cast_to_input"):
+        sys.modules["comfy.ops"].cast_to_input = lambda w, inp, non_blocking=False: w
+
+    _ensure_pkg("comfy.text_encoders")
+    llama = _ensure_mod("comfy.text_encoders.llama")
+    if not hasattr(llama, "apply_rope"):
+        llama.apply_rope = lambda q, k, pe: (q, k)
+    mm_te = _ensure_mod("comfy.text_encoders.minimax")
+    if not hasattr(mm_te, "QWEN_IMAGE_MEAN"):
+        mm_te.QWEN_IMAGE_MEAN = (0.5, 0.5, 0.5)
+    if not hasattr(mm_te, "QWEN_IMAGE_STD"):
+        mm_te.QWEN_IMAGE_STD = (0.5, 0.5, 0.5)
+    qvl = _ensure_mod("comfy.text_encoders.qwen_vl")
+    if not hasattr(qvl, "smart_resize"):
+        qvl.smart_resize = lambda h, w, **kw: (h, w)
+
+    _ensure_pkg("comfy_extras")
+    sam3 = _ensure_mod("comfy_extras.nodes_sam3")
+    if not hasattr(sam3, "_extract_text_prompts"):
+        sam3._extract_text_prompts = lambda *a, **kw: []
+    if not hasattr(sam3, "_refine_mask"):
+        sam3._refine_mask = lambda *a, **kw: None
+    mh3 = _ensure_mod("comfy_extras.nodes_minimax_h3")
+    for attr, val in {
+        "CANVAS_MULTIPLE": 32,
+        "FPS": 24,
+        "REF_IMAGE_SHORT_EDGE": 768,
+        "_empty_av_latent": lambda *a, **kw: None,
+        "_encode_ref_audio": lambda *a, **kw: (None, 0),
+        "_resize": lambda img, w, h, crop: img,
+        "adapt_canvas": lambda w, h: (w, h),
+    }.items():
+        if not hasattr(mh3, attr):
+            setattr(mh3, attr, val)
+
+
+_install_local_stubs()
+
+import comfy.model_management  # noqa: E402
+import comfy.ops  # noqa: E402
+import comfy.quant_ops  # noqa: E402
+import node_helpers  # noqa: E402
+import minimax_fast_ref  # noqa: E402
+from minimax_fast_ref import MiniMaxH3ReferenceToVideoFast, _FastClipProxy  # noqa: E402
+
+
+class _FakeNestedTensor:
+    def __init__(self, tensors):
+        self.tensors = tuple(tensors)
+        self.is_nested = True
+
+
+def _real_adapt_canvas(width: int, height: int) -> tuple[int, int]:
+    ratio = width / height
+    if ratio >= 1.0:
+        nom_w, nom_h = 768 * ratio, 768
+    else:
+        nom_w, nom_h = 768, 768 / ratio
+    max_pixels = 768 * 1344
+    if nom_w * nom_h > max_pixels:
+        s = math.sqrt(max_pixels / (nom_w * nom_h))
+        nom_w, nom_h = nom_w * s, nom_h * s
+    return (
+        max(32, round(nom_w / 32) * 32),
+        max(32, round(nom_h / 32) * 32),
+    )
+
+
+def _real_empty_av_latent(width: int, height: int, length: int):
+    frame_count = max(5, length)
+    while frame_count % 17 != 5:
+        frame_count += 1
+    latent_t = 2 if frame_count <= 5 else ((frame_count - 5) // 17) * 5 + 2
+    audio_t = round((frame_count / 24.0) * 40)
+    video = torch.zeros([1, 24, latent_t, height // 16, width // 16])
+    audio = torch.zeros([1, 32, 2, audio_t])
+    return {"samples": _FakeNestedTensor((video, audio))}, frame_count
+
+
+class _FakeMixedPrecisionOp(nn.Module):
+    def __init__(self, weight, quant_format="nvfp4"):
+        super().__init__()
+        self.weight = weight
+        self.quant_format = quant_format
+        self._full_precision_mm = True
+        self._disabled_formats = set()
+        self.comfy_force_cast_weights = True
+
+    def can_use_quantized_matmul(self, disabled):
+        return False
+
+
+class _FakeQuantizedTensor:
+    pass
+
+
+class _FakeVideoFSM:
+    comfy_has_chunked_io = True
+    clip_length = 17
+    token_drop = 3
+    vae_ratio = 16
+    tile_size = 256
+    tile_overlap_min = 64
+
+    def __init__(self):
+        self.normalize_calls = []
+
+    def _normalize_pixels(self, x):
+        self.normalize_calls.append(tuple(x.shape))
+        return x
+
+    def _encode_moments(self, x):
+        b, _, _, h, w = x.shape
+        return torch.zeros((b, 48, 5, h // 16, w // 16), dtype=torch.float32)
+
+    def _adaptive_encode(self, x):
+        return self._encode_moments(x)
+
+    def encode_temporal(self, x, device):
+        z_list = []
+        for i in range(math.ceil(x.shape[2] / self.clip_length)):
+            clip_x = x[:, :, i * self.clip_length:(i + 1) * self.clip_length, :, :].to(device)
+            if clip_x.shape[2] < self.clip_length:
+                pad_frames = clip_x[:, :, -1:].repeat(1, 1, self.clip_length - clip_x.shape[2], 1, 1)
+                clip_x = torch.cat([clip_x, pad_frames], dim=2)
+            z_list.append(self._adaptive_encode(self._normalize_pixels(clip_x)))
+        z = torch.cat(z_list, dim=2)
+        if self.token_drop > 0:
+            z = z[:, :, :-self.token_drop]
+        return z
+
+    def encode(self, x, device=None):
+        moments = self.encode_temporal(x, device or x.device)
+        return moments[:, :24]
+
+    def split_tiles(self, input_len):
+        return [0], [input_len], []
+
+
+class _FakeVAE:
+    def __init__(self):
+        self.first_stage_model = _FakeVideoFSM()
+        self.patcher = SimpleNamespace(model=self.first_stage_model)
+        self.device = torch.device("cpu")
+        self.output_device = torch.device("cpu")
+        self.vae_dtype = torch.float32
+        self.disable_offload = False
+        self.crop_input = True
+        self.output_channels = 3
+        self.encode_calls = []
+
+    def process_input(self, x):
+        return x * 2.0 - 1.0
+
+    def encode(self, pixel_samples):
+        self.encode_calls.append(tuple(pixel_samples.shape))
+        if self.crop_input:
+            h = (pixel_samples.shape[1] // 16) * 16
+            w = (pixel_samples.shape[2] // 16) * 16
+            pixel_samples = pixel_samples[:, :h, :w, :]
+        pixels = pixel_samples[..., :self.output_channels].movedim(-1, 1).movedim(1, 0).unsqueeze(0)
+        pixels_in = self.process_input(pixels).to(self.vae_dtype)
+        return self.first_stage_model.encode(pixels_in, device=self.device)
+
+
+class _FakeClip:
+    def __init__(self):
+        self.patcher = SimpleNamespace(load_device=torch.device("cpu"))
+        self.quant_layer = _FakeMixedPrecisionOp(_FakeQuantizedTensor(), quant_format="nvfp4")
+        self.observed_encode_flags = []
+
+        csm = nn.Module()
+        csm.quant_layer = self.quant_layer
+        csm.clip = "qwen3vl"
+        csm.qwen3vl = SimpleNamespace(transformer=SimpleNamespace(model=None))
+        self.cond_stage_model = csm
+        self.load_model_calls = 0
+
+    def clone(self):
+        cloned = _FakeClip.__new__(_FakeClip)
+        cloned.patcher = SimpleNamespace(load_device=self.patcher.load_device)
+        cloned.quant_layer = self.quant_layer
+        cloned.observed_encode_flags = self.observed_encode_flags
+        cloned.cond_stage_model = self.cond_stage_model
+        cloned.load_model_calls = 0
+        return cloned
+
+    def load_model(self, tokens={}):
+        self.load_model_calls += 1
+        # Simulate ComfyUI CLIP resetting comfy_force_cast_weights on reload.
+        self.quant_layer.comfy_force_cast_weights = True
+        return self.patcher
+
+    def tokenize(self, prompt, minimax_ref_items=None, **kwargs):
+        return {"prompt": prompt, "items": list(minimax_ref_items or [])}
+
+    def encode_from_tokens_scheduled(self, tokens, *args, **kwargs):
+        self.load_model(tokens)
+        self.observed_encode_flags.append(
+            (self.quant_layer._full_precision_mm, self.quant_layer.comfy_force_cast_weights)
+        )
+        return [[torch.ones((1, 4, 16)), {"minimax_token_tags": torch.zeros((1, 4), dtype=torch.long)}]]
+
+
+def _make_recording_clip(clip, record_all=False):
+    """Exact replica of h3_windows.py:936-963 recording_clip."""
+    c = clip.clone()
+    pending = {}
+
+    def tokenize(text, return_word_ids=False, **kwargs):
+        tokens = clip.tokenize(text, return_word_ids=return_word_ids, **kwargs)
+        items = kwargs.get("minimax_ref_items")
+        if items:
+            pending[id(tokens)] = (tokens, {"clip": clip, "text": text, "items": list(items)})
+        elif record_all and "minimax_ref_items" in kwargs:
+            pending[id(tokens)] = (tokens, {"clip": clip, "text": text, "items": []})
+        return tokens
+
+    def encode_from_tokens_scheduled(tokens, *args, **kwargs):
+        cond = clip.encode_from_tokens_scheduled(tokens, *args, **kwargs)
+        entry = pending.pop(id(tokens), None)
+        if entry is not None and entry[0] is tokens:
+            cond = [[t[0], dict(t[1], **{"minimax_h3_text_source": entry[1]})] for t in cond]
+        return cond
+
+    c.tokenize = tokenize
+    c.encode_from_tokens_scheduled = encode_from_tokens_scheduled
+    return c
+
+
+@pytest.fixture(autouse=True)
+def _patch_runtime_env(monkeypatch):
+    monkeypatch.setattr(minimax_fast_ref, "adapt_canvas", _real_adapt_canvas)
+    monkeypatch.setattr(minimax_fast_ref, "_empty_av_latent", _real_empty_av_latent)
+    monkeypatch.setattr(comfy.model_management, "get_torch_device", lambda: torch.device("cpu"), raising=False)
+    monkeypatch.setattr(comfy.model_management, "intermediate_device", lambda: torch.device("cpu"), raising=False)
+    monkeypatch.setattr(comfy.model_management, "should_use_bf16", lambda device=None: True, raising=False)
+    monkeypatch.setattr(comfy.model_management, "get_total_memory", lambda device=None: 32 * 1024**3, raising=False)
+    monkeypatch.setattr(comfy.model_management, "load_models_gpu", lambda *a, **kw: None, raising=False)
+    monkeypatch.setattr(comfy.model_management, "get_free_memory", lambda *a, **kw: 24 * 1024**3, raising=False)
+    monkeypatch.setattr(comfy.ops, "MixedPrecisionOp", _FakeMixedPrecisionOp, raising=False)
+    monkeypatch.setattr(comfy.ops, "get_disabled_quant_formats", lambda device=None: set(), raising=False)
+    monkeypatch.setattr(comfy.quant_ops, "QuantizedTensor", _FakeQuantizedTensor, raising=False)
+    monkeypatch.setattr(comfy.quant_ops, "QUANT_ALGOS", {"nvfp4": {}}, raising=False)
+
+    def _cond_set_values(cond, values):
+        out = []
+        for t in cond:
+            meta = t[1].copy()
+            meta.update(values)
+            out.append([t[0], meta])
+        return out
+
+    monkeypatch.setattr(node_helpers, "conditioning_set_values", _cond_set_values, raising=False)
+
+
+def test_option_a_1mp_runs_single_vae_encode():
+    schema = MiniMaxH3ReferenceToVideoFast.define_schema()
+    inpaint_inputs = [inp for inp in schema.inputs if inp.id == "encode_inpaint_latent"]
+    assert len(inpaint_inputs) == 1
+    assert inpaint_inputs[0].default is True
+    assert inpaint_inputs[0].optional is True
+
+    clip = _FakeClip()
+    vae = _FakeVAE()
+    video = torch.rand((22, 1344, 768, 3), dtype=torch.float32)
+
+    cond, latent, ref_video_latent = MiniMaxH3ReferenceToVideoFast.execute(
+        clip=clip,
+        prompt="test prompt",
+        width=768,
+        height=1344,
+        length=22,
+        vae=vae,
+        ref_videos={"ref_video_0": video},
+    )
+
+    assert len(vae.encode_calls) == 1
+    assert vae.encode_calls[0] == (22, 1344, 768, 3)
+    minimax_refs = cond[0][1]["minimax_refs"]
+    assert len(minimax_refs) == 1
+    assert minimax_refs[0]["latent"].shape == (1, 24, 7, 1344 // 16, 768 // 16)
+    assert ref_video_latent["samples"] is minimax_refs[0]["latent"]
+    assert latent["samples"].tensors[0].shape == (1, 24, 7, 1344 // 16, 768 // 16)
+
+
+def test_option_a_2mp_inpaint_encodes_full_res_and_chunked_ref(monkeypatch):
+    resize_batch_sizes = []
+    orig_resize_fast = minimax_fast_ref._resize_fast
+
+    def spy_resize_fast(image, width, height, mode="gpu_bicubic", chunk_size=64):
+        resize_batch_sizes.append(image.shape[0])
+        return orig_resize_fast(image, width, height, mode=mode, chunk_size=chunk_size)
+
+    monkeypatch.setattr(minimax_fast_ref, "_resize_fast", spy_resize_fast)
+
+    clip = _FakeClip()
+    vae = _FakeVAE()
+    video = torch.rand((22, 1920, 1088, 3), dtype=torch.float32)
+
+    cond, _latent, ref_video_latent = MiniMaxH3ReferenceToVideoFast.execute(
+        clip=clip,
+        prompt="test prompt",
+        width=1088,
+        height=1920,
+        length=22,
+        encode_inpaint_latent=True,
+        vae=vae,
+        ref_videos={"ref_video_0": video},
+    )
+
+    assert resize_batch_sizes
+    assert all(b <= 2 for b in resize_batch_sizes), f"Unexpected full-batch resize: {resize_batch_sizes}"
+    assert 22 not in resize_batch_sizes
+
+    minimax_refs = cond[0][1]["minimax_refs"]
+    assert minimax_refs[0]["latent"].shape == (1, 24, 7, 1344 // 16, 768 // 16)
+    assert ref_video_latent["samples"].shape == (1, 24, 7, 1920 // 16, 1088 // 16)
+    assert len(vae.encode_calls) == 2
+    # Chunked ref encode resized each 17-frame clip to (1344, 768); full-res encode used (1920, 1088) directly.
+    assert vae.first_stage_model.normalize_calls == [
+        (1, 3, 17, 1344, 768),
+        (1, 3, 17, 1344, 768),
+        (1, 3, 17, 1920, 1088),
+        (1, 3, 17, 1920, 1088),
+    ]
+    assert "encode_temporal" not in vae.first_stage_model.__dict__
+    assert vae.crop_input is True
+
+
+def test_option_a_2mp_non_inpaint_skips_second_encode():
+    clip = _FakeClip()
+    vae = _FakeVAE()
+    video = torch.rand((22, 1920, 1088, 3), dtype=torch.float32)
+
+    cond, latent, ref_video_latent = MiniMaxH3ReferenceToVideoFast.execute(
+        clip=clip,
+        prompt="test prompt",
+        width=1088,
+        height=1920,
+        length=22,
+        encode_inpaint_latent=False,
+        vae=vae,
+        ref_videos={"ref_video_0": video},
+    )
+
+    assert len(vae.encode_calls) == 1
+    assert vae.first_stage_model.normalize_calls == [
+        (1, 3, 17, 1344, 768),
+        (1, 3, 17, 1344, 768),
+    ]
+    minimax_refs = cond[0][1]["minimax_refs"]
+    assert minimax_refs[0]["latent"].shape == (1, 24, 7, 1344 // 16, 768 // 16)
+    assert ref_video_latent["samples"] is latent["samples"].tensors[0]
+
+
+def test_recording_clip_window_reencode_uses_fast_context(monkeypatch):
+    inner_clip = _FakeClip()
+    outer_clip = _make_recording_clip(inner_clip)
+    video = torch.rand((22, 1344, 768, 3), dtype=torch.float32)
+
+    fast_ctx_entries = []
+    orig_fast_clip_context = minimax_fast_ref._fast_clip_context
+
+    def spy_fast_clip_context(clip_obj, tokens, qwen_precision, stats):
+        fast_ctx_entries.append((clip_obj, qwen_precision))
+        return orig_fast_clip_context(clip_obj, tokens, qwen_precision, stats)
+
+    monkeypatch.setattr(minimax_fast_ref, "_fast_clip_context", spy_fast_clip_context)
+
+    cond, _latent, _ref_latent = MiniMaxH3ReferenceToVideoFast.execute(
+        clip=outer_clip,
+        prompt="window 0",
+        width=768,
+        height=1344,
+        length=22,
+        qwen_precision="bf16_force_nvfp4",
+        ref_videos={"ref_video_0": video},
+    )
+
+    # (a) Window 0 encode inside execute did NOT re-call inner_clip.load_model() during encode_from_tokens_scheduled,
+    # and quantized flags stayed unlocked during encoding and were restored afterward.
+    assert outer_clip.load_model_calls == 1
+    assert inner_clip.load_model_calls == 0
+    assert inner_clip.observed_encode_flags == [(False, False)]
+    assert inner_clip.quant_layer._full_precision_mm is True
+    assert inner_clip.quant_layer.comfy_force_cast_weights is True
+    assert "load_model" not in inner_clip.__dict__
+    assert len(fast_ctx_entries) == 1
+
+    # (b) Window re-encode via minimax_h3_text_source["clip"] enters _fast_clip_context with _FastClipProxy.
+    src_clip = cond[0][1]["minimax_h3_text_source"]["clip"]
+    assert isinstance(src_clip, _FastClipProxy)
+    re_tokens = src_clip.tokenize("window 1", minimax_ref_items=[])
+    re_cond = src_clip.encode_from_tokens_scheduled(re_tokens)
+
+    assert len(re_cond) == 1
+    assert len(fast_ctx_entries) == 2
+    assert fast_ctx_entries[1] == (inner_clip, "bf16_force_nvfp4")
+    # Initial load inside _fast_clip_context ran once; internal encode_from_tokens_scheduled load was stubbed.
+    assert inner_clip.load_model_calls == 1
+    assert inner_clip.observed_encode_flags == [(False, False), (False, False)]
+    assert inner_clip.quant_layer._full_precision_mm is True
+    assert inner_clip.quant_layer.comfy_force_cast_weights is True
+    assert "load_model" not in inner_clip.__dict__

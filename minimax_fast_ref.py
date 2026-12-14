@@ -54,7 +54,7 @@ logger = logging.getLogger("MiniMaxH3FastRef")
 
 
 def _cuda_sync(device=None):
-    if torch.cuda.is_available():
+    if torch.cuda.is_available() and (device is None or torch.device(device).type == "cuda"):
         torch.cuda.synchronize(device)
 
 
@@ -427,7 +427,13 @@ def _make_fast_llama_forward(orig_forward, use_prefetch, stats):
 
 def _inspect_clip_residency(clip, lm):
     """Read-only telemetry of Qwen3-VL dynamic VBAR / RAM pin / file-slice residency."""
-    patcher = clip.patcher
+    patcher = getattr(clip, "patcher", None)
+    if patcher is None:
+        return {
+            "dyn": False, "fd": None, "patches": 0,
+            "vbar_tot": 0, "vbar_sig": 0, "pin_cnt": 0,
+            "fslice": 0, "gpu_cnt": 0, "ram_gb": 0.0, "vram_gb": 0.0,
+        }
     is_dyn = bool(getattr(patcher, "is_dynamic", lambda: False)())
     fast_disk = None
     if is_dyn:
@@ -483,25 +489,77 @@ def _restore_instance_attr(obj, name, saved):
         obj.__dict__.pop(name, None)
 
 
+def _find_inner_clips(clip):
+    """Find inner CLIP objects captured by wrappers like h3_windows.recording_clip."""
+    inner_clips = []
+    seen = {id(clip)}
+    stack = [clip]
+    while stack:
+        cur = stack.pop()
+        fn = getattr(cur, "encode_from_tokens_scheduled", None)
+        for cell in getattr(fn, "__closure__", None) or ():
+            try:
+                obj = cell.cell_contents
+            except ValueError:
+                continue
+            if id(obj) not in seen and hasattr(obj, "load_model") and hasattr(obj, "patcher"):
+                seen.add(id(obj))
+                inner_clips.append(obj)
+                stack.append(obj)
+    return inner_clips
+
+
+class _FastClipProxy:
+    """Re-enters _fast_clip_context when h3_windows re-encodes prompts per window/tile."""
+
+    def __init__(self, clip_obj, qwen_precision):
+        self._clip = clip_obj
+        self._qwen_precision = qwen_precision
+
+    def encode_from_tokens_scheduled(self, tokens, *args, **kwargs):
+        with _fast_clip_context(self._clip, tokens, self._qwen_precision, {}):
+            return self._clip.encode_from_tokens_scheduled(tokens, *args, **kwargs)
+
+    def __getattr__(self, name):
+        return getattr(self._clip, name)
+
+
 @contextlib.contextmanager
 def _fast_clip_context(clip, tokens, qwen_precision, stats):
     """Load CLIP first, then unlock native quantized matmuls (lifting CLIP's comfy_force_cast_weights),
     BF16 activations, batched ViT, and causal SDPA. Restores all state in finally without leaving
     bound-method reference cycles on model instances.
     """
+    stats.setdefault("vit", 0.0)
+    stats.setdefault("lm", 0.0)
+    inner_clips = _find_inner_clips(clip)
+    target_clip = clip if (hasattr(clip, "patcher") and hasattr(clip, "cond_stage_model")) else (
+        inner_clips[0] if inner_clips else clip
+    )
+    patcher = getattr(target_clip, "patcher", None)
+    csm = getattr(target_clip, "cond_stage_model", None)
+
     t0 = time.perf_counter()
-    clip.load_model(tokens)
-    device = clip.patcher.load_device
+    if hasattr(clip, "load_model"):
+        clip.load_model(tokens)
+    elif inner_clips:
+        inner_clips[0].load_model(tokens)
+
+    if patcher is None or csm is None:
+        stats["clip_load"] = time.perf_counter() - t0
+        yield
+        return
+
+    device = patcher.load_device
     _cuda_sync(device)
     stats["clip_load"] = time.perf_counter() - t0
 
-    csm = clip.cond_stage_model
     clip_attr = getattr(csm, "clip", None)
     inner = getattr(csm, clip_attr, None) if clip_attr else None
     transformer = getattr(inner, "transformer", None)
     lm = getattr(transformer, "model", None)
 
-    pre = _inspect_clip_residency(clip, lm)
+    pre = _inspect_clip_residency(target_clip, lm)
     # Keep prefetch_dynamic_vbars=False: ComfyUI's prefetch_queue_pop only batches within
     # the current layer (no L_{i+1} lookahead) and can regress cold disk/pin loading.
     use_prefetch = False
@@ -510,7 +568,8 @@ def _fast_clip_context(clip, tokens, qwen_precision, stats):
     use_bf16 = qwen_precision in ("bf16_quant", "bf16_force_nvfp4", "bf16") and comfy.model_management.should_use_bf16(device)
     target_dtype = torch.bfloat16 if use_bf16 else torch.float32
 
-    saved_load_model = _save_instance_attr(clip, "load_model")
+    clips_to_stub = ([clip] if hasattr(clip, "load_model") else []) + inner_clips
+    saved_loads = [(c, _save_instance_attr(c, "load_model")) for c in clips_to_stub]
     saved_process = _save_instance_attr(inner, "process_tokens")
     saved_llama_fwd = _save_instance_attr(lm, "forward")
     has_process = inner is not None and hasattr(inner, "process_tokens")
@@ -545,15 +604,18 @@ def _fast_clip_context(clip, tokens, qwen_precision, stats):
 
     try:
         # Avoid re-running load_model inside encode_from_tokens_scheduled (which would reset comfy_force_cast_weights).
-        clip.load_model = lambda _tokens={}: clip.patcher
+        for c in clips_to_stub:
+            c_patcher = getattr(c, "patcher", patcher)
+            c.load_model = lambda _tokens={}, _p=c_patcher: _p
         if has_process:
             inner.process_tokens = _make_fast_process_tokens(target_dtype, use_prefetch, stats).__get__(inner, type(inner))
         if lm is not None and orig_llama_fwd is not None:
             lm.forward = _make_fast_llama_forward(orig_llama_fwd, use_prefetch, stats).__get__(lm, type(lm))
         yield
-        stats["clip_post"] = _inspect_clip_residency(clip, lm)
+        stats["clip_post"] = _inspect_clip_residency(target_clip, lm)
     finally:
-        _restore_instance_attr(clip, "load_model", saved_load_model)
+        for c, saved_load in saved_loads:
+            _restore_instance_attr(c, "load_model", saved_load)
         _restore_instance_attr(inner, "process_tokens", saved_process)
         _restore_instance_attr(lm, "forward", saved_llama_fwd)
         orig_llama_fwd = None
@@ -719,6 +781,54 @@ def _fast_vae_context(vae, vae_tiling, vae_tile_batch, vae_fp16_accum, stats):
             torch.backends.cudnn.benchmark = prev_cudnn_bench
 
 
+def _encode_video_resized_chunked(vae, video_frames, cw, ch):
+    """Encode video_frames at target (cw, ch), resizing per 17-frame chunk inside encode_temporal
+    to avoid pre-allocating a full resized video tensor.
+    """
+    if video_frames.shape[2] == cw and video_frames.shape[1] == ch:
+        return vae.encode(video_frames)
+
+    fsm = getattr(vae, "first_stage_model", None)
+    if fsm is None or not hasattr(fsm, "encode_temporal"):
+        return vae.encode(_resize_fast(video_frames, cw, ch, chunk_size=17))
+
+    saved_encode_temporal = _save_instance_attr(fsm, "encode_temporal")
+    saved_crop = _save_instance_attr(vae, "crop_input")
+
+    def encode_temporal_resized(self, x, device):
+        z_list = []
+        for i in range(math.ceil(x.shape[2] / self.clip_length)):
+            clip_x = x[:, :, i * self.clip_length:(i + 1) * self.clip_length, :, :].to(device)
+            if clip_x.shape[2] < self.clip_length:
+                pad_frames = clip_x[:, :, -1:].repeat(1, 1, self.clip_length - clip_x.shape[2], 1, 1)
+                clip_x = torch.cat([clip_x, pad_frames], dim=2)
+            b, c, t, h, w = clip_x.shape
+            if h != ch or w != cw:
+                resized = F.interpolate(
+                    clip_x.permute(0, 2, 1, 3, 4).reshape(b * t, c, h, w).float(),
+                    size=(ch, cw),
+                    mode="bicubic",
+                    align_corners=False,
+                    antialias=True,
+                ).clamp_(-1.0, 1.0).to(dtype=clip_x.dtype)
+                clip_x = resized.reshape(b, t, c, ch, cw).permute(0, 2, 1, 3, 4)
+            z_list.append(self._adaptive_encode(self._normalize_pixels(clip_x)))
+
+        z = torch.cat(z_list, dim=2)
+        if self.token_drop > 0:
+            z = z[:, :, :-self.token_drop]
+        return z
+
+    try:
+        if hasattr(vae, "crop_input"):
+            vae.crop_input = False
+        fsm.encode_temporal = encode_temporal_resized.__get__(fsm, type(fsm))
+        return vae.encode(video_frames)
+    finally:
+        _restore_instance_attr(fsm, "encode_temporal", saved_encode_temporal)
+        _restore_instance_attr(vae, "crop_input", saved_crop)
+
+
 class MiniMaxH3ReferenceToVideoFast(io.ComfyNode):
     """Drop-in faster MiniMaxH3ReferenceToVideo with batched ViT, BF16/NVFP4 Qwen3-VL,
     causal SDPA, fused fp16_conv3d + untiled/batched VAE encode, fast resize, and reusable
@@ -767,6 +877,10 @@ class MiniMaxH3ReferenceToVideoFast(io.ComfyNode):
                 io.Combo.Input(
                     "resize_mode", options=["gpu_bicubic", "cpu_lanczos"], default="gpu_bicubic",
                     tooltip="Resize backend when ref dimensions differ from canvas (always skipped when size already matches).",
+                ),
+                io.Boolean.Input(
+                    "encode_inpaint_latent", default=True, optional=True,
+                    tooltip="Encode full-res ref_video_latent when ref_video_0 exceeds 768x1344 (Option A inpaint). Disable when inpaint is bypassed to skip the 2nd VAE encode.",
                 ),
                 io.Autogrow.Input(
                     "ref_images", optional=True,
@@ -822,6 +936,7 @@ class MiniMaxH3ReferenceToVideoFast(io.ComfyNode):
         vae_fp16_accum=True,
         vae_tile_batch=4,
         resize_mode="gpu_bicubic",
+        encode_inpaint_latent=True,
         vae=None,
         audio_vae=None,
         ref_images=None,
@@ -856,7 +971,7 @@ class MiniMaxH3ReferenceToVideoFast(io.ComfyNode):
             if vae is not None:
                 pending_vae.append(("image", resized, th // 16, tw // 16, None))
 
-        # 2. Prep reference videos (trim BEFORE resize, skip no-op resize)
+        # 2. Prep reference videos (trim BEFORE resize; only resize 2fps Qwen subset here)
         ref_video_audios = ref_video_audios or {}
         for name, video_frames in (ref_videos or {}).items():
             if video_frames is None:
@@ -874,23 +989,20 @@ class MiniMaxH3ReferenceToVideoFast(io.ComfyNode):
             if vw * vh < cw * ch:
                 cw = max(CANVAS_MULTIPLE, round(vw / CANVAS_MULTIPLE) * CANVAS_MULTIPLE)
                 ch = max(CANVAS_MULTIPLE, round(vh / CANVAS_MULTIPLE) * CANVAS_MULTIPLE)
-            frames = _resize_fast(trimmed, cw, ch, mode=resize_mode)
 
             if soundtrack is not None:
                 ref_items.append({"type": "audio"})
-            sample_idx = list(range(0, frames.shape[0], FPS // 2))
-            qwen_frames = frames[sample_idx]
-            if qwen_video_scale < 0.999:
-                qw = max(CANVAS_MULTIPLE, round(cw * qwen_video_scale / CANVAS_MULTIPLE) * CANVAS_MULTIPLE)
-                qh = max(CANVAS_MULTIPLE, round(ch * qwen_video_scale / CANVAS_MULTIPLE) * CANVAS_MULTIPLE)
-                qwen_frames = _resize_fast(qwen_frames, qw, qh, mode=resize_mode)
+            sample_idx = list(range(0, trimmed.shape[0], FPS // 2))
+            qw = max(CANVAS_MULTIPLE, round(cw * qwen_video_scale / CANVAS_MULTIPLE) * CANVAS_MULTIPLE)
+            qh = max(CANVAS_MULTIPLE, round(ch * qwen_video_scale / CANVAS_MULTIPLE) * CANVAS_MULTIPLE)
+            qwen_frames = _resize_fast(trimmed[sample_idx], qw, qh, mode=resize_mode)
             ref_items.append({
                 "type": "video",
                 "data": qwen_frames,
                 "timestamps": [i / 2.0 for i in range(len(sample_idx))],
             })
             if vae is not None:
-                pending_vae.append(("video", frames, ch // 16, cw // 16, soundtrack))
+                pending_vae.append(("video", trimmed, ch // 16, cw // 16, soundtrack, cw, ch))
 
         # 3. Prep standalone reference audios
         for audio in (ref_audios or {}).values():
@@ -906,6 +1018,15 @@ class MiniMaxH3ReferenceToVideoFast(io.ComfyNode):
         tokens = clip.tokenize(prompt, minimax_ref_items=ref_items)
         with _fast_clip_context(clip, tokens, qwen_precision, stats):
             cond = clip.encode_from_tokens_scheduled(tokens)
+
+        for item in cond or ():
+            if not isinstance(item, (list, tuple)) or len(item) < 2:
+                continue
+            meta = item[1]
+            if isinstance(meta, dict) and isinstance(meta.get("minimax_h3_text_source"), dict):
+                src = meta["minimax_h3_text_source"]
+                if "clip" in src and src["clip"] is not None and not isinstance(src["clip"], _FastClipProxy):
+                    src["clip"] = _FastClipProxy(src["clip"], qwen_precision)
 
         t_clip = time.perf_counter()
         pre = stats.get("clip_pre", {})
@@ -924,16 +1045,24 @@ class MiniMaxH3ReferenceToVideoFast(io.ComfyNode):
         # 5. Run VAE encodes with fused fp16_conv3d + untiled/batched spatial tiling
         ref_blocks = []
         first_video_latent = None
+        seen_first_video = False
         with _fast_vae_context(vae, vae_tiling, vae_tile_batch, vae_fp16_accum, stats):
             t_vae_enc0 = time.perf_counter()
-            for kind, data, lh, lw, audio in pending_vae:
+            for item in pending_vae:
+                kind = item[0]
                 if kind == "image":
+                    _, data, lh, lw, _ = item
                     z = vae.encode(data)
                     ref_blocks.append({"kind": "image", "latent_h": lh, "latent_w": lw, "latent": z})
                 elif kind == "video":
-                    z = vae.encode(data)
-                    if first_video_latent is None:
-                        first_video_latent = z
+                    _, data, lh, lw, audio, cw, ch = item
+                    z = _encode_video_resized_chunked(vae, data, cw, ch)
+                    if not seen_first_video:
+                        seen_first_video = True
+                        if (cw, ch) == (width, height):
+                            first_video_latent = z
+                        elif encode_inpaint_latent:
+                            first_video_latent = _encode_video_resized_chunked(vae, data, width, height)
                     audio_latent, ref_audio_t = (None, 0)
                     if audio is not None and audio_vae is not None:
                         audio_latent, ref_audio_t = _encode_ref_audio(audio_vae, audio)
@@ -947,6 +1076,7 @@ class MiniMaxH3ReferenceToVideoFast(io.ComfyNode):
                         "audio_latent": audio_latent,
                     })
                 elif kind == "audio":
+                    _, _, _, _, audio = item
                     audio_latent, ref_audio_t = _encode_ref_audio(audio_vae, audio)
                     ref_blocks.append({"kind": "audio", "ref_audio_t": ref_audio_t, "audio_latent": audio_latent})
             if vae is not None:
