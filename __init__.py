@@ -1,0 +1,252 @@
+"""Fast native SAM 3.1 detector: shared ViT, dynamic resolution, presence gating, pruned seg head."""
+
+from typing_extensions import override
+
+import torch
+import torch.nn.functional as F
+import comfy.model_management
+import comfy.utils
+from comfy.ldm.sam3.detector import box_cxcywh_to_xyxy
+from comfy.ldm.sam3.sam import rope_2d
+from comfy.ops import cast_to_input
+from comfy_api.latest import ComfyExtension, io
+from comfy_extras.nodes_sam3 import (
+    _extract_text_prompts,
+    _refine_mask,
+)
+
+
+class SAM3_DetectFast(io.ComfyNode):
+    """Optimized native SAM 3.1 text detector."""
+
+    @classmethod
+    def define_schema(cls):
+        return io.Schema(
+            node_id="SAM3_DetectFast",
+            display_name="SAM3 Detect (Fast)",
+            category="image/detection",
+            search_aliases=["sam3", "sam3 fast", "detect", "segment"],
+            inputs=[
+                io.Model.Input("model", display_name="model"),
+                io.Image.Input("image", display_name="image"),
+                io.Conditioning.Input("conditioning", display_name="conditioning"),
+                io.Float.Input("threshold", display_name="threshold", default=0.5, min=0.0, max=1.0, step=0.01),
+                io.Int.Input("refine_iterations", display_name="refine_iterations", default=0, min=0, max=5,
+                             tooltip="SAM decoder refinement passes (0=raw detector masks, fastest)"),
+                io.Int.Input("batch_size", display_name="batch_size", default=2, min=1, max=16,
+                             tooltip="Frames per ViT batch (1-2 for 8GB GPU, 4-8 for 5090)"),
+                io.Int.Input("frame_stride", display_name="frame_stride", default=1, min=1, max=8,
+                             tooltip="1=every frame, 2=every 2nd frame (bridges gaps with neighbor union)"),
+                io.Combo.Input("detect_size", display_name="detect_size", options=["672", "840", "1008"], default="672",
+                               tooltip="ViT resolution: 672 (~2.5x faster, exact 2x2 windows), 840 (~1.5x), 1008 (native)"),
+                io.Boolean.Input("presence_gating", display_name="presence_gating", default=False,
+                                 tooltip="Multiply query score by image presence score to suppress absent/occluded false positives"),
+            ],
+            outputs=[
+                io.Mask.Output("masks"),
+            ],
+        )
+
+    @classmethod
+    def execute(
+        cls,
+        model,
+        image,
+        conditioning,
+        threshold=0.5,
+        refine_iterations=0,
+        batch_size=2,
+        frame_stride=1,
+        detect_size="672",
+        presence_gating=False,
+    ) -> io.NodeOutput:
+        B, H, W, _ = image.shape
+        idev = comfy.model_management.intermediate_device()
+        sz = int(detect_size)
+
+        comfy.model_management.load_model_gpu(model)
+        device = comfy.model_management.get_torch_device()
+        dtype = model.model.get_dtype()
+        sam3_model = model.model.diffusion_model
+        detector = sam3_model.detector
+        bb = detector.backbone["vision_backbone"]
+        trunk = bb.trunk
+        resizer = detector.backbone["language_backbone"]["resizer"]
+        geo_enc = detector.geometry_encoder
+        seg_head = detector.segmentation_head
+
+        cond_list = _extract_text_prompts(conditioning, device, dtype) if conditioning else []
+        if not cond_list:
+            return io.NodeOutput(torch.zeros(B, H, W, device=idev))
+
+        sample_indices = list(range(0, B, frame_stride))
+        if B > 1 and sample_indices[-1] != B - 1:
+            sample_indices.append(B - 1)
+
+        pbar = comfy.utils.ProgressBar(len(sample_indices))
+        sampled_masks = {}
+        box_scale = torch.tensor([W, H, W, H], dtype=torch.float32)
+
+        # Swap ViT global RoPE buffer temporarily when running at non-1008 resolution
+        orig_freqs = trunk.freqs_cis
+        custom_freqs = None
+        if orig_freqs is not None and sz != trunk.img_size:
+            g = sz // trunk.patch_size
+            pretrain_grid = int(round((trunk.pos_embed.shape[1] - 1) ** 0.5))
+            custom_freqs = rope_2d(
+                g, g, trunk.embed_dim // trunk.num_heads, scale_pos=pretrain_grid / g
+            ).to(device=orig_freqs.device, dtype=orig_freqs.dtype)
+            trunk.freqs_cis = custom_freqs
+
+        try:
+            with torch.no_grad():
+                resized_conds = [
+                    (resizer(emb), mask.bool() if mask is not None else None, max_det)
+                    for emb, mask, max_det in cond_list
+                ]
+
+                for start in range(0, len(sample_indices), batch_size):
+                    comfy.model_management.throw_exception_if_processing_interrupted()
+                    chunk_idx = sample_indices[start:start + batch_size]
+                    cur_b = len(chunk_idx)
+
+                    chunk = image[chunk_idx, :, :, :3].to(device=device, dtype=dtype).movedim(-1, 1)
+                    batch_in = F.interpolate(chunk, size=(sz, sz), mode="bicubic", align_corners=False).clamp_(0.0, 1.0)
+                    del chunk
+
+                    # Single ViT + detector FPN pass (skips unused tracker FPN)
+                    features, positions, _, _ = bb(batch_in)
+                    del batch_in
+
+                    seg_features = features[:-detector.scalp] if detector.scalp > 0 else features
+                    seg_positions = positions[:-detector.scalp] if detector.scalp > 0 else positions
+                    enc_feat, enc_pos = seg_features[-1], seg_positions[-1]
+                    _, _, fh, fw = enc_feat.shape
+                    img_flat = enc_feat.flatten(2).permute(0, 2, 1)
+                    pos_flat = enc_pos.flatten(2).permute(0, 2, 1)
+
+                    # Compute geo_cls once per chunk (independent of text prompt)
+                    geo_cls = geo_enc.norm(geo_enc.final_proj(
+                        cast_to_input(geo_enc.cls_embed.weight, img_flat).view(1, 1, -1).expand(cur_b, -1, -1)
+                    ))
+                    for layer in geo_enc.encode:
+                        geo_cls = detector._run_geo_layer(layer, geo_cls, img_flat, pos_flat)
+                    geo_cls = geo_enc.encode_norm(geo_cls)
+
+                    unions = [None] * cur_b
+                    ones_col = torch.ones(cur_b, 1, dtype=torch.bool, device=device)
+
+                    for emb, tmask, max_det in resized_conds:
+                        t_emb = emb.expand(cur_b, -1, -1)
+                        text_embeddings = torch.cat([t_emb, geo_cls], dim=1)
+                        if tmask is not None:
+                            text_mask = torch.cat([tmask.expand(cur_b, -1), ones_col], dim=1)
+                        else:
+                            text_mask = torch.ones(cur_b, text_embeddings.shape[1], dtype=torch.bool, device=device)
+
+                        memory = detector.transformer.encoder(img_flat, pos_flat, text_embeddings, text_mask)
+                        dec_out = detector.transformer.decoder(memory, pos_flat, text_embeddings, text_mask, fh, fw)
+                        query_out = dec_out["decoder_output"]
+
+                        scores = detector.dot_prod_scoring(query_out, text_embeddings, text_mask)
+                        probs = scores.sigmoid()
+                        if presence_gating and dec_out.get("presence") is not None:
+                            probs = probs * dec_out["presence"].sigmoid()
+
+                        kept_per_frame = []
+                        active = []
+                        for i in range(cur_b):
+                            keep_idx = torch.nonzero(probs[i] > threshold, as_tuple=False).squeeze(1)
+                            if keep_idx.numel() == 0:
+                                kept_per_frame.append(None)
+                                continue
+                            order = probs[i][keep_idx].argsort(descending=True)[:max_det]
+                            sel = keep_idx[order]
+                            if sel.numel() == 0:
+                                kept_per_frame.append(None)
+                                continue
+                            kept_per_frame.append(sel)
+                            active.append(i)
+
+                        if not active:
+                            continue
+
+                        # Run PixelDecoder only for frames with detections, and MaskPredictor only for kept queries
+                        act_t = torch.tensor(active, device=device, dtype=torch.long)
+                        mem_a = memory[act_t]
+                        te_a = text_embeddings[act_t]
+                        tm_a = text_mask[act_t]
+
+                        enc_normed = seg_head.cross_attn_norm(mem_a)
+                        enc_hs = seg_head.cross_attend_prompt(enc_normed, te_a, te_a, mask=tm_a) + mem_a
+                        enc_visual = enc_hs[:, :fh * fw].permute(0, 2, 1).view(len(active), seg_head.d_model, fh, fw)
+                        bf = [f[act_t] for f in seg_features]
+                        bf[-1] = enc_visual
+                        inst_feat = seg_head.instance_seg_head(seg_head.pixel_decoder(bf))
+
+                        pred_boxes_xyxy = box_cxcywh_to_xyxy(dec_out["pred_boxes"]) if refine_iterations > 0 else None
+
+                        for pos_a, i in enumerate(active):
+                            sel = kept_per_frame[i]
+                            q_kept = query_out[i:i + 1, sel]  # [1, K, C]
+                            kept_masks = seg_head.mask_predictor(q_kept, inst_feat[pos_a:pos_a + 1])[0]  # [K, Hm, Wm]
+
+                            if refine_iterations == 0:
+                                up = F.interpolate(
+                                    kept_masks.unsqueeze(1), size=(H, W), mode="bilinear", align_corners=False
+                                )[:, 0]
+                                m_bin = (up > 0).any(dim=0)
+                            else:
+                                kept_boxes = pred_boxes_xyxy[i, sel].float().cpu() * box_scale
+                                orig_frame = image[chunk_idx[i]]
+                                m_bin = torch.zeros(H, W, dtype=torch.bool, device=device)
+                                if custom_freqs is not None:
+                                    trunk.freqs_cis = orig_freqs
+                                try:
+                                    for m, box in zip(kept_masks, kept_boxes):
+                                        refined = _refine_mask(
+                                            sam3_model, orig_frame, m, box, H, W, device, dtype, refine_iterations
+                                        )
+                                        m_bin |= refined[0] > 0
+                                finally:
+                                    if custom_freqs is not None:
+                                        trunk.freqs_cis = custom_freqs
+
+                            unions[i] = m_bin if unions[i] is None else (unions[i] | m_bin)
+
+                    del features, positions, seg_features, seg_positions, geo_cls
+
+                    for i, fidx in enumerate(chunk_idx):
+                        sampled_masks[fidx] = (
+                            torch.zeros(H, W, device=idev) if unions[i] is None else unions[i].float().to(idev)
+                        )
+                        pbar.update(1)
+        finally:
+            if custom_freqs is not None:
+                trunk.freqs_cis = orig_freqs
+
+        if frame_stride == 1:
+            out = torch.stack([sampled_masks[t] for t in range(B)], dim=0)
+        else:
+            full = [None] * B
+            for idx_pos, s0 in enumerate(sample_indices):
+                full[s0] = sampled_masks[s0]
+                if idx_pos + 1 < len(sample_indices):
+                    s1 = sample_indices[idx_pos + 1]
+                    if s1 - s0 > 1:
+                        bridged = torch.maximum(sampled_masks[s0], sampled_masks[s1])
+                        for t in range(s0 + 1, s1):
+                            full[t] = bridged
+            out = torch.stack(full, dim=0)
+
+        return io.NodeOutput(out)
+
+
+class MiniMaxH3FastExtension(ComfyExtension):
+    @override
+    async def get_node_list(self) -> list[type[io.ComfyNode]]:
+        return [SAM3_DetectFast]
+
+
+async def comfy_entrypoint() -> MiniMaxH3FastExtension:
+    return MiniMaxH3FastExtension()
