@@ -25,6 +25,13 @@ function isPreviewWidget(w) {
     return false;
 }
 
+function hasPlaceholder(node) {
+    return Boolean(
+        node._minimaxOverlayEl ||
+        node.widgets?.some((w) => w.name === PLACEHOLDER_WIDGET)
+    );
+}
+
 function makePreviewResizable(w, hidden) {
     if (!w) return;
     w.computeSize = () => (hidden ? [0, -4] : [0, MIN_PREVIEW_HEIGHT]);
@@ -50,37 +57,67 @@ function makePreviewResizable(w, hidden) {
     }
 }
 
+function buildPlaceholderElement(pw, ph, overlay) {
+    const el = document.createElement("div");
+    el.style.cssText =
+        (overlay
+            ? "position:absolute;inset:0;z-index:10;"
+            : "width:100%;height:100%;") +
+        "box-sizing:border-box;display:flex;align-items:center;justify-content:center;" +
+        "background:repeating-linear-gradient(45deg,rgba(30,30,36,0.92),rgba(30,30,36,0.92) 10px,rgba(38,38,47,0.92) 10px,rgba(38,38,47,0.92) 20px);" +
+        "border:1px dashed #666;border-radius:6px;color:#bbb;font:12px/1.4 monospace;text-align:center;" +
+        "overflow:hidden;pointer-events:none;user-select:none;";
+    el.innerHTML = `<div><div>Layout Placeholder</div><div style="opacity:0.75">${pw}×${ph}</div></div>`;
+    return el;
+}
+
 function removePlaceholder(node, resize = true) {
-    if (!Array.isArray(node.widgets)) return false;
-    const idx = node.widgets.findIndex((w) => w.name === PLACEHOLDER_WIDGET);
-    if (idx === -1) return false;
-    const [w] = node.widgets.splice(idx, 1);
-    w.onRemove?.();
-    w.element?.remove?.();
-    if (resize) {
-        const computed = node.computeSize?.();
-        if (computed) {
-            node.setSize([Math.max(node.size?.[0] ?? 0, computed[0]), computed[1]]);
+    let removed = false;
+    if (node._minimaxOverlayEl) {
+        node._minimaxOverlayEl.remove();
+        delete node._minimaxOverlayEl;
+        removed = true;
+    }
+    if (Array.isArray(node.widgets)) {
+        const idx = node.widgets.findIndex((w) => w.name === PLACEHOLDER_WIDGET);
+        if (idx !== -1) {
+            const [w] = node.widgets.splice(idx, 1);
+            w.onRemove?.();
+            w.element?.remove?.();
+            removed = true;
+            if (resize) {
+                const computed = node.computeSize?.();
+                if (computed) {
+                    node.setSize([Math.max(node.size?.[0] ?? 0, computed[0]), computed[1]]);
+                }
+            }
         }
+    }
+    if (removed) {
         node.setDirtyCanvas?.(true, true);
     }
-    return true;
+    return removed;
 }
 
 function addPlaceholder(node) {
-    if (node.widgets?.some((w) => w.name === PLACEHOLDER_WIDGET)) return;
+    if (hasPlaceholder(node)) return;
     const isCompare = node.comfyClass === "VideoCompareFilesFast" || node.type === "VideoCompareFilesFast";
     const pw = isCompare ? 1536 : 768;
     const ph = 1344;
 
-    const wrap = document.createElement("div");
-    wrap.style.cssText =
-        "width:100%;height:100%;box-sizing:border-box;display:flex;align-items:center;justify-content:center;" +
-        "background:repeating-linear-gradient(45deg,#1e1e24,#1e1e24 10px,#26262f 10px,#26262f 20px);" +
-        "border:1px dashed #666;border-radius:6px;color:#bbb;font:12px/1.4 monospace;text-align:center;" +
-        "overflow:hidden;pointer-events:none;user-select:none;";
-    wrap.innerHTML = `<div><div>Layout Placeholder</div><div style="opacity:0.75">${pw}×${ph}</div></div>`;
+    const existing = node.widgets?.find((w) => isPreviewWidget(w) && w.element && !w.hidden);
+    if (existing) {
+        if (!existing.element.style.position) {
+            existing.element.style.position = "relative";
+        }
+        const overlay = buildPlaceholderElement(pw, ph, true);
+        existing.element.appendChild(overlay);
+        node._minimaxOverlayEl = overlay;
+        node.setDirtyCanvas?.(true, true);
+        return;
+    }
 
+    const wrap = buildPlaceholderElement(pw, ph, false);
     const widget = node.addDOMWidget(PLACEHOLDER_WIDGET, "preview", wrap, {
         serialize: false,
         hideOnZoom: false,
@@ -190,9 +227,9 @@ app.registerExtension({
             if (!Array.isArray(options)) return res;
 
             const hidden = Boolean(this.properties?.hidePreview);
-            const hasPlaceholder = Boolean(this.widgets?.some((w) => w.name === PLACEHOLDER_WIDGET));
+            const placeholderActive = hasPlaceholder(this);
             const anyPlaceholder = (app.graph?._nodes || []).some(
-                (n) => PREVIEW_NODES.has(n.comfyClass || n.type) && n.widgets?.some((w) => w.name === PLACEHOLDER_WIDGET)
+                (n) => PREVIEW_NODES.has(n.comfyClass || n.type) && hasPlaceholder(n)
             );
 
             options.unshift(
@@ -205,9 +242,9 @@ app.registerExtension({
                     },
                 },
                 {
-                    content: hasPlaceholder ? "Hide layout placeholder" : "Show layout placeholder",
+                    content: placeholderActive ? "Hide layout placeholder" : "Show layout placeholder",
                     callback: () => {
-                        if (hasPlaceholder) {
+                        if (placeholderActive) {
                             removePlaceholder(this, true);
                         } else {
                             if (this.properties?.hidePreview) {
