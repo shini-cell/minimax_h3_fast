@@ -32,11 +32,11 @@ def _hash_cond_list(cond_list) -> bytes:
     return h.digest()
 
 
+_SAM3_MASK_CACHE: tuple[tuple, torch.Tensor] | None = None
+
+
 class SAM3_DetectFast(io.ComfyNode):
     """Optimized native SAM 3.1 text detector."""
-
-    # Single-entry (cache_key, bool_masks[eff_b, ch, cw]) cache to skip redetection on megapixels change.
-    _mask_cache: tuple[tuple, torch.Tensor] | None = None
 
     @classmethod
     def define_schema(cls):
@@ -82,6 +82,7 @@ class SAM3_DetectFast(io.ComfyNode):
         presence_gating=False,
         active_frames=0,
     ) -> io.NodeOutput:
+        global _SAM3_MASK_CACHE
         B, H, W, _ = image.shape
         idev = comfy.model_management.intermediate_device()
         sz = int(detect_size)
@@ -109,7 +110,7 @@ class SAM3_DetectFast(io.ComfyNode):
                 getattr(model, "patches_uuid", None),
                 _hash_cond_list(cond_list_cpu),
             )
-            cached = cls._mask_cache
+            cached = _SAM3_MASK_CACHE
             if cached is not None and cached[0] == cache_key:
                 cached_masks = cached[1]
                 ch, cw = int(cached_masks.shape[1]), int(cached_masks.shape[2])
@@ -302,7 +303,7 @@ class SAM3_DetectFast(io.ComfyNode):
                     cached_buf[start:end] = down > 0.5
             else:
                 cached_buf = (active_masks > 0.5).contiguous()
-            cls._mask_cache = (cache_key, cached_buf)
+            _SAM3_MASK_CACHE = (cache_key, cached_buf)
 
         if 0 < eff_b < B:
             out[eff_b:] = out[eff_b - 1]

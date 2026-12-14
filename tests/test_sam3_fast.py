@@ -348,7 +348,7 @@ def test_sam3_fast_schema_and_edge_cases(monkeypatch):
 
 def test_sam3_fast_cache_hits_on_megapixels_change_and_invalidates(monkeypatch):
     plugin = _load_plugin()
-    plugin.SAM3_DetectFast._mask_cache = None
+    plugin._SAM3_MASK_CACHE = None
 
     called_frames: list[int] = []
     gpu_loads: list[object] = []
@@ -438,4 +438,4 @@ def test_sam3_fast_cache_hits_on_megapixels_change_and_invalidates(monkeypatch):
     assert called_frames == [0, 2, 4, 5]
     assert len(gpu_loads) == 3
 
-    plugin.SAM3_DetectFast._mask_cache = None
+    plugin._SAM3_MASK_CACHE = None
