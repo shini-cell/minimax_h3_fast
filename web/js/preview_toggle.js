@@ -204,6 +204,31 @@ app.registerExtension({
     async beforeRegisterNodeDef(nodeType, nodeData) {
         if (!PREVIEW_NODES.has(nodeData?.name)) return;
 
+        for (const fnName of ["addDOMWidget", "addCustomWidget"]) {
+            const orig = nodeType.prototype[fnName];
+            if (typeof orig !== "function") continue;
+            nodeType.prototype[fnName] = function (...args) {
+                const w = orig.apply(this, args);
+                if (isPreviewWidget(w)) {
+                    const hidden = Boolean(this.properties?.hidePreview);
+                    // Defer one microtask/frame so ComfyUI finishes attaching its computeLayoutSize first
+                    Promise.resolve().then(() => {
+                        applyWidgetSizing(w, Boolean(this.properties?.hidePreview));
+                        if (this.properties?.hidePreview) {
+                            applyPreviewVisibility(this, true);
+                        } else {
+                            this.setDirtyCanvas?.(true, true);
+                        }
+                    });
+                    if (hidden && w.element) {
+                        w.element.hidden = true;
+                        w.element.style.display = "none";
+                    }
+                }
+                return w;
+            };
+        }
+
         const origOnNodeCreated = nodeType.prototype.onNodeCreated;
         nodeType.prototype.onNodeCreated = function (...args) {
             const res = origOnNodeCreated?.apply(this, args);
