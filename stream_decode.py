@@ -1,0 +1,442 @@
+"""Streaming MiniMax H3 VAE decode, optional inpaint compositing, and FFmpeg MP4 save."""
+
+from __future__ import annotations
+
+import contextlib
+import os
+import subprocess
+from collections.abc import Iterator
+
+import comfy.model_management
+import folder_paths
+import numpy as np
+import torch
+import torch.nn.functional as F
+from comfy_api.latest import io, ui
+
+if __package__:
+    from ._ffmpeg import (
+        bt709_input_args,
+        bt709_output_vf_args,
+        expand_filename_prefix,
+        find_ffmpeg,
+        mux_audio_and_metadata,
+        write_metadata_png,
+    )
+else:
+    from _ffmpeg import (
+        bt709_input_args,
+        bt709_output_vf_args,
+        expand_filename_prefix,
+        find_ffmpeg,
+        mux_audio_and_metadata,
+        write_metadata_png,
+    )
+
+
+def _unwrap_video_latent(samples: dict) -> torch.Tensor:
+    """Extract the video latent tensor from a ComfyUI LATENT dict (unbinding AV NestedTensor)."""
+    latent = samples["samples"]
+    if getattr(latent, "is_nested", False):
+        latent = latent.unbind()[0]
+    return latent
+
+
+def iter_vae_decode_blocks(vae, latent: torch.Tensor) -> Iterator[torch.Tensor]:
+    """Stream finalized float32 pixel blocks [F, H, W, 3] in [0, 1] without full-clip buffering."""
+    if hasattr(vae, "throw_exception_if_invalid"):
+        vae.throw_exception_if_invalid()
+
+    device = getattr(vae, "device", torch.device("cpu"))
+    vae_dtype = getattr(vae, "vae_dtype", torch.float32)
+    cuda_ctx_fn = getattr(comfy.model_management, "cuda_device_context", None)
+    cuda_ctx = cuda_ctx_fn(device) if cuda_ctx_fn is not None else contextlib.nullcontext()
+    pause_fn = getattr(getattr(comfy, "model_prefetch", None), "pause_malloc_graph", None)
+    load_models_fn = getattr(comfy.model_management, "load_models_gpu", None)
+
+    with cuda_ctx:
+        if hasattr(vae, "memory_used_decode") and hasattr(vae, "patcher"):
+            memory_used = vae.memory_used_decode(latent.shape, vae_dtype)
+            if load_models_fn is not None:
+                pause_ctx = pause_fn() if pause_fn is not None else contextlib.nullcontext()
+                with pause_ctx:
+                    load_models_fn(
+                        [vae.patcher],
+                        memory_required=memory_used,
+                        force_full_load=getattr(vae, "disable_offload", False),
+                    )
+
+        fsm = getattr(vae, "first_stage_model", None)
+        is_minimax = (
+            fsm is not None
+            and hasattr(fsm, "latents_mean")
+            and hasattr(fsm, "latents_std")
+            and (getattr(fsm, "noncausal", False) or hasattr(fsm, "decode_temporal"))
+        )
+
+        if not is_minimax:
+            decoded = vae.decode(latent)
+            if decoded.ndim == 5:
+                decoded = decoded.reshape(-1, decoded.shape[-3], decoded.shape[-2], decoded.shape[-1])
+            for start in range(0, decoded.shape[0], 16):
+                yield decoded[start : start + 16].float()
+            return
+
+        for b in range(latent.shape[0]):
+            z = latent[b : b + 1].to(device=device, dtype=vae_dtype)
+            z = z * fsm.latents_std.view(1, -1, 1, 1, 1).to(z) + fsm.latents_mean.view(1, -1, 1, 1, 1).to(z)
+
+            if getattr(fsm, "noncausal", False):
+                still = z.shape[2] == 1
+                if still:
+                    z = z.repeat(1, 1, fsm.decoder.block, 1, 1)
+                for _f0, part in fsm.decoder.iter_decode(fsm.post_quant_conv(z)):
+                    if still:
+                        px = fsm._finalize_pixels(part[:, :, :1])
+                        yield px[0].permute(1, 2, 3, 0).contiguous()
+                        break
+                    px = fsm._finalize_pixels(part)
+                    yield px[0].permute(1, 2, 3, 0).contiguous()
+                continue
+
+            if z.shape[2] == 1:
+                if getattr(fsm, "still_frame", None) is not None:
+                    dec = fsm._adaptive_decode(z, slice(fsm.still_frame, fsm.still_frame + 1))
+                else:
+                    first = slice(fsm.frame_pre_padding, fsm.frame_pre_padding + 1)
+                    dec = fsm._adaptive_decode(z.repeat(1, 1, fsm.tokens_chunk_size, 1, 1), first)
+                px = fsm._finalize_pixels(dec)
+                yield px[0].permute(1, 2, 3, 0).contiguous()
+                continue
+
+            total_frames = fsm.decode_output_shape(z.shape)[2]
+            chunk_dec = fsm.tokens_chunk_size * fsm.vae_ratio_t
+            split_count = int(fsm.token_drop > 0) + 1
+            pad_tokens, num_chunks = fsm._decode_temporal_chunks(z.shape[2])
+            if pad_tokens > 0:
+                z = torch.cat([z, z[:, :, -1:, :, :].repeat(1, 1, pad_tokens, 1, 1)], dim=2)
+
+            emitted = 0
+            dec_overlap = None
+
+            def _emit(part: torch.Tensor) -> torch.Tensor | None:
+                nonlocal emitted
+                if part.shape[2] <= 0 or emitted >= total_frames:
+                    return None
+                px = fsm._finalize_pixels(part)
+                keep = min(px.shape[2], total_frames - emitted)
+                if keep <= 0:
+                    return None
+                emitted += keep
+                return px[0, :, :keep].permute(1, 2, 3, 0).contiguous()
+
+            for i in range(num_chunks):
+                t_start_idx = i * fsm.tokens_chunk_size
+                t_end_idx = t_start_idx + fsm.tokens_chunk_size + fsm.token_overlap
+                clip_z = z[:, :, t_start_idx:t_end_idx, :, :]
+                clip_dec = fsm._adaptive_decode(clip_z)
+
+                clip_dec_chunk = None
+                for j in range(split_count):
+                    f_start_idx = j * chunk_dec
+                    f_end_idx = min(f_start_idx + chunk_dec, clip_dec.shape[2])
+                    clip_dec_chunk = clip_dec[:, :, f_start_idx:f_end_idx, :, :]
+                    clip_dec_chunk = clip_dec_chunk[:, :, fsm.frame_pre_padding :, :, :]
+
+                    if j == 0:
+                        if dec_overlap is not None:
+                            clip_dec_chunk = fsm.blend(
+                                dec_overlap, clip_dec_chunk, fsm.frame_overlap, dim=-3
+                            )
+                            dec_overlap = None
+                        block = _emit(clip_dec_chunk)
+                        if block is not None:
+                            yield block
+                    else:
+                        dec_overlap = clip_dec_chunk.contiguous()
+
+                if i == num_chunks - 1 and dec_overlap is not None:
+                    block = _emit(dec_overlap)
+                    if block is not None:
+                        yield block
+                    dec_overlap = None
+
+                del clip_dec, clip_z, clip_dec_chunk
+
+
+def _slice_pad_frames(tensor: torch.Tensor, f0: int, f1: int, count: int) -> torch.Tensor:
+    if tensor.shape[0] == 0:
+        raise ValueError("Cannot slice from an empty tensor")
+    chunk = tensor[f0 : min(f1, int(tensor.shape[0]))]
+    if chunk.shape[0] == 0:
+        return tensor[-1:].expand(count, *tensor.shape[1:])
+    if chunk.shape[0] < count:
+        pad = chunk[-1:].expand(count - chunk.shape[0], *chunk.shape[1:])
+        return torch.cat([chunk, pad], dim=0)
+    return chunk
+
+
+def stream_decode_composite_save(
+    vae,
+    samples,
+    out_path: str,
+    fps: float,
+    codec: str = "h265-10bit",
+    crf: int = 20,
+    orig_frames: int = 0,
+    source_video: torch.Tensor | None = None,
+    mask: torch.Tensor | None = None,
+    audio: dict | None = None,
+    prompt: dict | None = None,
+    extra_pnginfo: dict | None = None,
+    save_metadata: bool = True,
+) -> tuple[str, int]:
+    """Stream VAE decode blocks, optionally composite over source_video, and encode/mux MP4."""
+    if codec == "h265-10bit":
+        pix_fmt = "rgb48le"
+        codec_args = [
+            "-c:v",
+            "libx265",
+            "-pix_fmt",
+            "yuv420p10le",
+            "-tag:v",
+            "hvc1",
+            "-crf",
+            str(int(crf)),
+            "-preset",
+            "medium",
+            "-x265-params",
+            "log-level=error",
+        ]
+    elif codec == "h264-8bit":
+        pix_fmt = "rgb24"
+        codec_args = [
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p",
+            "-crf",
+            str(int(crf)),
+            "-preset",
+            "fast",
+        ]
+    else:
+        raise ValueError(f"Unsupported codec: {codec!r}")
+
+    latent = _unwrap_video_latent(samples)
+
+    if mask is not None:
+        if mask.ndim == 4:
+            mask = mask[..., 0] if mask.shape[-1] in (1, 3, 4) else mask[:, 0]
+        elif mask.ndim == 2:
+            mask = mask.unsqueeze(0)
+        elif mask.ndim != 3:
+            raise ValueError(f"Expected 2D, 3D, or 4D mask tensor, got {mask.ndim}D")
+
+    if source_video is not None:
+        if source_video.ndim == 3:
+            source_video = source_video.unsqueeze(0)
+        elif source_video.ndim != 4:
+            raise ValueError(f"Expected 3D or 4D source_video tensor, got {source_video.ndim}D")
+
+    out_dir = os.path.dirname(os.path.abspath(out_path))
+    if out_dir:
+        os.makedirs(out_dir, exist_ok=True)
+    tmp_mp4 = f"{out_path}.raw.tmp.mp4"
+
+    proc: subprocess.Popen[bytes] | None = None
+    written = 0
+    first_frame_u8: np.ndarray | None = None
+    broken_pipe = False
+    stderr_data = b""
+
+    try:
+        with torch.no_grad():
+            for block in iter_vae_decode_blocks(vae, latent):
+                if orig_frames > 0 and written >= orig_frames:
+                    break
+                if orig_frames > 0 and written + block.shape[0] > orig_frames:
+                    block = block[: orig_frames - written]
+                if block.shape[0] == 0:
+                    continue
+
+                n_blk, h, w = int(block.shape[0]), int(block.shape[1]), int(block.shape[2])
+                f0, f1 = written, written + n_blk
+
+                if mask is not None and source_video is not None:
+                    src = _slice_pad_frames(source_video, f0, f1, n_blk)[..., :3].to(
+                        device=block.device, dtype=torch.float32
+                    )
+                    if src.shape[-1] == 1:
+                        src = src.expand(-1, -1, -1, 3)
+                    m = _slice_pad_frames(mask, f0, f1, n_blk).to(device=block.device, dtype=torch.float32)
+
+                    if (int(src.shape[1]), int(src.shape[2])) != (h, w):
+                        src = F.interpolate(
+                            src.movedim(-1, 1), size=(h, w), mode="bilinear", align_corners=False
+                        ).movedim(1, -1)
+                    if (int(m.shape[1]), int(m.shape[2])) != (h, w):
+                        m = F.interpolate(
+                            m.unsqueeze(1), size=(h, w), mode="bilinear", align_corners=False
+                        ).squeeze(1)
+
+                    block = src + m.clamp(0.0, 1.0).unsqueeze(-1) * (block.float() - src)
+
+                if proc is None:
+                    cmd = [
+                        find_ffmpeg(),
+                        *bt709_input_args(w, h, fps, pix_fmt),
+                        *bt709_output_vf_args(),
+                        *codec_args,
+                        "-movflags",
+                        "+faststart",
+                        "-y",
+                        tmp_mp4,
+                    ]
+                    proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stderr=subprocess.PIPE)
+
+                clamped = block.clamp(0.0, 1.0)
+                if save_metadata and first_frame_u8 is None:
+                    first_frame_u8 = (clamped[0] * 255.0).round().to(torch.uint8).cpu().numpy()
+
+                if codec == "h265-10bit":
+                    arr = (clamped * 65535.0).round().to(torch.uint16).cpu().numpy().astype("<u2", copy=False)
+                else:
+                    arr = (clamped * 255.0).round().to(torch.uint8).cpu().numpy()
+                raw_bytes = np.ascontiguousarray(arr).tobytes()
+
+                try:
+                    assert proc.stdin is not None
+                    proc.stdin.write(raw_bytes)
+                except BrokenPipeError:
+                    broken_pipe = True
+                    break
+
+                written += n_blk
+
+        if proc is None or written == 0:
+            raise RuntimeError("No frames decoded from latent")
+
+        if proc.stdin is not None and not proc.stdin.closed:
+            proc.stdin.close()
+        stderr_data = proc.stderr.read() if proc.stderr is not None else b""
+        if proc.stderr is not None and not proc.stderr.closed:
+            proc.stderr.close()
+        rc = proc.wait()
+        if broken_pipe or rc != 0:
+            err = stderr_data.decode(errors="replace").strip()
+            raise RuntimeError(f"ffmpeg stream encode failed ({rc}): {err}")
+
+        if save_metadata and (prompt or extra_pnginfo) and first_frame_u8 is not None:
+            png_path = os.path.splitext(out_path)[0] + ".png"
+            write_metadata_png(first_frame_u8, png_path, prompt, extra_pnginfo)
+
+        mux_audio_and_metadata(
+            tmp_mp4,
+            out_path,
+            audio,
+            written / float(fps),
+            prompt if save_metadata else None,
+            extra_pnginfo if save_metadata else None,
+        )
+        return str(out_path), written
+    finally:
+        if proc is not None and proc.poll() is None:
+            if proc.stdin is not None and not proc.stdin.closed:
+                try:
+                    proc.stdin.close()
+                except OSError:
+                    pass
+            proc.kill()
+            if proc.stderr is not None and not proc.stderr.closed:
+                proc.stderr.close()
+            proc.wait()
+        if os.path.exists(tmp_mp4):
+            os.unlink(tmp_mp4)
+
+
+class MiniMaxH3StreamDecodeSave(io.ComfyNode):
+    """Stream-decode MiniMax H3 video latents, composite inpaint mask, and save MP4."""
+
+    @classmethod
+    def define_schema(cls) -> io.Schema:
+        return io.Schema(
+            node_id="MiniMaxH3StreamDecodeSave",
+            display_name="MiniMax H3 Stream Decode & Save",
+            category="video/minimax",
+            is_output_node=True,
+            inputs=[
+                io.Latent.Input("samples"),
+                io.Vae.Input("vae"),
+                io.Float.Input("fps", default=24.0, min=0.1, max=240.0, step=0.1),
+                io.String.Input("filename_prefix", default="minimax-%date:MMdd%"),
+                io.Combo.Input("codec", options=["h265-10bit", "h264-8bit"], default="h265-10bit"),
+                io.Int.Input("crf", default=20, min=0, max=51),
+                io.Boolean.Input("save_metadata", default=True),
+                io.Boolean.Input("save_output", default=True),
+                io.Int.Input("orig_frames", default=0, min=0, max=100000, optional=True),
+                io.Image.Input("source_video", optional=True),
+                io.Mask.Input("mask", optional=True),
+                io.Audio.Input("audio", optional=True),
+            ],
+            hidden=[io.Hidden.prompt, io.Hidden.extra_pnginfo],
+            outputs=[io.String.Output(display_name="video_path")],
+        )
+
+    @classmethod
+    def execute(
+        cls,
+        samples: dict,
+        vae,
+        fps: float = 24.0,
+        filename_prefix: str = "minimax-%date:MMdd%",
+        codec: str = "h265-10bit",
+        crf: int = 20,
+        save_metadata: bool = True,
+        save_output: bool = True,
+        orig_frames: int = 0,
+        source_video: torch.Tensor | None = None,
+        mask: torch.Tensor | None = None,
+        audio: dict | None = None,
+    ) -> io.NodeOutput:
+        latent = _unwrap_video_latent(samples)
+        upscale = getattr(vae, "upscale_ratio", 16)
+        if isinstance(upscale, (tuple, list)):
+            scale_h = upscale[-2] if isinstance(upscale[-2], int) else 16
+            scale_w = upscale[-1] if isinstance(upscale[-1], int) else 16
+        elif isinstance(upscale, int):
+            scale_h = scale_w = upscale
+        else:
+            scale_h = scale_w = 16
+        h = int(latent.shape[-2]) * scale_h
+        w = int(latent.shape[-1]) * scale_w
+
+        folder_type = io.FolderType.output if save_output else io.FolderType.temp
+        base_dir = folder_paths.get_output_directory() if save_output else folder_paths.get_temp_directory()
+        prefix = expand_filename_prefix(filename_prefix or "minimax-%date:MMdd%")
+        full_output_folder, filename, counter, subfolder, _ = folder_paths.get_save_image_path(
+            prefix, base_dir, w, h
+        )
+        file = f"{filename}_{counter:05}_.mp4"
+        out_path = os.path.join(full_output_folder, file)
+
+        hidden = getattr(cls, "hidden", None)
+        prompt = getattr(hidden, "prompt", None) if hidden is not None else None
+        extra_pnginfo = getattr(hidden, "extra_pnginfo", None) if hidden is not None else None
+
+        out_path, _written = stream_decode_composite_save(
+            vae=vae,
+            samples=samples,
+            out_path=out_path,
+            fps=fps,
+            codec=codec,
+            crf=crf,
+            orig_frames=orig_frames,
+            source_video=source_video,
+            mask=mask,
+            audio=audio,
+            prompt=prompt,
+            extra_pnginfo=extra_pnginfo,
+            save_metadata=save_metadata,
+        )
+        return io.NodeOutput(out_path, ui=ui.PreviewVideo([ui.SavedResult(file, subfolder, folder_type)]))

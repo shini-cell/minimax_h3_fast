@@ -1,25 +1,36 @@
 # minimax_h3_fast
 
-Drop-in fast ComfyUI custom nodes for **MiniMax H3 Reference-to-Video / Inpainting** and **native SAM 3.1 detection**. All optimizations are scoped to node execution with zero ComfyUI core edits and no extra dependencies.
+Drop-in fast ComfyUI custom nodes for **MiniMax H3 Reference-to-Video / Inpainting**, **native SAM 3.1 detection**, and **low-RAM streaming video/mask I/O**. All optimizations are scoped to node execution with zero ComfyUI core edits and no extra dependencies.
 
 ## Nodes
 
 ### `MiniMaxH3ReferenceToVideoFast` — *MiniMax H3 Reference to Video (Fast)*
 Drop-in faster replacement for ComfyUI's `MiniMaxH3ReferenceToVideo` (`model/conditioning/minimax`).
 
-- **Fast preprocessing:** Trims reference video to `17k + 5` length before resizing, skips no-op resizes, and uses chunked GPU bicubic antialias resize (`resize_mode="gpu_bicubic"`).
-- **Batched Qwen3-VL + native quant matmuls:** Batches equal-size video blocks into one ViT forward, replaces dense LM causal masks with native `is_causal=True` SDPA, runs in BF16, and unlocks native NVFP4/INT8 quantized matmuls (`qwen_precision="bf16_force_nvfp4"` / `"bf16_quant"`). Optional `qwen_video_scale` downscales only the 2 fps frames sent to Qwen3-VL while keeping Video VAE latents full-res.
-- **Faster Video VAE encode:** Runs Qwen3-VL before Video VAE so the VAE stays hot in VRAM, enables fused `fp16_conv3d` (`vae_fp16_accum=True`), and supports `tiled_768` / `tiled_512` / `tiled_256` / `off` with batched tile encoding (`vae_tile_batch`) and automatic OOM fallback.
-- **Reusable `ref_video_latent` output:** Exposes `ref_video_0`'s encoded latent directly so inpaint workflows can connect it to `SetLatentNoiseMask` and skip a duplicate `VAEEncode`.
+- **Fast preprocessing:** Trims reference video to `17k + 5` length, samples only 2 fps frames for Qwen3-VL, and resizes 17-frame reference clips on GPU inside `encode_temporal` instead of allocating a resized full video in CPU RAM.
+- **Batched Qwen3-VL + native quant matmuls:** Batches equal-size video blocks into one ViT forward, replaces dense LM causal masks with native `is_causal=True` SDPA, runs in BF16, unlocks native NVFP4/INT8 quantized matmuls (`qwen_precision="bf16_force_nvfp4"` / `"bf16_quant"`), and hooks `MiniMaxH3V2V`'s `recording_clip` so temporal-window re-encodes stay fast.
+- **Faster Video VAE encode & >1 MP Option A inpaint:** Runs Qwen3-VL before Video VAE with fused `fp16_conv3d`, configurable spatial tiling (`tiled_768` / `tiled_512` / `tiled_256` / `off`), and `encode_inpaint_latent` support for full-res `ref_video_latent` (>768x1344) while keeping `minimax_refs` at 768x1344.
 
 ### `SAM3_DetectFast` — *SAM3 Detect (Fast)*
 Optimized native SAM 3.1 text detector for image/video batches (`image/detection`).
 
-- **Shared ViT + batched frames:** Single ViT + detector FPN pass (skips unused tracker FPN) over configurable `batch_size` chunks, computing geometry class embeddings once per chunk.
-- **Dynamic ViT resolution:** `detect_size` (`672`, `840`, `1008`) with temporary 2D RoPE scaling for non-native resolutions.
-- **Frame striding:** `frame_stride` samples every Nth frame and bridges gaps via neighbor mask union.
-- **Pruned segmentation head:** Runs `PixelDecoder` only on frames with detections and `MaskPredictor` only on kept queries (`refine_iterations=0` uses raw detector masks for fastest throughput).
-- **Presence gating:** Optional `presence_gating` multiplies query scores by image presence score to suppress false positives on occluded/absent frames.
+- **Shared ViT + pre-allocated 1-ch mask buffer:** Single ViT + detector FPN pass (skips tracker FPN), writes directly into a pre-allocated `[B, H, W]` buffer (no `torch.stack` spike), and skips ViT on padded tail frames via `active_frames`.
+- **Dynamic ViT resolution & striding:** `detect_size` (`672`, `840`, `1008`), `frame_stride` gap bridging, pruned segmentation head, and optional `presence_gating`.
+
+### `LoadVideoFast` — *Load Video (Fast)*
+Fused `ffmpeg` load + rotation-aware resize + `17k + 5` tail-pad node (`video/minimax`) with `as_mask` 1-channel grayscale mode, VFR drift handling, `skip_first_frames` / `frame_load_cap`, and silence-padded audio extraction.
+
+### `MaskPrepFast` — *Prep Mask (Fast 1-ch)*
+Single-channel mask/image resize, `17k + 5` pad/trim, threshold, cross-kernel grow/erode, Gaussian blur, and invert into one `[padded, H, W]` float32 buffer (`mask/minimax`).
+
+### `MaskVideoPreviewFast` — *Mask Video Preview (Fast)*
+Streams 16-frame GPU mask overlay previews (when `video` is connected) or raw B&W mask videos directly to `ffmpeg` (`h264`, BT.709 tags, `active_frames` trim) with native UI preview (`mask/minimax`).
+
+### `MiniMaxH3StreamDecodeSave` — *MiniMax H3 Stream Decode & Save*
+Streams Sol-VAE (`noncausal=True`) and stock MiniMax VAE (`noncausal=False`) 17-frame blocks directly to GPU masked composite and `ffmpeg` (`h265-10bit` `yuv420p10le` / `h264-8bit`), with BT.709 tags, `apad` audio muxing, and embedded + companion `.png` workflow metadata (`video/minimax`).
+
+### `VideoCompareFilesFast` — *Compare Video Files (Fast)*
+Disk-to-disk `ffmpeg hstack` side-by-side comparison normalizing fps, resolution, rotation, and `skip_first_frames` with zero tensor RAM (`video/minimax`).
 
 ## Installation
 

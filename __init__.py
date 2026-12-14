@@ -243,12 +243,23 @@ class SAM3_DetectFast(io.ComfyNode):
 
 
 from .minimax_fast_ref import MiniMaxH3ReferenceToVideoFast
+from .video_io import LoadVideoFast, VideoCompareFilesFast
+from .mask_nodes import MaskPrepFast, MaskVideoPreviewFast
+from .stream_decode import MiniMaxH3StreamDecodeSave
 
 
 class MiniMaxH3FastExtension(ComfyExtension):
     @override
     async def get_node_list(self) -> list[type[io.ComfyNode]]:
-        return [SAM3_DetectFast, MiniMaxH3ReferenceToVideoFast]
+        return [
+            SAM3_DetectFast,
+            MiniMaxH3ReferenceToVideoFast,
+            LoadVideoFast,
+            VideoCompareFilesFast,
+            MaskPrepFast,
+            MaskVideoPreviewFast,
+            MiniMaxH3StreamDecodeSave,
+        ]
 
 
 async def comfy_entrypoint() -> MiniMaxH3FastExtension:
