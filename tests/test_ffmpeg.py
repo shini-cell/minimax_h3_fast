@@ -1,0 +1,181 @@
+"""Unit and real-ffmpeg integration tests for _ffmpeg.py."""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import subprocess
+from pathlib import Path
+
+import numpy as np
+import pytest
+import torch
+from PIL import Image
+
+from _ffmpeg import (
+    bt709_input_args,
+    bt709_output_vf_args,
+    compute_target_size,
+    expand_filename_prefix,
+    find_ffmpeg,
+    find_ffprobe,
+    mux_audio_and_metadata,
+    pad_17k5,
+    probe_video,
+    write_ffmetadata_file,
+    write_metadata_png,
+)
+
+
+def test_pad_17k5():
+    assert pad_17k5(1) == 5
+    assert pad_17k5(5) == 5
+    assert pad_17k5(6) == 22
+    assert pad_17k5(124) == 124
+    assert pad_17k5(300) == 311
+    assert pad_17k5(600) == 600
+
+
+def test_compute_target_size_matches_comfy_binary_mp():
+    assert compute_target_size(1080, 1920, 0.98, 32) == (768, 1344)
+    assert compute_target_size(1080, 1920, 2.0, 32) == (1088, 1920)
+    assert compute_target_size(1920, 1080, 2.0, 32) == (1920, 1088)
+    assert compute_target_size(64, 64, 0.0001, 32) == (32, 32)
+
+
+def test_expand_filename_prefix():
+    assert expand_filename_prefix("plain_name") == "plain_name"
+    expanded = expand_filename_prefix("out/%date:yyyy-MM-dd%/clip_%date:HH-mm-ss%_%date:yy%%date:hh%")
+    assert "%date:" not in expanded
+    assert re.fullmatch(r"out/\d{4}-\d{2}-\d{2}/clip_\d{2}-\d{2}-\d{2}_\d{4}", expanded)
+
+
+def test_probe_video_normal_and_rotated(sample_mp4: Path, rotated_mp4: Path, short_audio_mp4: Path):
+    info = probe_video(str(sample_mp4))
+    assert (info["width"], info["height"]) == (128, 96)
+    assert info["fps"] == pytest.approx(30.0, abs=0.1)
+    assert info["duration"] >= 0.95
+    assert info["nb_frames"] == 30
+    assert info["has_audio"] is True
+    assert info["rotation"] == 0
+
+    rinfo = probe_video(str(rotated_mp4))
+    assert (rinfo["width"], rinfo["height"]) == (64, 128)
+    assert abs(rinfo["rotation"]) in (90, 270)
+    assert rinfo["has_audio"] is False
+
+    sinfo = probe_video(str(short_audio_mp4))
+    assert (sinfo["width"], sinfo["height"]) == (128, 96)
+    assert sinfo["has_audio"] is True
+    assert sinfo["duration"] >= 0.95
+
+
+@pytest.mark.parametrize(
+    "pix_fmt,shape,dtype",
+    [
+        ("gray", (64, 64), np.uint8),
+        ("rgb24", (64, 64, 3), np.uint8),
+        ("rgb48le", (64, 64, 3), "<u2"),
+    ],
+)
+def test_bt709_args_encode_with_ffmpeg(tmp_path: Path, pix_fmt: str, shape: tuple[int, ...], dtype):
+    out = tmp_path / f"{pix_fmt}.mp4"
+    frame = np.zeros(shape, dtype=dtype).tobytes() * 2
+    cmd = [
+        find_ffmpeg(),
+        "-y",
+        *bt709_input_args(64, 64, 24.0, pix_fmt),
+        *bt709_output_vf_args(),
+        "-c:v",
+        "libx264",
+        "-pix_fmt",
+        "yuv420p",
+        str(out),
+    ]
+    proc = subprocess.run(cmd, input=frame, capture_output=True)
+    assert proc.returncode == 0, proc.stderr.decode(errors="replace")
+    probed = probe_video(str(out))
+    assert (probed["width"], probed["height"]) == (64, 64)
+
+
+def test_write_metadata_png_and_ffmetadata_file(tmp_path: Path):
+    frame = np.zeros((16, 16, 3), dtype=np.uint8)
+    png_path = tmp_path / "meta.png"
+    prompt = {"1": {"inputs": {"text": "a=b;c#d\\e"}}}
+    extra = {"workflow": {"nodes": [{"id": 1}]}}
+
+    write_metadata_png(frame, str(png_path), prompt, extra)
+    with Image.open(png_path) as img:
+        assert json.loads(img.info["prompt"]) == prompt
+        assert json.loads(img.info["workflow"]) == extra["workflow"]
+
+    assert write_ffmetadata_file(None, None) is None
+    assert write_ffmetadata_file({}, {}) is None
+
+    meta_path = write_ffmetadata_file(prompt, extra)
+    assert meta_path is not None
+    try:
+        text = Path(meta_path).read_text(encoding="utf-8")
+        assert text.startswith(";FFMETADATA1\n")
+        assert "prompt=" in text
+        assert "workflow=" in text
+        assert "comment=" in text
+    finally:
+        if os.path.exists(meta_path):
+            os.unlink(meta_path)
+
+
+def test_mux_audio_short_does_not_truncate_video(sample_mp4: Path, tmp_path: Path):
+    short_audio = {"waveform": torch.zeros(1, 2, 16000), "sample_rate": 44100}
+    out = tmp_path / "muxed.mp4"
+    result_path = mux_audio_and_metadata(
+        str(sample_mp4),
+        str(out),
+        short_audio,
+        1.0,
+        {"1": {}},
+        {"workflow": {"nodes": []}},
+    )
+    assert result_path == str(out)
+    probed = probe_video(str(out))
+    assert probed["duration"] >= 0.95
+    assert probed["has_audio"] is True
+
+    raw = subprocess.check_output(
+        [find_ffprobe(), "-v", "error", "-show_format", "-of", "json", str(out)],
+        text=True,
+    )
+    tags = json.loads(raw)["format"].get("tags", {})
+    assert "prompt" in tags
+    assert "workflow" in tags
+
+    # Verify audio=None and empty metadata path works cleanly too
+    out_silent = tmp_path / "silent.mp4"
+    mux_audio_and_metadata(str(sample_mp4), str(out_silent), None, 1.0, None, None)
+    probed_silent = probe_video(str(out_silent))
+    assert probed_silent["has_audio"] is False
+    assert probed_silent["duration"] >= 0.95
+
+
+def test_find_ffmpeg_and_ffprobe_fallbacks(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
+    import _ffmpeg
+
+    assert os.path.isfile(find_ffmpeg())
+    assert os.path.isfile(find_ffprobe())
+
+    # Sibling ffprobe lookup next to find_ffmpeg() when ffprobe is not on PATH
+    fake_bin = tmp_path / "bin"
+    fake_bin.mkdir()
+    fake_ffmpeg = fake_bin / "ffmpeg.exe"
+    fake_ffprobe = fake_bin / "ffprobe.exe"
+    fake_ffmpeg.write_bytes(b"")
+    fake_ffprobe.write_bytes(b"")
+    monkeypatch.setattr(_ffmpeg.shutil, "which", lambda name: None)
+    monkeypatch.setattr(_ffmpeg, "find_ffmpeg", lambda: str(fake_ffmpeg))
+    assert find_ffprobe() == str(fake_ffprobe)
+
+    # Missing ffprobe raises RuntimeError
+    fake_ffprobe.unlink()
+    with pytest.raises(RuntimeError):
+        find_ffprobe()

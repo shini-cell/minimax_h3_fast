@@ -1,0 +1,365 @@
+"""Shared FFmpeg discovery, stream probing, geometry, color-tag, and mux utilities."""
+
+from __future__ import annotations
+
+import json
+import math
+import os
+import re
+import shutil
+import subprocess
+import tempfile
+from datetime import datetime
+from typing import Any
+
+import numpy as np
+from PIL import Image
+from PIL.PngImagePlugin import PngInfo
+
+_DATE_TOKEN_MAP = {
+    "yyyy": "%Y",
+    "yy": "%y",
+    "MM": "%m",
+    "dd": "%d",
+    "HH": "%H",
+    "hh": "%H",
+    "mm": "%M",
+    "ss": "%S",
+}
+_DATE_TOKEN_RE = re.compile(r"yyyy|yy|MM|dd|HH|hh|mm|ss")
+_DATE_BLOCK_RE = re.compile(r"%date:([^%]+)%")
+
+
+def find_ffmpeg() -> str:
+    """Locate ffmpeg executable via PATH or imageio_ffmpeg fallback."""
+    exe = shutil.which("ffmpeg")
+    if exe:
+        return exe
+    try:
+        import imageio_ffmpeg
+
+        exe = imageio_ffmpeg.get_ffmpeg_exe()
+        if exe and os.path.isfile(exe):
+            return exe
+    except Exception:
+        pass
+    raise RuntimeError("ffmpeg binary not found on PATH or via imageio_ffmpeg")
+
+
+def find_ffprobe() -> str:
+    """Locate ffprobe executable via PATH or next to find_ffmpeg()."""
+    exe = shutil.which("ffprobe")
+    if exe:
+        return exe
+    try:
+        ffmpeg_dir = os.path.dirname(find_ffmpeg())
+    except RuntimeError:
+        ffmpeg_dir = ""
+    if ffmpeg_dir:
+        for name in ("ffprobe.exe", "ffprobe"):
+            candidate = os.path.join(ffmpeg_dir, name)
+            if os.path.isfile(candidate):
+                return candidate
+    raise RuntimeError("ffprobe binary not found on PATH or alongside ffmpeg")
+
+
+def pad_17k5(n: int) -> int:
+    """Pad frame count up to the MiniMax H3 17k+5 temporal grid."""
+    return 5 if n <= 5 else 17 * math.ceil((n - 5) / 17) + 5
+
+
+def compute_target_size(src_w: int, src_h: int, megapixels: float, multiple: int = 32) -> tuple[int, int]:
+    """Compute binary-megapixel target size matching ComfyUI ImageScaleToTotalPixels."""
+    if src_w <= 0 or src_h <= 0 or megapixels <= 0 or multiple <= 0:
+        raise ValueError(
+            f"Invalid target size parameters: src=({src_w}, {src_h}), megapixels={megapixels}, multiple={multiple}"
+        )
+    total = megapixels * 1024 * 1024
+    scale = math.sqrt(total / (src_w * src_h))
+    w = max(multiple, round(src_w * scale / multiple) * multiple)
+    h = max(multiple, round(src_h * scale / multiple) * multiple)
+    return int(w), int(h)
+
+
+def expand_filename_prefix(prefix: str) -> str:
+    """Expand VHS-style %date:<fmt>% tokens in filename prefixes."""
+    now = datetime.now()
+
+    def _replace_block(match: re.Match[str]) -> str:
+        strftime_fmt = _DATE_TOKEN_RE.sub(lambda tok: _DATE_TOKEN_MAP[tok.group(0)], match.group(1))
+        return now.strftime(strftime_fmt)
+
+    return _DATE_BLOCK_RE.sub(_replace_block, prefix)
+
+
+def _parse_rate(rate_str: Any) -> float:
+    if not rate_str or rate_str == "0/0":
+        return 0.0
+    s = str(rate_str)
+    if "/" in s:
+        num_s, den_s = s.split("/", 1)
+        den = float(den_s)
+        return float(num_s) / den if den > 0 else 0.0
+    return float(s)
+
+
+def _parse_float(value: Any) -> float | None:
+    if value is None or value == "N/A":
+        return None
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def _parse_int(value: Any) -> int | None:
+    if value is None or value == "N/A":
+        return None
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def _extract_rotation(vstream: dict[str, Any]) -> int:
+    tags = vstream.get("tags") or {}
+    rot = _parse_float(tags.get("rotate"))
+    if rot is not None:
+        return int(round(rot))
+    for side_data in vstream.get("side_data_list") or []:
+        rot = _parse_float(side_data.get("rotation"))
+        if rot is not None:
+            return int(round(rot))
+    return 0
+
+
+def probe_video(path: str) -> dict[str, Any]:
+    """Probe video dimensions (post-rotation display size), fps, duration, frames, audio, rotation."""
+    cmd = [
+        find_ffprobe(),
+        "-v",
+        "error",
+        "-show_streams",
+        "-show_format",
+        "-of",
+        "json",
+        str(path),
+    ]
+    proc = subprocess.run(cmd, capture_output=True, text=True)
+    if proc.returncode != 0:
+        raise RuntimeError(f"ffprobe failed for {path}: {proc.stderr.strip()}")
+
+    data = json.loads(proc.stdout)
+    streams = data.get("streams") or []
+    fmt = data.get("format") or {}
+
+    vstream = next((s for s in streams if s.get("codec_type") == "video"), None)
+    if vstream is None:
+        raise RuntimeError(f"No video stream found in {path}")
+
+    has_audio = any(s.get("codec_type") == "audio" for s in streams)
+    rotation = _extract_rotation(vstream)
+
+    width = int(vstream["width"])
+    height = int(vstream["height"])
+    if abs(rotation) % 180 == 90:
+        width, height = height, width
+
+    fps = _parse_rate(vstream.get("avg_frame_rate"))
+    if fps <= 0:
+        fps = _parse_rate(vstream.get("r_frame_rate"))
+
+    nb_frames = _parse_int(vstream.get("nb_frames"))
+    duration = _parse_float(vstream.get("duration"))
+    if duration is None:
+        duration = _parse_float(fmt.get("duration"))
+    if duration is None:
+        duration = (nb_frames / fps) if (nb_frames is not None and fps > 0) else 0.0
+
+    return {
+        "width": width,
+        "height": height,
+        "fps": fps,
+        "duration": duration,
+        "nb_frames": nb_frames,
+        "has_audio": has_audio,
+        "rotation": rotation,
+    }
+
+
+def bt709_input_args(w: int, h: int, fps: float, pix_fmt: str) -> list[str]:
+    """Build rawvideo stdin input arguments with BT.709 / full-range RGB tags."""
+    args = [
+        "-f",
+        "rawvideo",
+        "-pix_fmt",
+        pix_fmt,
+        "-s",
+        f"{w}x{h}",
+        "-r",
+        f"{fps}",
+        "-color_range",
+        "pc",
+    ]
+    if pix_fmt != "gray":
+        args.extend(["-colorspace", "rgb"])
+    args.extend(["-color_primaries", "bt709", "-color_trc", "bt709", "-i", "-"])
+    return args
+
+
+def bt709_output_vf_args() -> list[str]:
+    """Build RGB->YUV BT.709 TV-range filter and stream color tags."""
+    return [
+        "-vf",
+        "scale=out_color_matrix=bt709",
+        "-color_range",
+        "tv",
+        "-colorspace",
+        "bt709",
+        "-color_primaries",
+        "bt709",
+        "-color_trc",
+        "bt709",
+    ]
+
+
+def write_metadata_png(
+    frame_u8: np.ndarray,
+    png_path: str,
+    prompt: dict | None,
+    extra_pnginfo: dict | None,
+) -> None:
+    """Save a companion PNG frame carrying ComfyUI prompt and extra_pnginfo metadata."""
+    parent = os.path.dirname(os.path.abspath(png_path))
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    pnginfo = PngInfo()
+    has_meta = False
+    if prompt:
+        pnginfo.add_text("prompt", json.dumps(prompt))
+        has_meta = True
+    if extra_pnginfo:
+        for key, value in extra_pnginfo.items():
+            pnginfo.add_text(str(key), json.dumps(value))
+            has_meta = True
+    img = Image.fromarray(np.asarray(frame_u8, dtype=np.uint8))
+    img.save(png_path, pnginfo=pnginfo if has_meta else None)
+
+
+def _escape_ffmetadata(value: str) -> str:
+    value = str(value).replace("\r\n", "\n").replace("\r", "\n")
+    value = value.replace("\\", "\\\\")
+    value = value.replace(";", "\\;")
+    value = value.replace("#", "\\#")
+    value = value.replace("=", "\\=")
+    value = value.replace("\n", "\\\n")
+    return value
+
+
+def write_ffmetadata_file(prompt: dict | None, extra_pnginfo: dict | None) -> str | None:
+    """Write escaped ;FFMETADATA1 tags to a closed temp file, or None when empty."""
+    if not prompt and not extra_pnginfo:
+        return None
+
+    lines = [";FFMETADATA1"]
+    comment_obj: dict[str, Any] = {}
+    if prompt:
+        lines.append(f"prompt={_escape_ffmetadata(json.dumps(prompt))}")
+        comment_obj["prompt"] = prompt
+    if extra_pnginfo:
+        for key, value in extra_pnginfo.items():
+            lines.append(f"{_escape_ffmetadata(str(key))}={_escape_ffmetadata(json.dumps(value))}")
+            comment_obj[key] = value
+    if "comment" not in (extra_pnginfo or {}):
+        lines.append(f"comment={_escape_ffmetadata(json.dumps(comment_obj))}")
+
+    fd, path = tempfile.mkstemp(prefix="ffmeta_", suffix=".txt")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
+            handle.write("\n".join(lines) + "\n")
+    except Exception:
+        if os.path.exists(path):
+            os.unlink(path)
+        raise
+    return path
+
+
+def _encode_audio_f32le(audio: dict | None) -> tuple[bytes, int, int] | None:
+    if not audio:
+        return None
+    wav = audio.get("waveform")
+    if wav is None or wav.numel() == 0:
+        return None
+    if wav.ndim == 1:
+        wav = wav.unsqueeze(0).unsqueeze(0)
+    elif wav.ndim == 2:
+        wav = wav.unsqueeze(0)
+    wav0 = wav[0]
+    channels = int(wav0.shape[0])
+    sample_rate = int(audio.get("sample_rate", 44100))
+    raw = wav0.detach().cpu().float().transpose(0, 1).contiguous().numpy().astype("<f4", copy=False).tobytes()
+    return raw, sample_rate, channels
+
+
+def mux_audio_and_metadata(
+    video_path: str,
+    out_path: str,
+    audio: dict | None,
+    video_duration: float,
+    prompt: dict | None,
+    extra_pnginfo: dict | None,
+) -> str:
+    """Stream-copy video while muxing padded AAC audio and MP4 metadata."""
+    out_dir = os.path.dirname(os.path.abspath(out_path))
+    if out_dir:
+        os.makedirs(out_dir, exist_ok=True)
+
+    same_path = os.path.abspath(video_path) == os.path.abspath(out_path)
+    target_path = out_path
+    tmp_out: str | None = None
+    if same_path:
+        fd, tmp_out = tempfile.mkstemp(prefix="mux_", suffix=".mp4", dir=out_dir or None)
+        os.close(fd)
+        target_path = tmp_out
+
+    meta_path = write_ffmetadata_file(prompt, extra_pnginfo)
+    encoded_audio = _encode_audio_f32le(audio)
+
+    try:
+        cmd = [find_ffmpeg(), "-y", "-i", str(video_path)]
+        next_idx = 1
+        maps = ["-map", "0:v:0"]
+        audio_args: list[str] = []
+        audio_bytes: bytes | None = None
+
+        if encoded_audio is not None:
+            audio_bytes, sr, ch = encoded_audio
+            cmd.extend(["-f", "f32le", "-ar", str(sr), "-ac", str(ch), "-i", "-"])
+            maps.extend(["-map", f"{next_idx}:a:0"])
+            next_idx += 1
+            if video_duration > 0:
+                audio_args.extend(["-af", f"apad=whole_dur={video_duration:.6f}"])
+            audio_args.extend(["-c:a", "aac", "-b:a", "192k", "-shortest"])
+
+        meta_args: list[str] = []
+        if meta_path is not None:
+            cmd.extend(["-i", meta_path])
+            meta_args.extend(["-map_metadata", str(next_idx), "-movflags", "+faststart+use_metadata_tags"])
+        else:
+            meta_args.extend(["-movflags", "+faststart"])
+
+        cmd.extend([*maps, "-c:v", "copy", *audio_args, *meta_args, str(target_path)])
+        proc = subprocess.run(cmd, input=audio_bytes, capture_output=True)
+        if proc.returncode != 0:
+            raise RuntimeError(
+                f"ffmpeg mux failed ({proc.returncode}): {proc.stderr.decode(errors='replace')}"
+            )
+        if tmp_out is not None:
+            os.replace(tmp_out, out_path)
+            tmp_out = None
+        return str(out_path)
+    finally:
+        if meta_path is not None and os.path.exists(meta_path):
+            os.unlink(meta_path)
+        if tmp_out is not None and os.path.exists(tmp_out):
+            os.unlink(tmp_out)
