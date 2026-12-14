@@ -8,6 +8,7 @@ const PREVIEW_NODES = new Set([
 ]);
 
 const PLACEHOLDER_WIDGET = "minimax_layout_placeholder";
+const MIN_PREVIEW_HEIGHT = 60;
 
 function isPreviewWidget(w) {
     if (!w || w.name === PLACEHOLDER_WIDGET) return false;
@@ -22,6 +23,31 @@ function isPreviewWidget(w) {
         return Boolean(w.element.querySelector("video, img"));
     }
     return false;
+}
+
+function makePreviewResizable(w, hidden) {
+    if (!w) return;
+    w.computeSize = () => (hidden ? [0, -4] : [0, MIN_PREVIEW_HEIGHT]);
+    if (w.options && typeof w.options === "object") {
+        w.options.getMinHeight = () => (hidden ? 0 : MIN_PREVIEW_HEIGHT);
+    }
+    if (w.element) {
+        w.element.hidden = hidden;
+        w.element.style.display = hidden ? "none" : "flex";
+        w.element.style.alignItems = "center";
+        w.element.style.justifyContent = "center";
+        w.element.style.width = "100%";
+        w.element.style.height = "100%";
+        w.element.style.overflow = "hidden";
+        for (const media of w.element.querySelectorAll?.("video, img") || []) {
+            media.style.width = "100%";
+            media.style.height = "100%";
+            media.style.objectFit = "contain";
+            if (hidden && media.tagName === "VIDEO") {
+                media.pause?.();
+            }
+        }
+    }
 }
 
 function removePlaceholder(node, resize = true) {
@@ -46,34 +72,34 @@ function addPlaceholder(node) {
     const isCompare = node.comfyClass === "VideoCompareFilesFast" || node.type === "VideoCompareFilesFast";
     const pw = isCompare ? 1536 : 768;
     const ph = 1344;
-    const aspect = ph / pw;
 
     const wrap = document.createElement("div");
     wrap.style.cssText =
-        "width:100%;box-sizing:border-box;display:flex;align-items:center;justify-content:center;" +
+        "width:100%;height:100%;box-sizing:border-box;display:flex;align-items:center;justify-content:center;" +
         "background:repeating-linear-gradient(45deg,#1e1e24,#1e1e24 10px,#26262f 10px,#26262f 20px);" +
         "border:1px dashed #666;border-radius:6px;color:#bbb;font:12px/1.4 monospace;text-align:center;" +
-        `aspect-ratio:${pw}/${ph};overflow:hidden;pointer-events:none;user-select:none;`;
+        "overflow:hidden;pointer-events:none;user-select:none;";
     wrap.innerHTML = `<div><div>Layout Placeholder</div><div style="opacity:0.75">${pw}×${ph}</div></div>`;
 
     const widget = node.addDOMWidget(PLACEHOLDER_WIDGET, "preview", wrap, {
         serialize: false,
         hideOnZoom: false,
+        getMinHeight: () => MIN_PREVIEW_HEIGHT,
     });
     widget.serialize = false;
-    widget.computeSize = (width) => {
-        const w = Math.max(160, (width || node.size?.[0] || 280) - 20);
-        return [w, Math.round(w * aspect) + 12];
-    };
+    widget.computeSize = () => [0, MIN_PREVIEW_HEIGHT];
 
     const computed = node.computeSize?.();
     if (computed) {
-        node.setSize([Math.max(node.size?.[0] ?? 0, computed[0]), computed[1]]);
+        const curW = Math.max(node.size?.[0] ?? 280, computed[0]);
+        const targetPreviewH = Math.min(320, Math.round((curW - 20) * (ph / pw)));
+        const targetH = Math.max(node.size?.[1] ?? 0, computed[1] - MIN_PREVIEW_HEIGHT + targetPreviewH);
+        node.setSize([curW, targetH]);
     }
     node.setDirtyCanvas?.(true, true);
 }
 
-function applyPreviewVisibility(node) {
+function applyPreviewVisibility(node, resize = true) {
     const hidden = Boolean(node.properties?.hidePreview);
 
     if (hidden) {
@@ -86,39 +112,9 @@ function applyPreviewVisibility(node) {
     if (Array.isArray(node.widgets)) {
         for (const w of node.widgets) {
             if (!isPreviewWidget(w)) continue;
-            if (hidden) {
-                if (!w._minimaxSizePatched) {
-                    w._minimaxHadOwnComputeSize = Object.prototype.hasOwnProperty.call(w, "computeSize");
-                    w._minimaxOrigComputeSize = w.computeSize;
-                    w._minimaxSizePatched = true;
-                }
-                w.computeSize = () => [0, -4];
-                w.hidden = true;
-                if (w.element) {
-                    w.element.hidden = true;
-                    w.element.style.display = "none";
-                    for (const v of w.element.querySelectorAll?.("video") || []) {
-                        v.pause?.();
-                    }
-                }
-            } else {
-                if (w._minimaxSizePatched) {
-                    if (w._minimaxHadOwnComputeSize) {
-                        w.computeSize = w._minimaxOrigComputeSize;
-                    } else {
-                        delete w.computeSize;
-                    }
-                    delete w._minimaxSizePatched;
-                    delete w._minimaxHadOwnComputeSize;
-                    delete w._minimaxOrigComputeSize;
-                }
-                w.hidden = false;
-                delete w.hidden;
-                if (w.element) {
-                    w.element.hidden = false;
-                    w.element.style.display = "";
-                }
-            }
+            w.hidden = hidden;
+            if (!hidden) delete w.hidden;
+            makePreviewResizable(w, hidden);
         }
     }
 
@@ -132,15 +128,17 @@ function applyPreviewVisibility(node) {
         delete node._minimaxHiddenImgs;
     }
 
-    const computed = node.computeSize?.();
-    if (computed) {
-        const targetH = hidden
-            ? computed[1]
-            : Math.max(computed[1], node._minimaxExpandedHeight ?? 0);
-        node.setSize([Math.max(node.size?.[0] ?? 0, computed[0]), targetH]);
-    }
-    if (!hidden) {
-        delete node._minimaxExpandedHeight;
+    if (resize) {
+        const computed = node.computeSize?.();
+        if (computed) {
+            const targetH = hidden
+                ? computed[1]
+                : Math.max(computed[1], node._minimaxExpandedHeight ?? node.size?.[1] ?? computed[1]);
+            node.setSize([Math.max(node.size?.[0] ?? 0, computed[0]), targetH]);
+        }
+        if (!hidden) {
+            delete node._minimaxExpandedHeight;
+        }
     }
     node.setDirtyCanvas?.(true, true);
 }
@@ -164,12 +162,17 @@ app.registerExtension({
     async beforeRegisterNodeDef(nodeType, nodeData) {
         if (!PREVIEW_NODES.has(nodeData?.name)) return;
 
+        const origOnNodeCreated = nodeType.prototype.onNodeCreated;
+        nodeType.prototype.onNodeCreated = function (...args) {
+            const res = origOnNodeCreated?.apply(this, args);
+            requestAnimationFrame(() => applyPreviewVisibility(this, false));
+            return res;
+        };
+
         const origOnConfigure = nodeType.prototype.onConfigure;
         nodeType.prototype.onConfigure = function (...args) {
             const res = origOnConfigure?.apply(this, args);
-            if (this.properties?.hidePreview) {
-                requestAnimationFrame(() => applyPreviewVisibility(this));
-            }
+            requestAnimationFrame(() => applyPreviewVisibility(this, Boolean(this.properties?.hidePreview)));
             return res;
         };
 
@@ -177,9 +180,7 @@ app.registerExtension({
         nodeType.prototype.onExecuted = function (...args) {
             removePlaceholder(this, false);
             const res = origOnExecuted?.apply(this, args);
-            if (this.properties?.hidePreview) {
-                requestAnimationFrame(() => applyPreviewVisibility(this));
-            }
+            requestAnimationFrame(() => applyPreviewVisibility(this, Boolean(this.properties?.hidePreview)));
             return res;
         };
 
@@ -200,7 +201,7 @@ app.registerExtension({
                     callback: () => {
                         this.properties = this.properties || {};
                         this.properties.hidePreview = !hidden;
-                        applyPreviewVisibility(this);
+                        applyPreviewVisibility(this, true);
                     },
                 },
                 {
@@ -211,7 +212,7 @@ app.registerExtension({
                         } else {
                             if (this.properties?.hidePreview) {
                                 this.properties.hidePreview = false;
-                                applyPreviewVisibility(this);
+                                applyPreviewVisibility(this, true);
                             }
                             addPlaceholder(this);
                         }
