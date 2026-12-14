@@ -1,0 +1,138 @@
+"""Unit and real-ffmpeg integration tests for MaskPrepFast and MaskVideoPreviewFast."""
+
+from __future__ import annotations
+
+import os
+from pathlib import Path
+
+import pytest
+import torch
+
+from _ffmpeg import probe_video
+from mask_nodes import (
+    MaskPrepFast,
+    MaskVideoPreviewFast,
+    prep_mask_single_channel,
+    render_mask_preview_video,
+)
+
+
+def test_prep_mask_accepts_3d_and_4d_resizes_pads_grows():
+    m3 = torch.zeros(10, 32, 32)
+    m3[:, 14:18, 14:18] = 1.0
+    out3 = prep_mask_single_channel(
+        m3, target_width=64, target_height=64, target_frames=22, grow=4, blur=2
+    )
+    assert out3.shape == (22, 64, 64) and out3.dtype == torch.float32
+    assert out3[0].sum() > (8 * 8)  # dilated beyond scaled 4x4 box
+    assert torch.equal(out3[21], out3[9])  # tail padded
+
+    m4 = m3.unsqueeze(-1).repeat(1, 1, 1, 3)
+    out4 = prep_mask_single_channel(
+        m4, target_width=64, target_height=64, target_frames=22, grow=4, blur=2
+    )
+    assert torch.allclose(out3, out4)
+
+
+def test_prep_mask_erode_invert_bchw_and_node_execute():
+    bchw = torch.zeros(3, 1, 32, 32)
+    bchw[:, :, 8:24, 8:24] = 1.0
+    eroded = prep_mask_single_channel(bchw, grow=-2, blur=0, invert=False)
+    assert eroded.shape == (3, 32, 32)
+    assert eroded[0].sum() < (16 * 16)
+
+    inverted = prep_mask_single_channel(bchw, grow=0, blur=0, invert=True)
+    assert inverted[0, 16, 16].item() == pytest.approx(0.0)
+    assert inverted[0, 0, 0].item() == pytest.approx(1.0)
+
+    schema = MaskPrepFast.define_schema()
+    assert schema.node_id == "MaskPrepFast"
+    node_out = MaskPrepFast.execute(
+        mask=bchw,
+        grow=2,
+        blur=0,
+        threshold=0.5,
+        invert=False,
+        target_width=48,
+        target_height=48,
+        target_frames=5,
+    )
+    assert node_out[0].shape == (5, 48, 48)
+    assert torch.equal(node_out[0][4], node_out[0][2])
+
+
+def test_render_mask_preview_overlay_and_raw_bw(tmp_path: Path):
+    vid = torch.full((22, 64, 96, 3), 0.25)
+    msk = torch.zeros(22, 64, 96)
+    msk[:, 16:48, 24:72] = 1.0
+    p_overlay = tmp_path / "overlay.mp4"
+    p_raw = tmp_path / "raw.mp4"
+    render_mask_preview_video(msk, str(p_overlay), 24.0, video=vid, active_frames=12)
+    render_mask_preview_video(msk, str(p_raw), 24.0, video=None, active_frames=12)
+    assert probe_video(str(p_overlay))["width"] == 96
+    assert probe_video(str(p_raw))["width"] == 96
+    assert abs(probe_video(str(p_raw))["duration"] - 0.5) < 0.1
+
+
+def test_mask_video_preview_node_execute_temp_and_saved(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    import folder_paths
+
+    temp_dir = tmp_path / "temp"
+    out_dir = tmp_path / "output"
+    temp_dir.mkdir()
+    out_dir.mkdir()
+    monkeypatch.setattr(folder_paths, "get_temp_directory", lambda: str(temp_dir))
+    monkeypatch.setattr(folder_paths, "get_output_directory", lambda: str(out_dir))
+
+    schema = MaskVideoPreviewFast.define_schema()
+    assert schema.node_id == "MaskVideoPreviewFast"
+    assert schema.is_output_node is True
+
+    msk = torch.zeros(6, 32, 48)
+    msk[:, 8:24, 12:36] = 1.0
+    res_temp = MaskVideoPreviewFast.execute(
+        mask=msk,
+        fps=24.0,
+        filename_prefix="sub/mask_prev",
+        save_output=False,
+        active_frames=4,
+    )
+    temp_path = res_temp[0]
+    assert os.path.isfile(temp_path)
+    assert str(temp_dir) in temp_path
+    ui_temp = res_temp.ui.as_dict()
+    assert ui_temp["images"][0]["type"] == "temp"
+    assert ui_temp["images"][0]["subfolder"] == "sub"
+
+    vid = torch.full((6, 64, 64, 3), 0.2)
+    res_out = MaskVideoPreviewFast.execute(
+        mask=msk,
+        fps=24.0,
+        filename_prefix="saved_mask",
+        save_output=True,
+        video=vid,
+        color="255, 0, 128",
+        active_frames=6,
+    )
+    out_path = res_out[0]
+    assert os.path.isfile(out_path)
+    assert str(out_dir) in out_path
+    probed = probe_video(out_path)
+    assert (probed["width"], probed["height"]) == (64, 64)
+    assert res_out.ui.as_dict()["images"][0]["type"] == "output"
+
+
+def test_render_mask_preview_resizes_mismatched_mask_and_validates_inputs(tmp_path: Path):
+    vid = torch.full((4, 64, 96, 3), 0.25)
+    small_msk = torch.ones(4, 32, 48)
+    out = tmp_path / "resized_overlay.mp4"
+    render_mask_preview_video(small_msk, str(out), 24.0, video=vid, chunk_size=2)
+    probed = probe_video(str(out))
+    assert (probed["width"], probed["height"]) == (96, 64)
+    assert probed["nb_frames"] == 4
+
+    with pytest.raises(ValueError):
+        render_mask_preview_video(small_msk, str(tmp_path / "bad.mp4"), 24.0, video=vid, color="bad")
+    with pytest.raises(ValueError):
+        render_mask_preview_video(torch.zeros(0, 32, 32), str(tmp_path / "empty.mp4"), 24.0)
+
