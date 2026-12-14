@@ -41,6 +41,8 @@ class SAM3_DetectFast(io.ComfyNode):
                                tooltip="ViT resolution: 672 (~2.5x faster, exact 2x2 windows), 840 (~1.5x), 1008 (native)"),
                 io.Boolean.Input("presence_gating", display_name="presence_gating", default=False,
                                  tooltip="Multiply query score by image presence score to suppress absent/occluded false positives"),
+                io.Int.Input("active_frames", display_name="active_frames", default=0, min=0, max=100000, optional=True,
+                             tooltip="Only run detection on the first N active frames; padded tail frames copy the last active mask (0 = all frames)"),
             ],
             outputs=[
                 io.Mask.Output("masks"),
@@ -59,10 +61,15 @@ class SAM3_DetectFast(io.ComfyNode):
         frame_stride=1,
         detect_size="672",
         presence_gating=False,
+        active_frames=0,
     ) -> io.NodeOutput:
         B, H, W, _ = image.shape
         idev = comfy.model_management.intermediate_device()
         sz = int(detect_size)
+        eff_b = B if not active_frames or active_frames <= 0 else min(active_frames, B)
+        out = torch.zeros((B, H, W), dtype=torch.float32, device=idev)
+        if eff_b == 0:
+            return io.NodeOutput(out)
 
         comfy.model_management.load_model_gpu(model)
         device = comfy.model_management.get_torch_device()
@@ -77,14 +84,13 @@ class SAM3_DetectFast(io.ComfyNode):
 
         cond_list = _extract_text_prompts(conditioning, device, dtype) if conditioning else []
         if not cond_list:
-            return io.NodeOutput(torch.zeros(B, H, W, device=idev))
+            return io.NodeOutput(out)
 
-        sample_indices = list(range(0, B, frame_stride))
-        if B > 1 and sample_indices[-1] != B - 1:
-            sample_indices.append(B - 1)
+        sample_indices = list(range(0, eff_b, frame_stride))
+        if eff_b > 1 and sample_indices[-1] != eff_b - 1:
+            sample_indices.append(eff_b - 1)
 
         pbar = comfy.utils.ProgressBar(len(sample_indices))
-        sampled_masks = {}
         box_scale = torch.tensor([W, H, W, H], dtype=torch.float32)
 
         # Swap ViT global RoPE buffer temporarily when running at non-1008 resolution
@@ -217,27 +223,21 @@ class SAM3_DetectFast(io.ComfyNode):
                     del features, positions, seg_features, seg_positions, geo_cls
 
                     for i, fidx in enumerate(chunk_idx):
-                        sampled_masks[fidx] = (
-                            torch.zeros(H, W, device=idev) if unions[i] is None else unions[i].float().to(idev)
-                        )
+                        if unions[i] is not None:
+                            out[fidx] = unions[i].float().to(idev)
                         pbar.update(1)
         finally:
             if custom_freqs is not None:
                 trunk.freqs_cis = orig_freqs
 
-        if frame_stride == 1:
-            out = torch.stack([sampled_masks[t] for t in range(B)], dim=0)
-        else:
-            full = [None] * B
-            for idx_pos, s0 in enumerate(sample_indices):
-                full[s0] = sampled_masks[s0]
-                if idx_pos + 1 < len(sample_indices):
-                    s1 = sample_indices[idx_pos + 1]
-                    if s1 - s0 > 1:
-                        bridged = torch.maximum(sampled_masks[s0], sampled_masks[s1])
-                        for t in range(s0 + 1, s1):
-                            full[t] = bridged
-            out = torch.stack(full, dim=0)
+        if frame_stride > 1 and len(sample_indices) > 1:
+            for idx_pos in range(len(sample_indices) - 1):
+                s0, s1 = sample_indices[idx_pos], sample_indices[idx_pos + 1]
+                if s1 - s0 > 1:
+                    out[s0 + 1:s1] = torch.maximum(out[s0], out[s1])
+
+        if 0 < eff_b < B:
+            out[eff_b:] = out[eff_b - 1]
 
         return io.NodeOutput(out)
 

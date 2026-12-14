@@ -1,0 +1,346 @@
+"""Unit tests for SAM3_DetectFast pre-allocated buffer, stride bridging, and active_frames tail padding."""
+
+from __future__ import annotations
+
+import importlib.util
+import sys
+from pathlib import Path
+from types import ModuleType, SimpleNamespace
+
+import pytest
+import torch
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+
+
+def _install_fallback_stubs() -> None:
+    """Install minimal sys.modules stubs via setdefault only if conftest.py did not run."""
+    if "comfy_api.latest" in sys.modules:
+        return
+
+    def _pkg(name: str) -> ModuleType:
+        if name in sys.modules:
+            return sys.modules[name]
+        mod = ModuleType(name)
+        mod.__path__ = []
+        sys.modules.setdefault(name, mod)
+        if "." in name:
+            parent_name, attr = name.rsplit(".", 1)
+            parent = _pkg(parent_name)
+            if not hasattr(parent, attr):
+                setattr(parent, attr, sys.modules[name])
+        return sys.modules[name]
+
+    def _mod(name: str) -> ModuleType:
+        if name in sys.modules:
+            return sys.modules[name]
+        mod = ModuleType(name)
+        sys.modules.setdefault(name, mod)
+        if "." in name:
+            parent_name, attr = name.rsplit(".", 1)
+            parent = _pkg(parent_name)
+            if not hasattr(parent, attr):
+                setattr(parent, attr, sys.modules[name])
+        return sys.modules[name]
+
+    _pkg("comfy_api")
+    latest = _pkg("comfy_api.latest")
+    io_mod = _mod("comfy_api.latest.io")
+
+    class _IOItem:
+        def __init__(self, *args, **kwargs):
+            self.id = args[0] if args else kwargs.get("id")
+            for k, v in kwargs.items():
+                setattr(self, k, v)
+
+    class _Schema:
+        def __init__(self, **kwargs):
+            for k, v in kwargs.items():
+                setattr(self, k, v)
+
+    class _NodeOutput:
+        def __init__(self, *args):
+            self.args = args
+
+        @property
+        def result(self):
+            return self.args
+
+        def __getitem__(self, idx):
+            return self.args[idx]
+
+    class _ComfyNode:
+        pass
+
+    io_mod.Schema = _Schema
+    io_mod.NodeOutput = _NodeOutput
+    io_mod.ComfyNode = _ComfyNode
+    for name in ("Model", "Image", "Conditioning", "Float", "Int", "Combo", "Boolean", "Mask"):
+        setattr(io_mod, name, type(name, (), {"Input": _IOItem, "Output": _IOItem}))
+    latest.io = io_mod
+    latest.ComfyExtension = type("ComfyExtension", (), {})
+
+    _pkg("comfy")
+    mm = _mod("comfy.model_management")
+    mm.intermediate_device = lambda: torch.device("cpu")
+    mm.get_torch_device = lambda: torch.device("cpu")
+    mm.load_model_gpu = lambda *a, **kw: None
+    mm.throw_exception_if_processing_interrupted = lambda: None
+
+    utils = _mod("comfy.utils")
+    utils.ProgressBar = type("ProgressBar", (), {"__init__": lambda self, n: None, "update": lambda self, n=1: None})
+
+    ops = _mod("comfy.ops")
+    ops.cast_to_input = lambda w, inp, non_blocking=False: w.to(device=inp.device, dtype=inp.dtype)
+
+    for mod_name in ("comfy.audio", "comfy.model_prefetch", "comfy.nested_tensor", "comfy.quant_ops"):
+        _mod(mod_name)
+
+    _pkg("comfy.ldm")
+    _pkg("comfy.ldm.sam3")
+    _mod("comfy.ldm.sam3.detector").box_cxcywh_to_xyxy = lambda x: x
+    _mod("comfy.ldm.sam3.sam").rope_2d = lambda *a, **kw: None
+
+    _pkg("comfy.text_encoders")
+    _mod("comfy.text_encoders.llama").apply_rope = lambda *a, **kw: (None, None)
+    mm_te = _mod("comfy.text_encoders.minimax")
+    mm_te.QWEN_IMAGE_MEAN = (0.5, 0.5, 0.5)
+    mm_te.QWEN_IMAGE_STD = (0.5, 0.5, 0.5)
+    _mod("comfy.text_encoders.qwen_vl").smart_resize = lambda h, w, **kw: (h, w)
+
+    _pkg("comfy_extras")
+    sam3_ext = _mod("comfy_extras.nodes_sam3")
+    sam3_ext._extract_text_prompts = lambda *a, **kw: []
+    sam3_ext._refine_mask = lambda *a, **kw: None
+    mh3 = _mod("comfy_extras.nodes_minimax_h3")
+    mh3.CANVAS_MULTIPLE, mh3.FPS, mh3.REF_IMAGE_SHORT_EDGE = 32, 24, 768
+    mh3._empty_av_latent = mh3._encode_ref_audio = lambda *a, **kw: None
+    mh3._resize = lambda img, w, h: img
+    mh3.adapt_canvas = lambda w, h: (w, h)
+
+    _mod("nodes")
+    _mod("node_helpers")
+
+
+_install_fallback_stubs()
+
+
+def _load_plugin():
+    _install_fallback_stubs()
+    pkg_name = "minimax_h3_fast"
+    if pkg_name in sys.modules and hasattr(sys.modules[pkg_name], "SAM3_DetectFast"):
+        return sys.modules[pkg_name]
+    spec = importlib.util.spec_from_file_location(
+        pkg_name,
+        REPO_ROOT / "__init__.py",
+        submodule_search_locations=[str(REPO_ROOT)],
+    )
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[pkg_name] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def _expected_frame_mask(fidx: int, height: int = 64, width: int = 64) -> torch.Tensor:
+    """Disjoint horizontal 3-row stripe per frame index so unions and tail copies are unambiguous."""
+    m = torch.zeros((height, width), dtype=torch.float32)
+    r0 = (fidx * 4) % (height - 4)
+    m[r0:r0 + 3, :] = 1.0
+    return m
+
+
+def _build_mock_sam3(called_frames: list[int], empty_frames: set[int] | None = None):
+    empty_frames = empty_frames or set()
+    d_model = 8
+    fh, fw = 4, 4
+
+    def bb(batch_in: torch.Tensor):
+        cur_b, _, sz, _ = batch_in.shape
+        enc_feat = torch.zeros((cur_b, d_model, fh, fw), dtype=batch_in.dtype)
+        enc_pos = torch.zeros((cur_b, d_model, fh, fw), dtype=batch_in.dtype)
+        for i in range(cur_b):
+            fidx = int(round(batch_in[i, 0, sz // 2, sz // 2].item() * 100.0)) - 1
+            called_frames.append(fidx)
+            enc_feat[i, 0, 0, 0] = float(fidx)
+        return [enc_feat], [enc_pos], None, None
+
+    bb.trunk = SimpleNamespace(freqs_cis=None, img_size=1008, patch_size=14, embed_dim=64, num_heads=8, pos_embed=None)
+
+    def decoder(memory, pos_flat, text_embeddings, text_mask, _fh, _fw):
+        cur_b = memory.shape[0]
+        query_out = torch.zeros((cur_b, 2, d_model), dtype=memory.dtype)
+        query_out[:, 0, 0] = memory[:, 0, 0]
+        return {"decoder_output": query_out}
+
+    def dot_prod_scoring(query_out, text_embeddings, text_mask):
+        cur_b = query_out.shape[0]
+        scores = torch.full((cur_b, 2), 5.0)
+        for i in range(cur_b):
+            fidx = int(round(query_out[i, 0, 0].item()))
+            if fidx in empty_frames:
+                scores[i] = -5.0
+        return scores
+
+    def mask_predictor(q_kept, inst_feat_i):
+        fidx = int(round(inst_feat_i[0, 0, 0, 0].item()))
+        stripe = _expected_frame_mask(fidx)
+        logits = torch.where(stripe > 0, torch.tensor(10.0), torch.tensor(-10.0))
+        return logits.unsqueeze(0).unsqueeze(0).expand(-1, q_kept.shape[1], -1, -1)
+
+    geo_enc = SimpleNamespace(
+        cls_embed=SimpleNamespace(weight=torch.zeros(1, d_model)),
+        final_proj=lambda x: x,
+        norm=lambda x: x,
+        encode=[],
+        encode_norm=lambda x: x,
+    )
+    seg_head = SimpleNamespace(
+        d_model=d_model,
+        cross_attn_norm=lambda x: x,
+        cross_attend_prompt=lambda q, k, v, mask=None: torch.zeros_like(q),
+        pixel_decoder=lambda bf: bf[-1],
+        instance_seg_head=lambda x: x,
+        mask_predictor=mask_predictor,
+    )
+    detector = SimpleNamespace(
+        backbone={
+            "vision_backbone": bb,
+            "language_backbone": {"resizer": lambda emb: emb},
+        },
+        geometry_encoder=geo_enc,
+        segmentation_head=seg_head,
+        scalp=0,
+        transformer=SimpleNamespace(
+            encoder=lambda img_flat, pos_flat, te, tm: img_flat,
+            decoder=decoder,
+        ),
+        dot_prod_scoring=dot_prod_scoring,
+    )
+    model = SimpleNamespace(
+        model=SimpleNamespace(
+            get_dtype=lambda: torch.float32,
+            diffusion_model=SimpleNamespace(detector=detector),
+        )
+    )
+    return model
+
+
+def _encode_frame_indices(num_frames: int, height: int = 64, width: int = 64) -> torch.Tensor:
+    image = torch.zeros((num_frames, height, width, 3), dtype=torch.float32)
+    for t in range(num_frames):
+        image[t, :, :, 0] = (t + 1) / 100.0
+    return image
+
+
+def test_sam3_fast_active_frames_tail_pad_and_no_stack(monkeypatch):
+    plugin = _load_plugin()
+    called_frames: list[int] = []
+    model = _build_mock_sam3(called_frames)
+
+    monkeypatch.setattr(
+        plugin,
+        "_extract_text_prompts",
+        lambda cond, device, dtype: [(torch.ones(1, 2, 8, device=device, dtype=dtype), None, 5)],
+    )
+
+    def _forbid_stack(*args, **kwargs):
+        raise AssertionError("torch.stack must not be called by SAM3_DetectFast.execute")
+
+    monkeypatch.setattr(torch, "stack", _forbid_stack)
+
+    image = _encode_frame_indices(22, 64, 64)
+    result = plugin.SAM3_DetectFast.execute(
+        model=model,
+        image=image,
+        conditioning=["dummy"],
+        threshold=0.5,
+        refine_iterations=0,
+        batch_size=2,
+        frame_stride=2,
+        detect_size="672",
+        presence_gating=False,
+        active_frames=10,
+    )
+    out = result[0]
+
+    # 1. Backbone called only for [0, 2, 4, 6, 8, 9], never >= 10
+    assert called_frames == [0, 2, 4, 6, 8, 9]
+    assert all(idx < 10 for idx in called_frames)
+
+    # 2. Output shape & dtype
+    assert out.shape == (22, 64, 64)
+    assert out.dtype == torch.float32
+
+    # Sampled frames match expected per-frame stripe
+    for fidx in (0, 2, 4, 6, 8, 9):
+        assert torch.equal(out[fidx], _expected_frame_mask(fidx))
+
+    # 3. Tail frames out[10:] equal out[9] (not zeros, not out[8])
+    assert torch.equal(out[10:], out[9].unsqueeze(0).expand(12, -1, -1))
+    assert not torch.equal(out[10], out[8])
+
+    # 4. Stride gap frames (1, 3, 5, 7) match neighbor union
+    for gap_idx, s0, s1 in ((1, 0, 2), (3, 2, 4), (5, 4, 6), (7, 6, 8)):
+        assert torch.equal(out[gap_idx], torch.maximum(out[s0], out[s1]))
+
+
+def test_sam3_fast_schema_and_edge_cases(monkeypatch):
+    plugin = _load_plugin()
+    schema = plugin.SAM3_DetectFast.define_schema()
+    active_inp = next(inp for inp in schema.inputs if inp.id == "active_frames")
+    assert active_inp.default == 0
+    assert active_inp.min == 0
+    assert active_inp.max == 100000
+    assert active_inp.optional is True
+
+    def _forbid_stack(*args, **kwargs):
+        raise AssertionError("torch.stack must not be called")
+
+    monkeypatch.setattr(torch, "stack", _forbid_stack)
+
+    # Empty conditioning returns zero float32 tensor without invoking backbone
+    called_empty: list[int] = []
+    model_empty = _build_mock_sam3(called_empty)
+    monkeypatch.setattr(plugin, "_extract_text_prompts", lambda *a, **kw: [])
+    out_empty = plugin.SAM3_DetectFast.execute(
+        model=model_empty,
+        image=_encode_frame_indices(6, 32, 32),
+        conditioning=[],
+        active_frames=4,
+    )[0]
+    assert called_empty == []
+    assert out_empty.shape == (6, 32, 32)
+    assert out_empty.dtype == torch.float32
+    assert torch.count_nonzero(out_empty) == 0
+
+    # Zero-frame batch returns empty (0, H, W) float32 tensor without error
+    out_zero = plugin.SAM3_DetectFast.execute(
+        model=model_empty,
+        image=torch.zeros((0, 32, 32, 3), dtype=torch.float32),
+        conditioning=["dummy"],
+        active_frames=4,
+    )[0]
+    assert called_empty == []
+    assert out_zero.shape == (0, 32, 32)
+    assert out_zero.dtype == torch.float32
+
+    # active_frames=0 processes all frames and handles None union cleanly
+    called_all: list[int] = []
+    model_all = _build_mock_sam3(called_all, empty_frames={2})
+    monkeypatch.setattr(
+        plugin,
+        "_extract_text_prompts",
+        lambda cond, device, dtype: [(torch.ones(1, 2, 8, device=device, dtype=dtype), None, 5)],
+    )
+    out_all = plugin.SAM3_DetectFast.execute(
+        model=model_all,
+        image=_encode_frame_indices(5, 64, 64),
+        conditioning=["dummy"],
+        frame_stride=2,
+        active_frames=0,
+    )[0]
+    assert called_all == [0, 2, 4]
+    assert out_all.shape == (5, 64, 64)
+    assert torch.count_nonzero(out_all[2]) == 0
+    assert torch.equal(out_all[1], torch.maximum(out_all[0], out_all[2]))
+    assert torch.equal(out_all[3], torch.maximum(out_all[2], out_all[4]))
