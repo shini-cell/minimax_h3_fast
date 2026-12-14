@@ -1,0 +1,977 @@
+"""Drop-in fast replacement for ComfyUI's MiniMaxH3ReferenceToVideo node.
+
+Optimizations (all scoped to this node's execution, zero core file edits):
+1. Trim reference video to target/17k+5 length before resizing; skip no-op resize;
+   GPU bicubic antialias resize instead of single-threaded CPU PIL Lanczos.
+2. Run Qwen3-VL clip encode before Video VAE encode so Video VAE stays resident in
+   VRAM for downstream inpaint VAEEncode.
+3. Qwen3-VL: batch all equal-size video blocks into one ViT forward (sharing pos/rot
+   embeds and using batched SDPA with zero per-layer .tolist() GPU syncs), replace
+   dense LM causal_mask with native is_causal=True SDPA, run ViT+LM in bfloat16,
+   and unlock native NVFP4/INT8 matmuls (lifting both _full_precision_mm and
+   CLIP's comfy_force_cast_weights on quantized layers).
+4. MiniMaxH3VideoVAE: enable fused kitchen fp16_conv3d (fp16 accumulate + bias +
+   residual) + cuDNN benchmark, optional untiled / 512px / 256px-batched encode
+   with automatic OOM fallback, and pre-reserve VRAM so idle Qwen3-VL doesn't
+   starve the VAE encoder.
+5. Extra `ref_video_latent` output so inpaint workflows can reuse ref_video_0's VAE
+   latent directly instead of running a duplicate VAEEncode (when canvas <= 768x1344).
+"""
+
+import contextlib
+import logging
+import math
+import numbers
+import time
+
+import torch
+import torch.nn.functional as F
+
+import comfy.audio
+import comfy.model_management
+import comfy.model_prefetch
+import comfy.nested_tensor
+import comfy.ops
+import comfy.quant_ops
+import comfy.utils
+import node_helpers
+import nodes
+from comfy_api.latest import io
+from comfy_extras.nodes_minimax_h3 import (
+    CANVAS_MULTIPLE,
+    FPS,
+    REF_IMAGE_SHORT_EDGE,
+    _empty_av_latent,
+    _encode_ref_audio,
+    _resize,
+    adapt_canvas,
+)
+from comfy.text_encoders.llama import apply_rope
+from comfy.text_encoders.minimax import QWEN_IMAGE_MEAN, QWEN_IMAGE_STD
+from comfy.text_encoders.qwen_vl import smart_resize
+
+logger = logging.getLogger("MiniMaxH3FastRef")
+
+
+def _cuda_sync(device=None):
+    if torch.cuda.is_available():
+        torch.cuda.synchronize(device)
+
+
+def _resize_fast(image, width, height, mode="gpu_bicubic", chunk_size=64):
+    """[B, H, W, C] -> [B, height, width, 3]; no-op when size already matches."""
+    if image.shape[2] == width and image.shape[1] == height:
+        return image[..., :3]
+    if mode == "cpu_lanczos":
+        return _resize(image, width, height, "disabled")
+
+    src = image[..., :3]
+    orig_device = src.device
+    device = comfy.model_management.get_torch_device()
+    n = src.shape[0]
+    if n <= chunk_size:
+        x = src.to(device=device, dtype=torch.float32).movedim(-1, 1)
+        x = F.interpolate(x, size=(height, width), mode="bicubic", align_corners=False, antialias=True)
+        return x.clamp_(0.0, 1.0).movedim(1, -1).to(device=orig_device, dtype=src.dtype)
+
+    out = torch.empty((n, height, width, 3), dtype=src.dtype, device=orig_device)
+    for start in range(0, n, chunk_size):
+        end = min(start + chunk_size, n)
+        x = src[start:end].to(device=device, dtype=torch.float32).movedim(-1, 1)
+        x = F.interpolate(x, size=(height, width), mode="bicubic", align_corners=False, antialias=True)
+        out[start:end] = x.clamp_(0.0, 1.0).movedim(1, -1).to(device=orig_device, dtype=src.dtype)
+    return out
+
+
+def _fast_process_video_block(frames, patch_size=16, temporal_patch_size=2, merge_size=2,
+                              min_pixels=3136, max_pixels=12845056):
+    """[2, H, W, C] -> (flatten_patches, grid_thw); skips no-op F.interpolate."""
+    _, height, width, _ = frames.shape
+    imgs = frames[..., :3].permute(0, 3, 1, 2)
+    h_bar, w_bar = smart_resize(height, width, patch_size * merge_size, min_pixels, max_pixels)
+    if height != h_bar or width != w_bar:
+        imgs = F.interpolate(imgs, size=(h_bar, w_bar), mode="bilinear", align_corners=False)
+
+    mean = torch.tensor(QWEN_IMAGE_MEAN, device=imgs.device, dtype=imgs.dtype).view(1, 3, 1, 1)
+    std = torch.tensor(QWEN_IMAGE_STD, device=imgs.device, dtype=imgs.dtype).view(1, 3, 1, 1)
+    imgs = (imgs - mean) / std
+
+    grid_h = h_bar // patch_size
+    grid_w = w_bar // patch_size
+    patches = imgs.reshape(
+        1, temporal_patch_size, 3, grid_h // merge_size, merge_size,
+        patch_size, grid_w // merge_size, merge_size, patch_size,
+    )
+    patches = patches.permute(0, 3, 6, 4, 7, 2, 1, 5, 8)
+    flatten = patches.reshape(grid_h * grid_w, 3 * temporal_patch_size * patch_size * patch_size)
+    grid_thw = torch.tensor([[1, grid_h, grid_w]], device=frames.device, dtype=torch.long)
+    return flatten, grid_thw
+
+
+def _fast_vision_forward(visual, x, grid_thw, equal_blocks, use_prefetch=False):
+    """Batched Qwen3VLVisionModel forward: shared pos/rot embeds + batched SDPA (no .tolist() syncs)."""
+    x = visual.patch_embed(x)
+    if equal_blocks > 1:
+        pos_one = visual.fast_pos_embed_interpolate(grid_thw[:1]).to(device=x.device, dtype=x.dtype)
+        pos_embeds = pos_one.repeat(equal_blocks, 1)
+        rot_one = visual.rot_pos_emb(grid_thw[:1]).to(device=x.device)
+        rotary_pos_emb = rot_one.repeat(equal_blocks, 1)
+    else:
+        pos_embeds = visual.fast_pos_embed_interpolate(grid_thw).to(device=x.device, dtype=x.dtype)
+        rotary_pos_emb = visual.rot_pos_emb(grid_thw).to(device=x.device)
+
+    x = x + pos_embeds
+    seq_len = x.shape[0]
+    x = x.reshape(seq_len, -1)
+    rotary_pos_emb = rotary_pos_emb.reshape(seq_len, -1)
+    emb = torch.cat((rotary_pos_emb, rotary_pos_emb), dim=-1)
+    cos = emb.cos().unsqueeze(-2)
+    sin = emb.sin().unsqueeze(-2)
+    sin_half = sin.shape[-1] // 2
+    position_embeddings = (cos, sin[..., :sin_half], -sin[..., sin_half:])
+
+    block_len = seq_len // equal_blocks
+    deepstack_features = []
+    prefetch_queue = comfy.model_prefetch.make_prefetch_queue(
+        list(visual.blocks), x.device, {"prefetch_dynamic_vbars": use_prefetch}
+    )
+    try:
+        for layer_num, blk in enumerate(visual.blocks):
+            def core():
+                nonlocal x
+                attn = blk.attn
+                h = blk.norm1(x)
+                q, k, v = attn.qkv(h).reshape(seq_len, 3, attn.num_heads, -1).permute(1, 0, 2, 3).unbind(0)
+                q, k = apply_rope(q, k, position_embeddings)
+                q = q.view(equal_blocks, block_len, attn.num_heads, attn.head_dim).transpose(1, 2)
+                k = k.view(equal_blocks, block_len, attn.num_heads, attn.head_dim).transpose(1, 2)
+                v = v.view(equal_blocks, block_len, attn.num_heads, attn.head_dim).transpose(1, 2)
+                attn_out = comfy.ops.scaled_dot_product_attention(q, k, v, dropout_p=0.0, is_causal=False)
+                attn_out = attn_out.transpose(1, 2).reshape(seq_len, -1)
+                x = x + attn.proj(attn_out)
+                x = x + blk.mlp(blk.norm2(x))
+
+            comfy.model_prefetch.prefetch_queue_pop(
+                prefetch_queue, x.device, blk, x.dtype, core=core, enable_graph=False, malloc_scope="block"
+            )
+            if visual.deepstack_merger_list is not None and layer_num in visual.deepstack_visual_indexes:
+                deepstack_features.append(visual.deepstack_merger_list[visual.deepstack_visual_indexes.index(layer_num)](x))
+        comfy.model_prefetch.prefetch_queue_pop(prefetch_queue, x.device, None, malloc_scope="block")
+    except BaseException:
+        if prefetch_queue is not None:
+            comfy.model_prefetch.cleanup_prefetch_queues()
+        raise
+    merged = visual.merger(x)
+    if visual.deepstack_merger_list is not None:
+        return merged, deepstack_features
+    return merged
+
+
+def _causal_sdpa_attention(q, k, v, heads, mask=None, attn_precision=None,
+                           skip_reshape=False, skip_output_reshape=False, **kwargs):
+    """SDPA wrapper that passes is_causal=True when mask is None (enables FlashAttention causal skip)."""
+    if skip_reshape:
+        b, _, _, dim_head = q.shape
+    else:
+        b, _, dim_head = q.shape
+        dim_head //= heads
+        q = q.view(b, -1, heads, dim_head).transpose(1, 2)
+        k = k.view(b, -1, k.shape[-1] // dim_head, dim_head).transpose(1, 2)
+        v = v.view(b, -1, v.shape[-1] // dim_head, dim_head).transpose(1, 2)
+
+    sdpa_extra = {k_: v_ for k_, v_ in kwargs.items() if k_ in ("scale", "enable_gqa")}
+    out = comfy.ops.scaled_dot_product_attention(
+        q, k, v, attn_mask=mask, dropout_p=0.0, is_causal=(mask is None), **sdpa_extra
+    )
+    if not skip_output_reshape:
+        out = out.transpose(1, 2).reshape(b, -1, heads * dim_head)
+    return out
+
+
+def _make_fast_process_tokens(target_dtype, use_prefetch, stats):
+    """Drop-in replacement for SDClipModel.process_tokens with batched ViT + single-cat assembly."""
+    def fast_process_tokens(self, tokens, device):
+        t_start = time.perf_counter()
+        end_token = self.special_tokens.get("end", None)
+        pad_token = self.special_tokens.get("pad", -1)
+        cmp_token = pad_token if end_token is None else end_token
+
+        embeds_out = []
+        attention_masks = []
+        num_tokens = []
+        embeds_info = []
+
+        for x in tokens:
+            attention_mask = []
+            tokens_temp = []
+            other_embeds = []
+            eos = False
+            index = 0
+            left_pad = False
+            for y in x:
+                if isinstance(y, numbers.Integral):
+                    token = int(y)
+                    if index == 0 and token == pad_token:
+                        left_pad = True
+                    if eos or (left_pad and token == pad_token):
+                        attention_mask.append(0)
+                    else:
+                        attention_mask.append(1)
+                        left_pad = False
+                    tokens_temp.append(token)
+                    if not eos and token == cmp_token and not left_pad:
+                        if end_token is None:
+                            attention_mask[-1] = 0
+                        eos = True
+                else:
+                    other_embeds.append((index, y))
+                index += 1
+
+            tokens_embed = torch.tensor([tokens_temp], device=device, dtype=torch.long)
+            tokens_embed = self.transformer.get_input_embeddings()(tokens_embed, out_dtype=target_dtype)
+
+            # Batch all equal-resolution minimax_video_block embeds into one ViT forward per shape group.
+            precomputed = {}
+            visual = getattr(self.transformer, "visual", None)
+            if visual is not None and hasattr(visual, "fast_pos_embed_interpolate"):
+                shape_groups = {}
+                for pos_i, (_, raw_emb) in enumerate(other_embeds):
+                    if isinstance(raw_emb, dict) and raw_emb.get("type") == "image" and raw_emb.get("minimax_video_block", False):
+                        flatten, grid = _fast_process_video_block(raw_emb["data"])
+                        key = tuple(grid[0].tolist())
+                        shape_groups.setdefault(key, []).append((pos_i, flatten, grid))
+
+                for (_, gh, gw), group in shape_groups.items():
+                    n_blocks = len(group)
+                    cat_flatten = torch.cat([g[1] for g in group], dim=0).to(device=device, dtype=target_dtype)
+                    cat_grid = torch.cat([g[2] for g in group], dim=0)
+                    merged, deepstack = _fast_vision_forward(
+                        visual, cat_flatten, cat_grid, equal_blocks=n_blocks, use_prefetch=use_prefetch
+                    )
+                    merged_chunks = merged.chunk(n_blocks, dim=0)
+                    ds_chunks = [ds.chunk(n_blocks, dim=0) for ds in deepstack] if deepstack else []
+                    for idx_in_group, (pos_i, _, single_grid) in enumerate(group):
+                        ds_i = [c[idx_in_group] for c in ds_chunks]
+                        precomputed[pos_i] = (merged_chunks[idx_in_group], {"grid": single_grid, "deepstack": ds_i})
+
+            # Assemble tokens_embed in a single torch.cat (bit-exact indices with stock SDClipModel).
+            embed_parts = []
+            mask_parts = []
+            prev_tok_pos = 0
+            cur_out_len = 0
+            pad_extra = 0
+            embeds_info = []
+            hidden_dim = tokens_embed.shape[-1]
+
+            for pos_i, (orig_idx, raw_emb) in enumerate(other_embeds):
+                tok_split = orig_idx - pos_i
+                if tok_split > prev_tok_pos:
+                    embed_parts.append(tokens_embed[:, prev_tok_pos:tok_split])
+                    mask_parts.extend(attention_mask[prev_tok_pos:tok_split])
+                    cur_out_len += tok_split - prev_tok_pos
+                    prev_tok_pos = tok_split
+
+                emb = raw_emb
+                if torch.is_tensor(emb):
+                    emb = {"type": "embedding", "data": emb}
+
+                extra = None
+                emb_type = emb.get("type", None)
+                if pos_i in precomputed:
+                    emb, extra = precomputed[pos_i]
+                elif emb_type == "embedding":
+                    emb = emb.get("data", None)
+                elif hasattr(self.transformer, "preprocess_embed"):
+                    if emb_type == "image" and visual is not None and hasattr(visual, "fast_pos_embed_interpolate"):
+                        image, grid = comfy.text_encoders.qwen_vl.process_qwen2vl_images(
+                            emb["data"], patch_size=16, image_mean=[0.5, 0.5, 0.5], image_std=[0.5, 0.5, 0.5]
+                        )
+                        merged, deepstack = _fast_vision_forward(
+                            visual, image.to(device=device, dtype=target_dtype), grid, equal_blocks=1, use_prefetch=use_prefetch
+                        )
+                        emb, extra = merged, {"grid": grid, "deepstack": deepstack}
+                    else:
+                        emb, extra = self.transformer.preprocess_embed(emb, device=device)
+                else:
+                    emb = None
+
+                if emb is None:
+                    continue
+
+                emb = emb.view(1, -1, emb.shape[-1]).to(device=device, dtype=target_dtype)
+                emb_shape = emb.shape[1]
+                if emb.shape[-1] == hidden_dim:
+                    embeds_info.append({"type": emb_type, "index": cur_out_len, "size": emb_shape, "extra": extra})
+                    embed_parts.append(emb)
+                    mask_parts.extend([1] * emb_shape)
+                    cur_out_len += emb_shape
+                else:
+                    pad_extra += emb_shape
+                    logger.warning("Shape mismatch applying embedding: %d != %d", emb.shape[-1], hidden_dim)
+
+            if prev_tok_pos < tokens_embed.shape[1]:
+                embed_parts.append(tokens_embed[:, prev_tok_pos:])
+                mask_parts.extend(attention_mask[prev_tok_pos:])
+
+            if pad_extra > 0:
+                padd_embed = self.transformer.get_input_embeddings()(
+                    torch.tensor([[self.special_tokens["pad"]] * pad_extra], device=device, dtype=torch.long),
+                    out_dtype=target_dtype,
+                )
+                embed_parts.append(padd_embed)
+                mask_parts.extend([0] * pad_extra)
+
+            assembled = torch.cat(embed_parts, dim=1) if len(embed_parts) > 1 else (embed_parts[0] if embed_parts else tokens_embed)
+            embeds_out.append(assembled)
+            attention_masks.append(mask_parts)
+            num_tokens.append(sum(mask_parts))
+
+        _cuda_sync(device)
+        stats["vit"] += time.perf_counter() - t_start
+        return torch.cat(embeds_out), torch.tensor(attention_masks, device=device, dtype=torch.long), num_tokens, embeds_info
+
+    return fast_process_tokens
+
+
+def _make_fast_llama_forward(orig_forward, use_prefetch, stats):
+    """Avoid allocating dense [L, L] causal_mask when attention_mask is None & past_key_values is None,
+    and enable per-layer VBAR prefetch batching on dynamic patchers.
+    """
+    def fast_llama_forward(self, x, attention_mask=None, embeds=None, num_tokens=None,
+                           intermediate_output=None, final_layer_norm_intermediate=True,
+                           dtype=None, position_ids=None, embeds_info=[], past_key_values=None,
+                           input_ids=None, deepstack_embeds=None, visual_pos_masks=None,
+                           decode_buffers=None, freqs_cis=None):
+        if attention_mask is not None or past_key_values is not None or decode_buffers is not None:
+            return orig_forward(
+                x, attention_mask=attention_mask, embeds=embeds, num_tokens=num_tokens,
+                intermediate_output=intermediate_output,
+                final_layer_norm_intermediate=final_layer_norm_intermediate,
+                dtype=dtype, position_ids=position_ids, embeds_info=embeds_info,
+                past_key_values=past_key_values, input_ids=input_ids,
+                deepstack_embeds=deepstack_embeds, visual_pos_masks=visual_pos_masks,
+                decode_buffers=decode_buffers, freqs_cis=freqs_cis,
+            )
+
+        t_start = time.perf_counter()
+        x = embeds if embeds is not None else self.embed_tokens(x, out_dtype=dtype)
+        seq_len = x.shape[1]
+        stats["seq_len"] = seq_len
+        if freqs_cis is None:
+            if position_ids is None:
+                position_ids = torch.arange(0, seq_len, device=x.device).unsqueeze(0)
+            freqs_cis = self.compute_freqs_cis(position_ids, x.device)
+
+        intermediate = None
+        all_intermediate = None
+        only_layers = None
+        if intermediate_output is not None:
+            if isinstance(intermediate_output, list):
+                all_intermediate = []
+                only_layers = set(intermediate_output)
+            elif intermediate_output == "all":
+                all_intermediate = []
+                intermediate_output = None
+            elif intermediate_output < 0:
+                intermediate_output = len(self.layers) + intermediate_output
+
+        prefetch_queue = comfy.model_prefetch.make_prefetch_queue(
+            list(self.layers), x.device, {"prefetch_dynamic_vbars": use_prefetch}
+        )
+        try:
+            for i, layer in enumerate(self.layers):
+                if all_intermediate is not None and (only_layers is None or i in only_layers):
+                    all_intermediate.append(x.unsqueeze(1).clone())
+
+                def core():
+                    nonlocal x
+                    x, _ = layer(
+                        x=x,
+                        attention_mask=None,
+                        freqs_cis=freqs_cis,
+                        optimized_attention=_causal_sdpa_attention,
+                        past_key_value=None,
+                    )
+
+                comfy.model_prefetch.prefetch_queue_pop(
+                    prefetch_queue, x.device, layer, x.dtype, core=core, enable_graph=False, malloc_scope="block"
+                )
+                if deepstack_embeds is not None and i < len(deepstack_embeds):
+                    x[visual_pos_masks] = x[visual_pos_masks] + deepstack_embeds[i].to(x)
+                if i == intermediate_output:
+                    intermediate = x.clone()
+
+            comfy.model_prefetch.prefetch_queue_pop(prefetch_queue, x.device, None, malloc_scope="block")
+        except BaseException:
+            if prefetch_queue is not None:
+                comfy.model_prefetch.cleanup_prefetch_queues()
+            raise
+
+        if only_layers is not None and len(self.layers) in only_layers:
+            all_intermediate.append(x.unsqueeze(1).clone())
+        if self.norm is not None:
+            x = self.norm(x)
+        if all_intermediate is not None and only_layers is None:
+            all_intermediate.append(x.unsqueeze(1).clone())
+        if all_intermediate is not None:
+            intermediate = torch.cat(all_intermediate, dim=1)
+        if intermediate is not None and final_layer_norm_intermediate and self.norm is not None:
+            intermediate = self.norm(intermediate)
+
+        _cuda_sync(x.device)
+        stats["lm"] += time.perf_counter() - t_start
+        return x, intermediate
+
+    return fast_llama_forward
+
+
+def _inspect_clip_residency(clip, lm):
+    """Read-only telemetry of Qwen3-VL dynamic VBAR / RAM pin / file-slice residency."""
+    patcher = clip.patcher
+    is_dyn = bool(getattr(patcher, "is_dynamic", lambda: False)())
+    fast_disk = None
+    if is_dyn:
+        dyn_pins = getattr(patcher.model, "dynamic_pins", {})
+        ps = dyn_pins.get(patcher.load_device)
+        if ps is not None:
+            fast_disk = ps.get("fast_disk")
+    patches = len(getattr(patcher, "patches", {}) or {})
+    vbar_tot = vbar_sig = pin_cnt = fslice = gpu_cnt = 0
+    if lm is not None and hasattr(lm, "layers"):
+        for m in lm.layers.modules():
+            w = getattr(m, "weight", None)
+            if w is None:
+                continue
+            if hasattr(m, "_v"):
+                vbar_tot += 1
+                if getattr(m, "_v_signature", None) is not None:
+                    vbar_sig += 1
+                pins = m.__dict__.get("_pins") or {}
+                if any("pin" in v for v in pins.values() if isinstance(v, dict)):
+                    pin_cnt += 1
+            elif getattr(w, "device", None) is not None and w.device.type == "cuda":
+                gpu_cnt += 1
+            raw = w._qdata if isinstance(w, comfy.quant_ops.QuantizedTensor) else w
+            try:
+                if getattr(raw.untyped_storage(), "_comfy_tensor_file_slice", None) is not None:
+                    fslice += 1
+            except Exception:
+                pass
+    ram_gb = patcher.loaded_ram_size() / (2 ** 30) if is_dyn and hasattr(patcher, "loaded_ram_size") else 0.0
+    vram_gb = patcher.loaded_size() / (2 ** 30) if hasattr(patcher, "loaded_size") else 0.0
+    return {
+        "dyn": is_dyn, "fd": fast_disk, "patches": patches,
+        "vbar_tot": vbar_tot, "vbar_sig": vbar_sig, "pin_cnt": pin_cnt,
+        "fslice": fslice, "gpu_cnt": gpu_cnt, "ram_gb": ram_gb, "vram_gb": vram_gb,
+    }
+
+
+def _save_instance_attr(obj, name):
+    """Save an attribute only if it lives in obj.__dict__ (avoids storing bound-method cycles on restore)."""
+    if obj is not None and name in obj.__dict__:
+        return (True, obj.__dict__[name])
+    return (False, None)
+
+
+def _restore_instance_attr(obj, name, saved):
+    if obj is None:
+        return
+    had, val = saved
+    if had:
+        setattr(obj, name, val)
+    else:
+        obj.__dict__.pop(name, None)
+
+
+@contextlib.contextmanager
+def _fast_clip_context(clip, tokens, qwen_precision, stats):
+    """Load CLIP first, then unlock native quantized matmuls (lifting CLIP's comfy_force_cast_weights),
+    BF16 activations, batched ViT, and causal SDPA. Restores all state in finally without leaving
+    bound-method reference cycles on model instances.
+    """
+    t0 = time.perf_counter()
+    clip.load_model(tokens)
+    device = clip.patcher.load_device
+    _cuda_sync(device)
+    stats["clip_load"] = time.perf_counter() - t0
+
+    csm = clip.cond_stage_model
+    clip_attr = getattr(csm, "clip", None)
+    inner = getattr(csm, clip_attr, None) if clip_attr else None
+    transformer = getattr(inner, "transformer", None)
+    lm = getattr(transformer, "model", None)
+
+    pre = _inspect_clip_residency(clip, lm)
+    # Keep prefetch_dynamic_vbars=False: ComfyUI's prefetch_queue_pop only batches within
+    # the current layer (no L_{i+1} lookahead) and can regress cold disk/pin loading.
+    use_prefetch = False
+    stats["clip_pre"] = pre
+
+    use_bf16 = qwen_precision in ("bf16_quant", "bf16_force_nvfp4", "bf16") and comfy.model_management.should_use_bf16(device)
+    target_dtype = torch.bfloat16 if use_bf16 else torch.float32
+
+    saved_load_model = _save_instance_attr(clip, "load_model")
+    saved_process = _save_instance_attr(inner, "process_tokens")
+    saved_llama_fwd = _save_instance_attr(lm, "forward")
+    has_process = inner is not None and hasattr(inner, "process_tokens")
+    orig_llama_fwd = getattr(lm, "forward", None) if lm is not None else None
+
+    # Lift both _full_precision_mm and comfy_force_cast_weights on eligible quantized layers;
+    # CLIP.__init__ sets force_cast_weights=True which otherwise blocks ops.py:1637 _use_quantized.
+    # Note: qwen3vl_32b_minimax_h3_nvfp4_awq ships with full_precision_matrix_mult=True on all 350
+    # linear layers (weight-only storage). 'bf16_force_nvfp4' overrides that on Blackwell (SM>=10)
+    # using dynamic activation quantization.
+    saved_quant_flags = []
+    if qwen_precision in ("bf16_quant", "bf16_force_nvfp4") and use_bf16:
+        disabled = comfy.ops.get_disabled_quant_formats(device)
+        force_override = qwen_precision == "bf16_force_nvfp4"
+        for m in csm.modules():
+            if not isinstance(m, comfy.ops.MixedPrecisionOp):
+                continue
+            if not isinstance(getattr(m, "weight", None), comfy.quant_ops.QuantizedTensor):
+                continue
+            eligible = m.can_use_quantized_matmul(disabled)
+            if not eligible and force_override:
+                eligible = (
+                    m.quant_format in comfy.quant_ops.QUANT_ALGOS
+                    and m.quant_format not in m._disabled_formats
+                    and m.quant_format not in disabled
+                )
+            if eligible:
+                saved_quant_flags.append((m, m._full_precision_mm, getattr(m, "comfy_force_cast_weights", False)))
+                m._full_precision_mm = False
+                m.comfy_force_cast_weights = False
+    stats["quant_layers"] = len(saved_quant_flags)
+
+    try:
+        # Avoid re-running load_model inside encode_from_tokens_scheduled (which would reset comfy_force_cast_weights).
+        clip.load_model = lambda _tokens={}: clip.patcher
+        if has_process:
+            inner.process_tokens = _make_fast_process_tokens(target_dtype, use_prefetch, stats).__get__(inner, type(inner))
+        if lm is not None and orig_llama_fwd is not None:
+            lm.forward = _make_fast_llama_forward(orig_llama_fwd, use_prefetch, stats).__get__(lm, type(lm))
+        yield
+        stats["clip_post"] = _inspect_clip_residency(clip, lm)
+    finally:
+        _restore_instance_attr(clip, "load_model", saved_load_model)
+        _restore_instance_attr(inner, "process_tokens", saved_process)
+        _restore_instance_attr(lm, "forward", saved_llama_fwd)
+        orig_llama_fwd = None
+        for m, prev_fpmm, prev_fcw in saved_quant_flags:
+            m._full_precision_mm = prev_fpmm
+            m.comfy_force_cast_weights = prev_fcw
+
+
+def _make_fast_adaptive_encode(vae_tiling, max_batch, stats):
+    """Fast MiniMaxH3VideoVAE._adaptive_encode:
+    - 'off': untiled full-clip encode (1.0x pixels vs 1.78x at 256px tiles), OOM falls back to tiled_512 -> tiled_256
+    - 'tiled_512': 512x512 tiles (batched), OOM falls back to tiled_256
+    - 'tiled_256': exact stock 256x256 tile geometry, batched along dim=0
+    """
+    def run_tiled(self, x, tile_size, max_b):
+        orig_tile_size = self.tile_size
+        self.tile_size = tile_size
+        try:
+            height, width = x.shape[-2], x.shape[-1]
+            y_idx, y_len, y_overlap = self.split_tiles(height)
+            x_idx, x_len, x_overlap = self.split_tiles(width)
+        finally:
+            self.tile_size = orig_tile_size
+
+        coords = [
+            (i, j, i_pos, i_len, j_pos, j_len)
+            for i, (i_pos, i_len) in enumerate(zip(y_idx, y_len))
+            for j, (j_pos, j_len) in enumerate(zip(x_idx, x_len))
+        ]
+        tile_area = (y_len[0] * x_len[0]) / (256.0 * 256.0)
+        per_tile_mb = (150 if x.shape[2] == 1 else 1400) * tile_area * x.shape[0]
+        free = comfy.model_management.get_free_memory(x.device)
+        batch = max(1, min(max_b, len(coords), int(free // max(1, int(per_tile_mb * (2 ** 20))))))
+        stats["eff_batch"] = max(stats["eff_batch"], batch)
+
+        encoded = [None] * len(coords)
+        pos = 0
+        while pos < len(coords):
+            cur_batch = min(batch, len(coords) - pos)
+            group = coords[pos:pos + cur_batch]
+            tiles = [x[..., ip:ip + il, jp:jp + jl] for _, _, ip, il, jp, jl in group]
+            try:
+                if len(tiles) == 1:
+                    outs = (self._encode_moments(tiles[0]),)
+                else:
+                    outs = self._encode_moments(torch.cat(tiles, dim=0)).chunk(len(tiles), dim=0)
+            except torch.cuda.OutOfMemoryError:
+                if cur_batch == 1:
+                    raise
+                comfy.model_management.soft_empty_cache()
+                batch = max(1, cur_batch // 2)
+                continue
+            for offset, out_tile in enumerate(outs):
+                encoded[pos + offset] = out_tile
+            pos += cur_batch
+
+        nx = len(x_idx)
+        rows = [encoded[i * nx:(i + 1) * nx] for i in range(len(y_idx))]
+        latent_y_overlap = [o // self.vae_ratio for o in y_overlap]
+        latent_x_overlap = [o // self.vae_ratio for o in x_overlap]
+
+        result_rows = []
+        for i, row in enumerate(rows):
+            result_row = []
+            for j, tile in enumerate(row):
+                if i > 0:
+                    tile = self.blend(rows[i - 1][j], tile, latent_y_overlap[i - 1], dim=-2)
+                if j > 0:
+                    tile = self.blend(row[j - 1], tile, latent_x_overlap[j - 1], dim=-1)
+                if i < len(rows) - 1:
+                    tile = tile[..., :-latent_y_overlap[i], :]
+                if j < len(row) - 1:
+                    tile = tile[..., :, :-latent_x_overlap[j]]
+                result_row.append(tile)
+            result_rows.append(torch.cat(result_row, dim=-1))
+        return torch.cat(result_rows, dim=-2)
+
+    state = {"mode": vae_tiling}
+
+    def fast_adaptive_encode(self, x):
+        mode = state["mode"]
+        if mode == "off":
+            try:
+                stats["eff_mode"] = "off"
+                return self._encode_moments(x)
+            except torch.cuda.OutOfMemoryError:
+                comfy.model_management.soft_empty_cache()
+                logger.info("[MiniMaxH3FastRef] Untiled VAE encode OOM; falling back to tiled_768")
+                state["mode"] = mode = "tiled_768"
+
+        if mode == "tiled_768":
+            try:
+                stats["eff_mode"] = "tiled_768"
+                return run_tiled(self, x, 768, max_batch)
+            except torch.cuda.OutOfMemoryError:
+                comfy.model_management.soft_empty_cache()
+                logger.info("[MiniMaxH3FastRef] tiled_768 VAE encode OOM; falling back to tiled_512")
+                state["mode"] = mode = "tiled_512"
+
+        if mode == "tiled_512":
+            try:
+                stats["eff_mode"] = "tiled_512"
+                return run_tiled(self, x, 512, max_batch)
+            except torch.cuda.OutOfMemoryError:
+                comfy.model_management.soft_empty_cache()
+                logger.info("[MiniMaxH3FastRef] tiled_512 VAE encode OOM; falling back to tiled_256")
+                state["mode"] = mode = "tiled_256"
+
+        stats["eff_mode"] = "tiled_256"
+        return run_tiled(self, x, self.tile_size, max_batch)
+
+    return fast_adaptive_encode
+
+
+@contextlib.contextmanager
+def _fast_vae_context(vae, vae_tiling, vae_tile_batch, vae_fp16_accum, stats):
+    if vae is None:
+        yield
+        return
+    fsm = getattr(vae, "first_stage_model", None)
+    if fsm is None or not hasattr(fsm, "_adaptive_encode") or not hasattr(fsm, "split_tiles"):
+        yield
+        return
+    saved_adaptive = _save_instance_attr(fsm, "_adaptive_encode")
+
+    # Pre-reserve headroom for untiled / batched encode so idle Qwen3-VL is evicted cleanly before encoding.
+    t_load = time.perf_counter()
+    if vae_tiling == "off":
+        reserve_bytes = 16 * (2 ** 30)
+    elif vae_tiling == "tiled_768":
+        reserve_bytes = 10 * (2 ** 30)
+    elif vae_tiling == "tiled_512":
+        reserve_bytes = 6 * (2 ** 30)
+    else:
+        reserve_bytes = max(3, min(vae_tile_batch, 8)) * 1500 * (2 ** 20)
+    max_budget = int(comfy.model_management.get_total_memory(vae.device) * 0.75)
+    comfy.model_management.load_models_gpu(
+        [vae.patcher], memory_required=min(reserve_bytes, max_budget), force_full_load=vae.disable_offload
+    )
+    _cuda_sync(vae.device)
+    stats["vae_load"] = time.perf_counter() - t_load
+    stats["vae_dtype"] = str(vae.vae_dtype).replace("torch.", "")
+
+    prev_fp16_accum = getattr(torch.backends.cuda.matmul, "allow_fp16_accumulation", None)
+    prev_cudnn_bench = getattr(torch.backends.cudnn, "benchmark", None)
+    ck = getattr(comfy.quant_ops, "ck", None)
+    stats["fp16_conv3d"] = bool(
+        vae_fp16_accum and ck is not None and hasattr(ck, "fp16_conv3d") and vae.vae_dtype == torch.float16
+    )
+
+    try:
+        if vae_fp16_accum and prev_fp16_accum is not None:
+            torch.backends.cuda.matmul.allow_fp16_accumulation = True
+        if prev_cudnn_bench:
+            torch.backends.cudnn.benchmark = False
+        fsm._adaptive_encode = _make_fast_adaptive_encode(vae_tiling, vae_tile_batch, stats).__get__(fsm, type(fsm))
+        yield
+    finally:
+        _restore_instance_attr(fsm, "_adaptive_encode", saved_adaptive)
+        if vae_fp16_accum and prev_fp16_accum is not None:
+            torch.backends.cuda.matmul.allow_fp16_accumulation = prev_fp16_accum
+        if prev_cudnn_bench is not None:
+            torch.backends.cudnn.benchmark = prev_cudnn_bench
+
+
+class MiniMaxH3ReferenceToVideoFast(io.ComfyNode):
+    """Drop-in faster MiniMaxH3ReferenceToVideo with batched ViT, BF16/NVFP4 Qwen3-VL,
+    causal SDPA, fused fp16_conv3d + untiled/batched VAE encode, fast resize, and reusable
+    ref_video_latent output.
+    """
+
+    @classmethod
+    def define_schema(cls):
+        return io.Schema(
+            node_id="MiniMaxH3ReferenceToVideoFast",
+            description="Drop-in faster MiniMax H3 Reference to Video. Outputs reusable ref_video_latent to skip duplicate VAEEncode in inpaint workflows.",
+            display_name="MiniMax H3 Reference to Video (Fast)",
+            category="model/conditioning/minimax",
+            inputs=[
+                io.Clip.Input("clip"),
+                io.Vae.Input("vae", optional=True, tooltip="Video VAE. Without it reference images/videos only condition the text encoder."),
+                io.Vae.Input("audio_vae", optional=True, tooltip="Audio VAE. Without it reference audio only conditions the text encoder."),
+                io.String.Input("prompt", multiline=True, dynamic_prompts=True),
+                io.Int.Input("width", default=1344, min=32, max=nodes.MAX_RESOLUTION, step=32),
+                io.Int.Input("height", default=768, min=32, max=nodes.MAX_RESOLUTION, step=32),
+                io.Int.Input("length", default=124, min=5, max=3600, step=17, tooltip="Frame count at 24 fps, (124 = ~5s, trained range is ~124-362)"),
+                io.Combo.Input(
+                    "ref_image_size", options=["match", "max"], default="match",
+                    tooltip="Reference image sizing. 'match' scales to generation area; 'max' keeps 2048px short edge.",
+                ),
+                io.Combo.Input(
+                    "qwen_precision", options=["bf16_force_nvfp4", "bf16_quant", "bf16", "fp32"], default="bf16_force_nvfp4",
+                    tooltip="Qwen3-VL precision. 'bf16_force_nvfp4' forces native Blackwell NVFP4 matmuls on AWQ weight-only checkpoints; 'bf16_quant' honors checkpoint flags; 'bf16' uses BF16; 'fp32' matches stock precision.",
+                ),
+                io.Float.Input(
+                    "qwen_video_scale", default=1.0, min=0.25, max=1.0, step=0.05,
+                    tooltip="Downscale ONLY the 2fps frames sent to Qwen3-VL (Video VAE ref latents stay full res). 0.5 cuts Qwen tokens ~4x (major CLIP speedup) with minimal semantic loss.",
+                ),
+                io.Combo.Input(
+                    "vae_tiling", options=["tiled_768", "tiled_512", "tiled_256", "off"], default="tiled_768",
+                    tooltip="Video VAE encoder tiling. 'tiled_768' = 1x2 tiles on 768x1344 (1.14x pixels, half VRAM of untiled); 'tiled_512' = 2x3 tiles (1.52x); 'tiled_256' = stock 4x7 tiles (1.78x); 'off' = untiled (needs >=24GB free VRAM, can stall on workspace fallback).",
+                ),
+                io.Boolean.Input(
+                    "vae_fp16_accum", default=True,
+                    tooltip="Enable Comfy Kitchen fused fp16_conv3d (fp16 accumulate + fused bias/residual) during VAE encode.",
+                ),
+                io.Int.Input(
+                    "vae_tile_batch", default=4, min=1, max=16,
+                    tooltip="Spatial tiles encoded per batch when vae_tiling is tiled_512 or tiled_256 (auto-clamped to VRAM; 1 = stock).",
+                ),
+                io.Combo.Input(
+                    "resize_mode", options=["gpu_bicubic", "cpu_lanczos"], default="gpu_bicubic",
+                    tooltip="Resize backend when ref dimensions differ from canvas (always skipped when size already matches).",
+                ),
+                io.Autogrow.Input(
+                    "ref_images", optional=True,
+                    template=io.Autogrow.TemplatePrefix(
+                        input=io.Image.Input("ref_image", tooltip="Reference image (downscaled to 2048 short edge if larger, never upscaled)"),
+                        prefix="ref_image_", min=0, max=9,
+                    ),
+                ),
+                io.Autogrow.Input(
+                    "ref_videos", optional=True,
+                    template=io.Autogrow.TemplatePrefix(
+                        input=io.Image.Input("ref_video", tooltip="Reference video frames at 24 fps (2-15s)"),
+                        prefix="ref_video_", min=0, max=3,
+                    ),
+                ),
+                io.Autogrow.Input(
+                    "ref_video_audios", optional=True,
+                    template=io.Autogrow.TemplatePrefix(
+                        input=io.Audio.Input("ref_video_audio", tooltip="Soundtrack of the same-numbered reference video"),
+                        prefix="ref_video_audio_", min=0, max=3,
+                    ),
+                ),
+                io.Autogrow.Input(
+                    "ref_audios", optional=True,
+                    template=io.Autogrow.TemplatePrefix(
+                        input=io.Audio.Input("ref_audio", tooltip="Standalone reference audio"),
+                        prefix="ref_audio_", min=0, max=3,
+                    ),
+                ),
+            ],
+            outputs=[
+                io.Conditioning.Output(display_name="positive"),
+                io.Latent.Output(display_name="LATENT"),
+                io.Latent.Output(
+                    display_name="ref_video_latent",
+                    tooltip="Encoded latent of ref_video_0 (video only). Connect to SetLatentNoiseMask in inpaint workflows when ref_video_0 matches canvas size (<= 768x1344) to skip duplicate VAEEncode.",
+                ),
+            ],
+        )
+
+    @classmethod
+    def execute(
+        cls,
+        clip,
+        prompt,
+        width,
+        height,
+        length,
+        ref_image_size="match",
+        qwen_precision="bf16_force_nvfp4",
+        qwen_video_scale=1.0,
+        vae_tiling="tiled_768",
+        vae_fp16_accum=True,
+        vae_tile_batch=4,
+        resize_mode="gpu_bicubic",
+        vae=None,
+        audio_vae=None,
+        ref_images=None,
+        ref_videos=None,
+        ref_video_audios=None,
+        ref_audios=None,
+    ) -> io.NodeOutput:
+        t0 = time.perf_counter()
+        latent, frame_count = _empty_av_latent(width, height, length)
+        stats = {
+            "clip_load": 0.0, "vit": 0.0, "lm": 0.0, "seq_len": 0, "quant_layers": 0,
+            "vae_load": 0.0, "vae_dtype": "none", "fp16_conv3d": False,
+            "eff_mode": vae_tiling, "eff_batch": 1,
+        }
+
+        ref_items = []
+        pending_vae = []
+
+        # 1. Prep reference images
+        for img in (ref_images or {}).values():
+            if img is None:
+                continue
+            h, w = img.shape[1], img.shape[2]
+            if ref_image_size == "match":
+                scale = min(1.0, math.sqrt((width * height) / (w * h)))
+            else:
+                scale = min(1.0, REF_IMAGE_SHORT_EDGE / min(w, h))
+            tw = max(CANVAS_MULTIPLE, round(w * scale / CANVAS_MULTIPLE) * CANVAS_MULTIPLE)
+            th = max(CANVAS_MULTIPLE, round(h * scale / CANVAS_MULTIPLE) * CANVAS_MULTIPLE)
+            resized = _resize_fast(img[:1], tw, th, mode=resize_mode)
+            ref_items.append({"type": "image", "data": resized})
+            if vae is not None:
+                pending_vae.append(("image", resized, th // 16, tw // 16, None))
+
+        # 2. Prep reference videos (trim BEFORE resize, skip no-op resize)
+        ref_video_audios = ref_video_audios or {}
+        for name, video_frames in (ref_videos or {}).items():
+            if video_frames is None:
+                continue
+            soundtrack = ref_video_audios.get("ref_video_audio_" + name.rsplit("_", 1)[-1])
+            n = min(video_frames.shape[0], frame_count)
+            if n < 5:
+                raise ValueError("MiniMax H3 reference videos need at least 5 frames (~0.2s at 24 fps)")
+            while n % 17 != 5:
+                n -= 1
+            trimmed = video_frames[:n]
+
+            vh, vw = trimmed.shape[1], trimmed.shape[2]
+            cw, ch = adapt_canvas(vw, vh)
+            if vw * vh < cw * ch:
+                cw = max(CANVAS_MULTIPLE, round(vw / CANVAS_MULTIPLE) * CANVAS_MULTIPLE)
+                ch = max(CANVAS_MULTIPLE, round(vh / CANVAS_MULTIPLE) * CANVAS_MULTIPLE)
+            frames = _resize_fast(trimmed, cw, ch, mode=resize_mode)
+
+            if soundtrack is not None:
+                ref_items.append({"type": "audio"})
+            sample_idx = list(range(0, frames.shape[0], FPS // 2))
+            qwen_frames = frames[sample_idx]
+            if qwen_video_scale < 0.999:
+                qw = max(CANVAS_MULTIPLE, round(cw * qwen_video_scale / CANVAS_MULTIPLE) * CANVAS_MULTIPLE)
+                qh = max(CANVAS_MULTIPLE, round(ch * qwen_video_scale / CANVAS_MULTIPLE) * CANVAS_MULTIPLE)
+                qwen_frames = _resize_fast(qwen_frames, qw, qh, mode=resize_mode)
+            ref_items.append({
+                "type": "video",
+                "data": qwen_frames,
+                "timestamps": [i / 2.0 for i in range(len(sample_idx))],
+            })
+            if vae is not None:
+                pending_vae.append(("video", frames, ch // 16, cw // 16, soundtrack))
+
+        # 3. Prep standalone reference audios
+        for audio in (ref_audios or {}).values():
+            if audio is None:
+                continue
+            ref_items.append({"type": "audio"})
+            if audio_vae is not None:
+                pending_vae.append(("audio", None, 0, 0, audio))
+
+        t_prep = time.perf_counter()
+
+        # 4. Run Qwen3-VL first (keeps Video VAE hot in VRAM afterward for downstream inpaint)
+        tokens = clip.tokenize(prompt, minimax_ref_items=ref_items)
+        with _fast_clip_context(clip, tokens, qwen_precision, stats):
+            cond = clip.encode_from_tokens_scheduled(tokens)
+
+        t_clip = time.perf_counter()
+        pre = stats.get("clip_pre", {})
+        post = stats.get("clip_post", {})
+        clip_mem = (
+            f"dyn={pre.get('dyn')} fd={pre.get('fd')} "
+            f"vbar={pre.get('vbar_sig', 0)}->{post.get('vbar_sig', 0)}/{pre.get('vbar_tot', 0)} "
+            f"pin={pre.get('pin_cnt', 0)}->{post.get('pin_cnt', 0)} fslice={pre.get('fslice', 0)} "
+            f"ram={post.get('ram_gb', 0.0):.1f}G vram={post.get('vram_gb', 0.0):.1f}G pat={pre.get('patches', 0)}"
+        )
+        logger.info(
+            "[MiniMaxH3FastRef] clip done: %.2fs (load=%.2f vit=%.2f lm=%.2f tok=%d q=%d %s); starting VAE (%s)...",
+            t_clip - t_prep, stats["clip_load"], stats["vit"], stats["lm"], stats["seq_len"], stats["quant_layers"], clip_mem, vae_tiling,
+        )
+
+        # 5. Run VAE encodes with fused fp16_conv3d + untiled/batched spatial tiling
+        ref_blocks = []
+        first_video_latent = None
+        with _fast_vae_context(vae, vae_tiling, vae_tile_batch, vae_fp16_accum, stats):
+            t_vae_enc0 = time.perf_counter()
+            for kind, data, lh, lw, audio in pending_vae:
+                if kind == "image":
+                    z = vae.encode(data)
+                    ref_blocks.append({"kind": "image", "latent_h": lh, "latent_w": lw, "latent": z})
+                elif kind == "video":
+                    z = vae.encode(data)
+                    if first_video_latent is None:
+                        first_video_latent = z
+                    audio_latent, ref_audio_t = (None, 0)
+                    if audio is not None and audio_vae is not None:
+                        audio_latent, ref_audio_t = _encode_ref_audio(audio_vae, audio)
+                    ref_blocks.append({
+                        "kind": "video_audio" if ref_audio_t else "video",
+                        "latent_t": z.shape[2],
+                        "latent_h": lh,
+                        "latent_w": lw,
+                        "ref_audio_t": ref_audio_t,
+                        "latent": z,
+                        "audio_latent": audio_latent,
+                    })
+                elif kind == "audio":
+                    audio_latent, ref_audio_t = _encode_ref_audio(audio_vae, audio)
+                    ref_blocks.append({"kind": "audio", "ref_audio_t": ref_audio_t, "audio_latent": audio_latent})
+            if vae is not None:
+                _cuda_sync(vae.device)
+            vae_enc_s = time.perf_counter() - t_vae_enc0
+
+        t_vae = time.perf_counter()
+
+        if ref_blocks:
+            cond = node_helpers.conditioning_set_values(cond, {"minimax_refs": ref_blocks})
+
+        if first_video_latent is not None:
+            ref_video_latent = {"samples": first_video_latent}
+        else:
+            ref_video_latent = {"samples": latent["samples"].tensors[0]}
+
+        gpu_name = torch.cuda.get_device_name(0) if torch.cuda.is_available() else "cpu"
+        logger.info(
+            "[MiniMaxH3FastRef] [%s] prep=%.2fs clip=%.2fs(load=%.2f vit=%.2f lm=%.2f tok=%d q=%d %s) "
+            "vae=%.2fs(load=%.2f enc=%.2f dtype=%s fp16c3d=%s mode=%s b=%d) total=%.2fs",
+            gpu_name,
+            t_prep - t0,
+            t_clip - t_prep, stats["clip_load"], stats["vit"], stats["lm"], stats["seq_len"], stats["quant_layers"], clip_mem,
+            t_vae - t_clip, stats["vae_load"], vae_enc_s, stats["vae_dtype"], stats["fp16_conv3d"],
+            stats["eff_mode"], stats["eff_batch"],
+            t_vae - t0,
+        )
+        return io.NodeOutput(cond, latent, ref_video_latent)
