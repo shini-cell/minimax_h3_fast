@@ -32,23 +32,29 @@ function hasPlaceholder(node) {
     );
 }
 
-function makePreviewResizable(w, hidden) {
+function applyWidgetSizing(w, hidden) {
     if (!w) return;
-    w.computeSize = () => (hidden ? [0, -4] : [0, MIN_PREVIEW_HEIGHT]);
+    if (hidden) {
+        w.computeSize = () => [0, -4];
+        w.hidden = true;
+    } else {
+        // Delete fixed computeSize so LiteGraph measureWidget treats it as growable via computeLayoutSize
+        delete w.computeSize;
+        w.computeLayoutSize = () => ({ minHeight: MIN_PREVIEW_HEIGHT, minWidth: 1 });
+        delete w.hidden;
+    }
     if (w.options && typeof w.options === "object") {
         w.options.getMinHeight = () => (hidden ? 0 : MIN_PREVIEW_HEIGHT);
     }
     if (w.element) {
         w.element.hidden = hidden;
-        w.element.style.display = hidden ? "none" : "flex";
-        w.element.style.alignItems = "center";
-        w.element.style.justifyContent = "center";
-        w.element.style.width = "100%";
-        w.element.style.height = "100%";
+        w.element.style.display = hidden ? "none" : "";
         w.element.style.overflow = "hidden";
         for (const media of w.element.querySelectorAll?.("video, img") || []) {
             media.style.width = "100%";
             media.style.height = "100%";
+            media.style.maxWidth = "100%";
+            media.style.maxHeight = "100%";
             media.style.objectFit = "contain";
             if (hidden && media.tagName === "VIDEO") {
                 media.pause?.();
@@ -124,7 +130,8 @@ function addPlaceholder(node) {
         getMinHeight: () => MIN_PREVIEW_HEIGHT,
     });
     widget.serialize = false;
-    widget.computeSize = () => [0, MIN_PREVIEW_HEIGHT];
+    delete widget.computeSize;
+    widget.computeLayoutSize = () => ({ minHeight: MIN_PREVIEW_HEIGHT, minWidth: 1 });
 
     const computed = node.computeSize?.();
     if (computed) {
@@ -149,9 +156,7 @@ function applyPreviewVisibility(node, resize = true) {
     if (Array.isArray(node.widgets)) {
         for (const w of node.widgets) {
             if (!isPreviewWidget(w)) continue;
-            w.hidden = hidden;
-            if (!hidden) delete w.hidden;
-            makePreviewResizable(w, hidden);
+            applyWidgetSizing(w, hidden);
         }
     }
 
