@@ -267,6 +267,18 @@ class LoadVideoFast(io.ComfyNode):
             mask = tensor
         else:
             images = tensor
+            try:
+                st = os.stat(video_path)
+                file_sig = (st.st_mtime, st.st_size)
+            except OSError:
+                file_sig = (None, None)
+            images._minimax_source_key = (
+                os.path.abspath(video_path),
+                *file_sig,
+                float(force_rate),
+                int(frame_load_cap),
+                int(skip_first_frames),
+            )
             mask = torch.zeros((1, 1, 1), dtype=torch.float32)
 
         annotated_fn = getattr(folder_paths, "annotated_filepath", None)

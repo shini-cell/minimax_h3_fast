@@ -2,6 +2,7 @@
 
 from typing_extensions import override
 
+import hashlib
 import torch
 import torch.nn.functional as F
 import comfy.model_management
@@ -16,8 +17,26 @@ from comfy_extras.nodes_sam3 import (
 )
 
 
+def _hash_cond_list(cond_list) -> bytes:
+    h = hashlib.blake2b(digest_size=16)
+    for emb, mask, max_det in cond_list:
+        h.update(str(tuple(emb.shape)).encode())
+        h.update(emb.detach().cpu().float().contiguous().numpy().tobytes())
+        if mask is not None:
+            h.update(b"1")
+            h.update(str(tuple(mask.shape)).encode())
+            h.update(mask.detach().cpu().bool().contiguous().numpy().tobytes())
+        else:
+            h.update(b"0")
+        h.update(str(int(max_det)).encode())
+    return h.digest()
+
+
 class SAM3_DetectFast(io.ComfyNode):
     """Optimized native SAM 3.1 text detector."""
+
+    # Single-entry (cache_key, bool_masks[eff_b, ch, cw]) cache to skip redetection on megapixels change.
+    _mask_cache: tuple[tuple, torch.Tensor] | None = None
 
     @classmethod
     def define_schema(cls):
@@ -71,10 +90,44 @@ class SAM3_DetectFast(io.ComfyNode):
         if eff_b == 0:
             return io.NodeOutput(out)
 
+        cond_list_cpu = _extract_text_prompts(conditioning, torch.device("cpu"), torch.float32) if conditioning else []
+        if not cond_list_cpu:
+            return io.NodeOutput(out)
+
+        sam3_model = model.model.diffusion_model
+        source_key = getattr(image, "_minimax_source_key", None)
+        cache_key = None
+        if source_key is not None and refine_iterations == 0:
+            cache_key = (
+                source_key,
+                eff_b,
+                sz,
+                float(threshold),
+                int(frame_stride),
+                bool(presence_gating),
+                id(sam3_model),
+                getattr(model, "patches_uuid", None),
+                _hash_cond_list(cond_list_cpu),
+            )
+            cached = cls._mask_cache
+            if cached is not None and cached[0] == cache_key:
+                cached_masks = cached[1]
+                ch, cw = int(cached_masks.shape[1]), int(cached_masks.shape[2])
+                if (ch, cw) == (H, W):
+                    out[:eff_b] = cached_masks.to(dtype=torch.float32, device=idev)
+                else:
+                    for start in range(0, eff_b, 16):
+                        end = min(start + 16, eff_b)
+                        chunk_m = cached_masks[start:end].float().unsqueeze(1)
+                        up = F.interpolate(chunk_m, size=(H, W), mode="bilinear", align_corners=False)[:, 0]
+                        out[start:end] = (up > 0.5).to(dtype=torch.float32, device=idev)
+                if 0 < eff_b < B:
+                    out[eff_b:] = out[eff_b - 1]
+                return io.NodeOutput(out)
+
         comfy.model_management.load_model_gpu(model)
         device = comfy.model_management.get_torch_device()
         dtype = model.model.get_dtype()
-        sam3_model = model.model.diffusion_model
         detector = sam3_model.detector
         bb = detector.backbone["vision_backbone"]
         trunk = bb.trunk
@@ -82,9 +135,10 @@ class SAM3_DetectFast(io.ComfyNode):
         geo_enc = detector.geometry_encoder
         seg_head = detector.segmentation_head
 
-        cond_list = _extract_text_prompts(conditioning, device, dtype) if conditioning else []
-        if not cond_list:
-            return io.NodeOutput(out)
+        cond_list = [
+            (emb.to(device=device, dtype=dtype), mask.to(device) if mask is not None else None, max_det)
+            for emb, mask, max_det in cond_list_cpu
+        ]
 
         sample_indices = list(range(0, eff_b, frame_stride))
         if eff_b > 1 and sample_indices[-1] != eff_b - 1:
@@ -235,6 +289,20 @@ class SAM3_DetectFast(io.ComfyNode):
                 s0, s1 = sample_indices[idx_pos], sample_indices[idx_pos + 1]
                 if s1 - s0 > 1:
                     out[s0 + 1:s1] = torch.maximum(out[s0], out[s1])
+
+        if cache_key is not None:
+            active_masks = out[:eff_b].detach().cpu()
+            if H > sz or W > sz:
+                cached_buf = torch.empty((eff_b, sz, sz), dtype=torch.bool)
+                for start in range(0, eff_b, 16):
+                    end = min(start + 16, eff_b)
+                    down = F.interpolate(
+                        active_masks[start:end].unsqueeze(1), size=(sz, sz), mode="bilinear", align_corners=False
+                    )[:, 0]
+                    cached_buf[start:end] = down > 0.5
+            else:
+                cached_buf = (active_masks > 0.5).contiguous()
+            cls._mask_cache = (cache_key, cached_buf)
 
         if 0 < eff_b < B:
             out[eff_b:] = out[eff_b - 1]

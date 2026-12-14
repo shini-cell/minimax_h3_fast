@@ -344,3 +344,98 @@ def test_sam3_fast_schema_and_edge_cases(monkeypatch):
     assert torch.count_nonzero(out_all[2]) == 0
     assert torch.equal(out_all[1], torch.maximum(out_all[0], out_all[2]))
     assert torch.equal(out_all[3], torch.maximum(out_all[2], out_all[4]))
+
+
+def test_sam3_fast_cache_hits_on_megapixels_change_and_invalidates(monkeypatch):
+    plugin = _load_plugin()
+    plugin.SAM3_DetectFast._mask_cache = None
+
+    called_frames: list[int] = []
+    gpu_loads: list[object] = []
+    model = _build_mock_sam3(called_frames)
+    monkeypatch.setattr(plugin.comfy.model_management, "load_model_gpu", lambda m: gpu_loads.append(m))
+
+    cond_val = [1.0]
+    monkeypatch.setattr(
+        plugin,
+        "_extract_text_prompts",
+        lambda cond, device, dtype: [(torch.full((1, 2, 8), cond_val[0], device=device, dtype=dtype), None, 5)],
+    )
+
+    src_key = ("/tmp/clip.mp4", 1234.0, 9999, 24.0, 0, 0)
+    img_low = _encode_frame_indices(10, 64, 64)
+    img_low._minimax_source_key = src_key
+
+    out_low = plugin.SAM3_DetectFast.execute(
+        model=model,
+        image=img_low,
+        conditioning=["p1"],
+        threshold=0.5,
+        refine_iterations=0,
+        batch_size=2,
+        frame_stride=2,
+        detect_size="672",
+        active_frames=6,
+    )[0]
+    assert called_frames == [0, 2, 4, 5]
+    assert len(gpu_loads) == 1
+    assert out_low.shape == (10, 64, 64)
+
+    # Same source key at higher resolution (simulating megapixels change): must hit cache
+    called_frames.clear()
+    img_high = _encode_frame_indices(10, 128, 128)
+    img_high._minimax_source_key = src_key
+
+    out_high = plugin.SAM3_DetectFast.execute(
+        model=model,
+        image=img_high,
+        conditioning=["p1"],
+        threshold=0.5,
+        refine_iterations=0,
+        batch_size=2,
+        frame_stride=2,
+        detect_size="672",
+        active_frames=6,
+    )[0]
+    assert called_frames == []
+    assert len(gpu_loads) == 1  # did not even load model onto GPU
+    assert out_high.shape == (10, 128, 128)
+    assert out_high.dtype == torch.float32
+    assert torch.count_nonzero(out_high[0]) > 0
+    assert torch.equal(out_high[6:], out_high[5].unsqueeze(0).expand(4, -1, -1))
+
+    # Changing conditioning embedding must miss cache and re-detect
+    cond_val[0] = 2.0
+    plugin.SAM3_DetectFast.execute(
+        model=model,
+        image=img_high,
+        conditioning=["p2"],
+        threshold=0.5,
+        refine_iterations=0,
+        batch_size=2,
+        frame_stride=2,
+        detect_size="672",
+        active_frames=6,
+    )
+    assert called_frames == [0, 2, 4, 5]
+    assert len(gpu_loads) == 2
+
+    # Changing source key (e.g. skip_first_frames changed) must miss cache
+    called_frames.clear()
+    img_shifted = _encode_frame_indices(10, 128, 128)
+    img_shifted._minimax_source_key = ("/tmp/clip.mp4", 1234.0, 9999, 24.0, 0, 5)
+    plugin.SAM3_DetectFast.execute(
+        model=model,
+        image=img_shifted,
+        conditioning=["p2"],
+        threshold=0.5,
+        refine_iterations=0,
+        batch_size=2,
+        frame_stride=2,
+        detect_size="672",
+        active_frames=6,
+    )
+    assert called_frames == [0, 2, 4, 5]
+    assert len(gpu_loads) == 3
+
+    plugin.SAM3_DetectFast._mask_cache = None
