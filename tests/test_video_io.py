@@ -1,7 +1,8 @@
-"""Integration and unit tests for video_io.py (LoadVideoFast)."""
+"""Integration and unit tests for video_io.py (LoadVideoFast, VideoCompareFilesFast)."""
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 
 import folder_paths
@@ -9,7 +10,12 @@ import pytest
 import torch
 
 from _ffmpeg import pad_17k5, probe_video
-from video_io import LoadVideoFast, load_video_frames_padded
+from video_io import (
+    LoadVideoFast,
+    VideoCompareFilesFast,
+    compare_video_files,
+    load_video_frames_padded,
+)
 
 
 def test_load_video_rgb_pads_to_17k5_in_single_alloc(sample_mp4: Path, monkeypatch: pytest.MonkeyPatch):
@@ -191,3 +197,86 @@ def test_load_video_skip_and_cap(sample_mp4: Path, monkeypatch: pytest.MonkeyPat
     assert fps == pytest.approx(24.0)
     assert mp == pytest.approx(0.02)
     assert video_path == str(sample_mp4)
+
+
+def test_compare_video_files_mismatched_res_fps_and_rotation(rotated_mp4: Path, sample_mp4: Path, tmp_path: Path):
+    dest = tmp_path / "compare.mp4"
+    returned = compare_video_files(str(rotated_mp4), str(sample_mp4), str(dest))
+    assert returned == str(dest)
+    assert dest.is_file()
+    info = probe_video(str(dest))
+    # output (sample_mp4) is 128x96 @ 30fps; hstack must produce 256x96 with audio from output
+    assert (info["width"], info["height"]) == (256, 96)
+    assert info["has_audio"] is True
+    assert info["fps"] == pytest.approx(30.0, abs=0.5)
+
+    # Reverse roles + skip_first_frames: rotated_mp4 output is 64x128 @ 24fps without audio
+    dest_no_audio = tmp_path / "compare_no_audio.mp4"
+    compare_video_files(str(sample_mp4), str(rotated_mp4), str(dest_no_audio), skip_first_frames=2, crf=28)
+    info2 = probe_video(str(dest_no_audio))
+    assert (info2["width"], info2["height"]) == (128, 128)
+    assert info2["has_audio"] is False
+    assert info2["fps"] == pytest.approx(24.0, abs=0.5)
+
+
+def test_video_compare_node_execute_temp_output(
+    rotated_mp4: Path, sample_mp4: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    temp_dir = tmp_path / "temp"
+    out_dir = tmp_path / "output"
+    temp_dir.mkdir()
+    out_dir.mkdir()
+    monkeypatch.setattr(folder_paths, "get_temp_directory", lambda: str(temp_dir))
+    monkeypatch.setattr(folder_paths, "get_output_directory", lambda: str(out_dir))
+
+    schema = VideoCompareFilesFast.define_schema()
+    assert schema.node_id == "VideoCompareFilesFast"
+    assert schema.display_name == "Compare Video Files (Fast)"
+    assert schema.category == "video/minimax"
+    assert schema.is_output_node is True
+    assert [inp.id for inp in schema.inputs] == [
+        "source_video_path",
+        "output_video_path",
+        "filename_prefix",
+        "crf",
+        "skip_first_frames",
+        "save_output",
+    ]
+    assert schema.inputs[0].force_input is True
+    assert schema.inputs[1].force_input is True
+    assert len(schema.outputs) == 1
+    assert schema.outputs[0].display_name == "video_path"
+
+    res_temp = VideoCompareFilesFast.execute(
+        source_video_path=str(rotated_mp4),
+        output_video_path=str(sample_mp4),
+        filename_prefix="cmp_sub/side_by_side",
+        crf=23,
+        skip_first_frames=1,
+        save_output=False,
+    )
+    dest_path = res_temp[0]
+    assert dest_path.endswith(".mp4")
+    assert os.path.isfile(dest_path)
+    assert str(temp_dir) in dest_path
+    probed = probe_video(dest_path)
+    assert (probed["width"], probed["height"]) == (256, 96)
+    assert probed["has_audio"] is True
+
+    ui_dict = res_temp.ui.as_dict()
+    assert len(ui_dict["images"]) == 1
+    assert ui_dict["images"][0]["type"] == "temp"
+    assert ui_dict["images"][0]["subfolder"] == "cmp_sub"
+    assert ui_dict["images"][0]["filename"].endswith("_.mp4")
+
+    res_saved = VideoCompareFilesFast.execute(
+        source_video_path=str(rotated_mp4),
+        output_video_path=str(sample_mp4),
+        filename_prefix="saved_cmp",
+        save_output=True,
+    )
+    saved_path = res_saved[0]
+    assert saved_path.endswith(".mp4")
+    assert os.path.isfile(saved_path)
+    assert str(out_dir) in saved_path
+    assert res_saved.ui.as_dict()["images"][0]["type"] == "output"

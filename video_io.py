@@ -12,9 +12,9 @@ import torch
 from comfy_api.latest import io, ui
 
 try:
-    from ._ffmpeg import compute_target_size, find_ffmpeg, pad_17k5, probe_video
+    from ._ffmpeg import compute_target_size, expand_filename_prefix, find_ffmpeg, pad_17k5, probe_video
 except ImportError:
-    from _ffmpeg import compute_target_size, find_ffmpeg, pad_17k5, probe_video
+    from _ffmpeg import compute_target_size, expand_filename_prefix, find_ffmpeg, pad_17k5, probe_video
 
 _VIDEO_EXTENSIONS = {".mp4", ".mov", ".mkv", ".webm", ".avi", ".m4v", ".gif"}
 
@@ -303,3 +303,118 @@ class LoadVideoFast(io.ComfyNode):
         if not video or not folder_paths.exists_annotated_filepath(video):
             return f"Invalid video file: {video}"
         return True
+
+
+def compare_video_files(
+    source_path: str,
+    output_path: str,
+    dest_path: str,
+    skip_first_frames: int = 0,
+    crf: int = 23,
+) -> str:
+    """Normalize source to output fps/size/SAR and encode side-by-side hstack MP4."""
+    out_info = probe_video(output_path)
+    out_w = int(out_info["width"])
+    out_h = int(out_info["height"])
+    out_fps = float(out_info["fps"] or 24.0)
+
+    out_dir = os.path.dirname(os.path.abspath(dest_path))
+    if out_dir:
+        os.makedirs(out_dir, exist_ok=True)
+
+    trim_part = f",trim=start_frame={int(skip_first_frames)}" if skip_first_frames and skip_first_frames > 0 else ""
+    pad_even = ",pad=ceil(iw/2)*2:ceil(ih/2)*2" if out_h % 2 else ""
+    fc = (
+        f"[0:v]fps={out_fps}{trim_part},scale={out_w}:{out_h}:flags=bicubic,setsar=1,setpts=PTS-STARTPTS[left];"
+        f"[1:v]setsar=1,setpts=PTS-STARTPTS[right];"
+        f"[left][right]hstack=inputs=2{pad_even}[v]"
+    )
+
+    cmd = [
+        find_ffmpeg(),
+        "-v",
+        "error",
+        "-y",
+        "-i",
+        str(source_path),
+        "-i",
+        str(output_path),
+        "-filter_complex",
+        fc,
+        "-map",
+        "[v]",
+        "-map",
+        "1:a?",
+        "-c:v",
+        "libx264",
+        "-pix_fmt",
+        "yuv420p",
+        "-crf",
+        str(int(crf)),
+        "-preset",
+        "fast",
+    ]
+    if out_info["has_audio"]:
+        cmd.extend(["-c:a", "copy"])
+    cmd.extend(["-shortest", "-movflags", "+faststart", str(dest_path)])
+
+    proc = subprocess.run(cmd, capture_output=True)
+    if proc.returncode != 0:
+        raise RuntimeError(
+            f"ffmpeg compare failed ({proc.returncode}): {proc.stderr.decode(errors='replace').strip()}"
+        )
+    return dest_path
+
+
+class VideoCompareFilesFast(io.ComfyNode):
+    """Disk-to-disk normalized FFmpeg horizontal side-by-side video comparison."""
+
+    @classmethod
+    def define_schema(cls) -> io.Schema:
+        return io.Schema(
+            node_id="VideoCompareFilesFast",
+            display_name="Compare Video Files (Fast)",
+            category="video/minimax",
+            is_output_node=True,
+            inputs=[
+                io.String.Input("source_video_path", force_input=True),
+                io.String.Input("output_video_path", force_input=True),
+                io.String.Input("filename_prefix", default="comparison"),
+                io.Int.Input("crf", default=23, min=0, max=51),
+                io.Int.Input("skip_first_frames", default=0, min=0, max=100000),
+                io.Boolean.Input("save_output", default=False),
+            ],
+            outputs=[io.String.Output(display_name="video_path")],
+        )
+
+    @classmethod
+    def execute(
+        cls,
+        source_video_path: str,
+        output_video_path: str,
+        filename_prefix: str = "comparison",
+        crf: int = 23,
+        skip_first_frames: int = 0,
+        save_output: bool = False,
+    ) -> io.NodeOutput:
+        out_info = probe_video(output_video_path)
+        out_w = int(out_info["width"])
+        out_h = int(out_info["height"])
+
+        folder_type = io.FolderType.output if save_output else io.FolderType.temp
+        base_dir = folder_paths.get_output_directory() if save_output else folder_paths.get_temp_directory()
+        prefix = expand_filename_prefix(filename_prefix or "comparison")
+        full_output_folder, filename, counter, subfolder, _ = folder_paths.get_save_image_path(
+            prefix, base_dir, out_w * 2, out_h
+        )
+        file = f"{filename}_{counter:05}_.mp4"
+        dest_path = os.path.join(full_output_folder, file)
+
+        compare_video_files(
+            source_video_path,
+            output_video_path,
+            dest_path,
+            skip_first_frames=skip_first_frames,
+            crf=crf,
+        )
+        return io.NodeOutput(dest_path, ui=ui.PreviewVideo([ui.SavedResult(file, subfolder, folder_type)]))
