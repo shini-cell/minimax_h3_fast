@@ -248,6 +248,8 @@ from .mask_nodes import MaskPrepFast, MaskVideoPreviewFast
 from .stream_decode import MiniMaxH3StreamDecodeSave
 
 
+WEB_DIRECTORY = "./web"
+
 class MiniMaxH3FastExtension(ComfyExtension):
     @override
     async def get_node_list(self) -> list[type[io.ComfyNode]]:
