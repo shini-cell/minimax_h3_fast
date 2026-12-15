@@ -179,3 +179,40 @@ def test_find_ffmpeg_and_ffprobe_fallbacks(monkeypatch: pytest.MonkeyPatch, tmp_
     fake_ffprobe.unlink()
     with pytest.raises(RuntimeError):
         find_ffprobe()
+
+
+def test_probe_video_utf8_metadata(sample_mp4: Path, tmp_path: Path):
+    # "원희 🎵" encodes byte 0x90 in UTF-8, which fails cp1252 subprocess decoding on Windows
+    import sys
+
+    tagged = tmp_path / "utf8_meta.mp4"
+    cmd = [
+        find_ffmpeg(),
+        "-y",
+        "-i",
+        str(sample_mp4),
+        "-c",
+        "copy",
+        "-metadata",
+        "title=원희 🎵",
+        str(tagged),
+    ]
+    proc = subprocess.run(cmd, capture_output=True)
+    assert proc.returncode == 0, proc.stderr.decode(errors="replace")
+
+    env = os.environ.copy()
+    env["PYTHONUTF8"] = "0"
+    pkg_dir = str(Path(__file__).resolve().parent.parent)
+    code = (
+        f"import sys; sys.path.insert(0, {pkg_dir!r}); "
+        f"import _ffmpeg; print(_ffmpeg.probe_video({str(tagged)!r})['width'])"
+    )
+    sub = subprocess.run(
+        [sys.executable, "-c", code],
+        env=env,
+        capture_output=True,
+        encoding="utf-8",
+        errors="replace",
+    )
+    assert sub.returncode == 0, sub.stderr
+    assert sub.stdout.strip() == "128"
