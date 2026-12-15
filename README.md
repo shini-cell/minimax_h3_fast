@@ -19,7 +19,7 @@ Optimized native SAM 3.1 text detector for image/video batches (`image/detection
 - **`megapixels`-invariant mask cache:** When fed by `LoadVideoFast` (`refine_iterations=0`), caches compact `bool` masks at `detect_size` keyed by source video + frame/detector/conditioning params (`_minimax_source_key`), so changing `LoadVideoFast` `megapixels` resizes the cached mask without re-running SAM 3.1.
 
 ### `LoadVideoFast` — *Load Video (Fast)*
-Fused `ffmpeg` load + rotation-aware resize + `17k + 5` tail-pad node (`video/minimax`) with `as_mask` 1-channel grayscale mode, VFR drift handling, `skip_first_frames` / `frame_load_cap`, and silence-padded audio extraction.
+Fused `ffmpeg` load + rotation-aware resize + `17k + 5` tail-pad node (`video/minimax`) with `as_mask` 1-channel grayscale mode, VFR drift handling, `skip_first_frames` / `frame_load_cap`, silence-padded audio extraction, and per-node change-epoch fingerprinting (toggling and reverting params like `frame_load_cap`: `0 -> N -> 0` forces a fresh reload instead of hitting older RAM-cache entries, while unchanged runs stay cached and `megapixels`-only changes still hit `SAM3_DetectFast`'s `_SAM3_MASK_CACHE`).
 
 ### `MaskPrepFast` — *Prep Mask (Fast 1-ch)*
 Single-channel mask/image resize, `17k + 5` pad/trim, threshold, cross-kernel grow/erode, Gaussian blur, and invert into one `[padded, H, W]` float32 buffer (`mask/minimax`).

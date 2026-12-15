@@ -199,6 +199,40 @@ def test_load_video_skip_and_cap(sample_mp4: Path, monkeypatch: pytest.MonkeyPat
     assert video_path == str(sample_mp4)
 
 
+def test_load_video_fingerprint_epoch_invalidates_reverted_params(sample_mp4: Path, monkeypatch: pytest.MonkeyPatch):
+    from types import SimpleNamespace
+    from comfy_api.latest import io
+    import video_io
+
+    monkeypatch.setattr(folder_paths, "get_annotated_filepath", lambda name: str(sample_mp4.parent / name))
+    video_io._LOAD_VIDEO_FAST_EPOCHS.clear()
+
+    schema = LoadVideoFast.define_schema()
+    assert io.Hidden.unique_id in schema.hidden
+
+    node_a = type("LoadVideoFastA", (LoadVideoFast,), {"hidden": SimpleNamespace(unique_id="9913")})
+    node_b = type("LoadVideoFastB", (LoadVideoFast,), {"hidden": SimpleNamespace(unique_id="9788")})
+
+    base = dict(megapixels=0.98, force_rate=24.0, skip_first_frames=0, pad_to_17k5=True, as_mask=False, resolution_steps=32)
+    fp_a0_first = node_a.fingerprint_inputs(sample_mp4.name, frame_load_cap=0, **base)
+    fp_a0_repeat = node_a.fingerprint_inputs(sample_mp4.name, frame_load_cap=0, **base)
+    assert fp_a0_first == fp_a0_repeat  # unchanged inputs hit cache
+
+    # Other node changing params must not perturb node_a's epoch
+    fp_b10 = node_b.fingerprint_inputs(sample_mp4.name, frame_load_cap=10, **base)
+    assert fp_b10 != fp_a0_first
+    assert node_a.fingerprint_inputs(sample_mp4.name, frame_load_cap=0, **base) == fp_a0_first
+
+    fp_a10 = node_a.fingerprint_inputs(sample_mp4.name, frame_load_cap=10, **base)
+    fp_a0_reverted = node_a.fingerprint_inputs(sample_mp4.name, frame_load_cap=0, **base)
+    fp_a0_reverted_repeat = node_a.fingerprint_inputs(sample_mp4.name, frame_load_cap=0, **base)
+    assert fp_a10 != fp_a0_first
+    assert fp_a0_reverted != fp_a0_first
+    assert fp_a0_reverted == fp_a0_reverted_repeat
+
+    video_io._LOAD_VIDEO_FAST_EPOCHS.clear()
+
+
 def test_compare_video_files_mismatched_res_fps_and_rotation(rotated_mp4: Path, sample_mp4: Path, tmp_path: Path):
     dest = tmp_path / "compare.mp4"
     returned = compare_video_files(str(rotated_mp4), str(sample_mp4), str(dest))

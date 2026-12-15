@@ -18,6 +18,10 @@ except ImportError:
 
 _VIDEO_EXTENSIONS = {".mp4", ".mov", ".mkv", ".webm", ".avi", ".m4v", ".gif"}
 
+# Per-node (last_fingerprint_key, epoch) so toggling & reverting params (e.g. cap 0 -> 50 -> 0)
+# invalidates stale ComfyUI RAMPressureCache entries without breaking caching on unchanged runs.
+_LOAD_VIDEO_FAST_EPOCHS: dict[str, tuple[tuple, int]] = {}
+
 
 def _read_exact(stream, size: int) -> bytes:
     chunk = stream.read(size)
@@ -224,6 +228,7 @@ class LoadVideoFast(io.ComfyNode):
                 io.Boolean.Input("as_mask", default=False),
                 io.Int.Input("resolution_steps", default=32, min=8, max=128, step=8),
             ],
+            hidden=[io.Hidden.unique_id],
             outputs=[
                 io.Image.Output("images"),
                 io.Mask.Output("mask"),
@@ -308,7 +313,16 @@ class LoadVideoFast(io.ComfyNode):
             file_sig = (st.st_mtime, st.st_size)
         except OSError:
             file_sig = (None, None)
-        return (*file_sig, tuple(sorted(kwargs.items())))
+        key = (os.path.abspath(video_path), *file_sig, tuple(sorted(kwargs.items())))
+        hidden = getattr(cls, "hidden", None)
+        node_key = str(getattr(hidden, "unique_id", None) or "_default")
+        prev = _LOAD_VIDEO_FAST_EPOCHS.get(node_key)
+        if prev is None or prev[0] != key:
+            epoch = 1 if prev is None else prev[1] + 1
+            _LOAD_VIDEO_FAST_EPOCHS[node_key] = (key, epoch)
+        else:
+            epoch = prev[1]
+        return (*key, epoch)
 
     @classmethod
     def validate_inputs(cls, video: str, **kwargs):
