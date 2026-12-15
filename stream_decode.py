@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextlib
 import os
 import subprocess
+import tempfile
 from collections.abc import Iterator
 
 import comfy.model_management
@@ -19,18 +20,22 @@ if __package__:
     from ._ffmpeg import (
         bt709_input_args,
         bt709_output_vf_args,
+        check_interrupted,
         expand_filename_prefix,
         find_ffmpeg,
         mux_audio_and_metadata,
+        wait_process_cancellable,
         write_metadata_png,
     )
 else:
     from _ffmpeg import (
         bt709_input_args,
         bt709_output_vf_args,
+        check_interrupted,
         expand_filename_prefix,
         find_ffmpeg,
         mux_audio_and_metadata,
+        wait_process_cancellable,
         write_metadata_png,
     )
 
@@ -45,6 +50,7 @@ def _unwrap_video_latent(samples: dict) -> torch.Tensor:
 
 def iter_vae_decode_blocks(vae, latent: torch.Tensor) -> Iterator[torch.Tensor]:
     """Stream finalized float32 pixel blocks [F, H, W, 3] in [0, 1] without full-clip buffering."""
+    check_interrupted()
     if hasattr(vae, "throw_exception_if_invalid"):
         vae.throw_exception_if_invalid()
 
@@ -80,10 +86,12 @@ def iter_vae_decode_blocks(vae, latent: torch.Tensor) -> Iterator[torch.Tensor]:
             if decoded.ndim == 5:
                 decoded = decoded.reshape(-1, decoded.shape[-3], decoded.shape[-2], decoded.shape[-1])
             for start in range(0, decoded.shape[0], 16):
+                check_interrupted()
                 yield decoded[start : start + 16].float()
             return
 
         for b in range(latent.shape[0]):
+            check_interrupted()
             z = latent[b : b + 1].to(device=device, dtype=vae_dtype)
             z = z * fsm.latents_std.view(1, -1, 1, 1, 1).to(z) + fsm.latents_mean.view(1, -1, 1, 1, 1).to(z)
 
@@ -92,6 +100,7 @@ def iter_vae_decode_blocks(vae, latent: torch.Tensor) -> Iterator[torch.Tensor]:
                 if still:
                     z = z.repeat(1, 1, fsm.decoder.block, 1, 1)
                 for _f0, part in fsm.decoder.iter_decode(fsm.post_quant_conv(z)):
+                    check_interrupted()
                     if still:
                         px = fsm._finalize_pixels(part[:, :, :1])
                         yield px[0].permute(1, 2, 3, 0).contiguous()
@@ -132,6 +141,7 @@ def iter_vae_decode_blocks(vae, latent: torch.Tensor) -> Iterator[torch.Tensor]:
                 return px[0, :, :keep].permute(1, 2, 3, 0).contiguous()
 
             for i in range(num_chunks):
+                check_interrupted()
                 t_start_idx = i * fsm.tokens_chunk_size
                 t_end_idx = t_start_idx + fsm.tokens_chunk_size + fsm.token_overlap
                 clip_z = z[:, :, t_start_idx:t_end_idx, :, :]
@@ -270,14 +280,15 @@ def stream_decode_composite_save(
     pbar = comfy.utils.ProgressBar(est_frames)
 
     proc: subprocess.Popen[bytes] | None = None
+    stderr_file = tempfile.TemporaryFile()
     written = 0
     first_frame_u8: np.ndarray | None = None
     broken_pipe = False
-    stderr_data = b""
 
     try:
         with torch.no_grad():
             for block in iter_vae_decode_blocks(vae, latent):
+                check_interrupted()
                 if orig_frames > 0 and written >= orig_frames:
                     break
                 if orig_frames > 0 and written + block.shape[0] > orig_frames:
@@ -318,7 +329,7 @@ def stream_decode_composite_save(
                         "-y",
                         tmp_mp4,
                     ]
-                    proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stderr=subprocess.PIPE)
+                    proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stderr=stderr_file)
 
                 clamped = block.clamp(0.0, 1.0)
                 if save_metadata and first_frame_u8 is None:
@@ -345,17 +356,12 @@ def stream_decode_composite_save(
 
         if proc.stdin is not None and not proc.stdin.closed:
             proc.stdin.close()
-        stderr_data = proc.stderr.read() if proc.stderr is not None else b""
-        if proc.stderr is not None and not proc.stderr.closed:
-            proc.stderr.close()
-        rc = proc.wait()
+        rc = wait_process_cancellable(proc)
+        stderr_file.seek(0)
+        stderr_data = stderr_file.read()
         if broken_pipe or rc != 0:
             err = stderr_data.decode(errors="replace").strip()
             raise RuntimeError(f"ffmpeg stream encode failed ({rc}): {err}")
-
-        if save_metadata and (prompt or extra_pnginfo) and first_frame_u8 is not None:
-            png_path = os.path.splitext(out_path)[0] + ".png"
-            write_metadata_png(first_frame_u8, png_path, prompt, extra_pnginfo)
 
         mux_audio_and_metadata(
             tmp_mp4,
@@ -365,6 +371,9 @@ def stream_decode_composite_save(
             prompt if save_metadata else None,
             extra_pnginfo if save_metadata else None,
         )
+        if save_metadata and (prompt or extra_pnginfo) and first_frame_u8 is not None:
+            png_path = os.path.splitext(out_path)[0] + ".png"
+            write_metadata_png(first_frame_u8, png_path, prompt, extra_pnginfo)
         pbar.update_absolute(written, total=written)
         return str(out_path), written
     finally:
@@ -375,9 +384,8 @@ def stream_decode_composite_save(
                 except OSError:
                     pass
             proc.kill()
-            if proc.stderr is not None and not proc.stderr.closed:
-                proc.stderr.close()
             proc.wait()
+        stderr_file.close()
         if os.path.exists(tmp_mp4):
             os.unlink(tmp_mp4)
 

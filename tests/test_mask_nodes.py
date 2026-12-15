@@ -217,3 +217,62 @@ def test_mask_nodes_update_progress_bars(tmp_path: Path, monkeypatch: pytest.Mon
     assert bars[1].updates == [(4, 10), (8, 10), (10, 10)]
 
 
+def test_prep_mask_cpu_cancels_mid_execution(monkeypatch: pytest.MonkeyPatch):
+    import comfy.model_management as mm
+    import mask_nodes
+
+    class _FakeInterrupt(BaseException):
+        pass
+
+    monkeypatch.setattr(mask_nodes.torch.cuda, "is_available", lambda: False)
+    calls = 0
+
+    def _interrupt_after_two():
+        nonlocal calls
+        calls += 1
+        if calls >= 3:
+            raise _FakeInterrupt()
+
+    monkeypatch.setattr(mm, "throw_exception_if_processing_interrupted", _interrupt_after_two)
+
+    with pytest.raises(_FakeInterrupt):
+        prep_mask_single_channel(torch.zeros(20, 32, 32), grow=2, blur=1)
+
+
+def test_render_mask_preview_cancels_mid_stream_and_cleans_mp4(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    import comfy.model_management as mm
+    import mask_nodes
+
+    class _FakeInterrupt(BaseException):
+        pass
+
+    procs = []
+    real_popen = mask_nodes.subprocess.Popen
+
+    def _spy_popen(*args, **kwargs):
+        p = real_popen(*args, **kwargs)
+        procs.append(p)
+        return p
+
+    monkeypatch.setattr(mask_nodes.subprocess, "Popen", _spy_popen)
+    calls = 0
+
+    def _interrupt_second_chunk():
+        nonlocal calls
+        calls += 1
+        if calls >= 3:
+            raise _FakeInterrupt()
+
+    monkeypatch.setattr(mm, "throw_exception_if_processing_interrupted", _interrupt_second_chunk)
+    out_mp4 = tmp_path / "cancelled_preview.mp4"
+
+    with pytest.raises(_FakeInterrupt):
+        render_mask_preview_video(torch.zeros(10, 32, 48), str(out_mp4), 24.0, chunk_size=2)
+
+    assert len(procs) == 1
+    assert procs[0].poll() is not None
+    assert not out_mp4.exists()
+
+

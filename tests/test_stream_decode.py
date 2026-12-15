@@ -491,3 +491,41 @@ def test_stream_decode_updates_progress_bar_to_completion(tmp_path: Path, monkey
     assert len(bars) == 1
     assert bars[0].updates[0] == (17, 22)
     assert bars[0].updates[-1] == (22, 22)
+
+
+def test_stream_decode_cancels_mid_blocks_and_cleans_tmp_mp4(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    import comfy.model_management as mm
+
+    class _FakeInterrupt(BaseException):
+        pass
+
+    calls = 0
+
+    def _interrupt_second_block():
+        nonlocal calls
+        calls += 1
+        if calls >= 3:
+            raise _FakeInterrupt()
+
+    monkeypatch.setattr(mm, "throw_exception_if_processing_interrupted", _interrupt_second_block)
+    vae, _ = _make_fake_sol_vae((0.5, 0.5, 0.5), block_frames=(17, 5))
+    z_vid = torch.zeros((1, 24, 7, 4, 4), dtype=torch.float32)
+    out_mp4 = tmp_path / "cancelled_stream.mp4"
+
+    with pytest.raises(_FakeInterrupt):
+        stream_decode_composite_save(
+            vae=vae,
+            samples={"samples": z_vid},
+            out_path=str(out_mp4),
+            fps=24.0,
+            codec="h264-8bit",
+            orig_frames=0,
+            prompt={"1": {"class_type": "Test"}},
+            save_metadata=True,
+        )
+
+    assert not out_mp4.exists()
+    assert not Path(f"{out_mp4}.raw.tmp.mp4").exists()
+    assert not out_mp4.with_suffix(".png").exists()

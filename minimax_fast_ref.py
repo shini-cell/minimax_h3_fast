@@ -64,6 +64,12 @@ def _progress_tick(stats, value):
         pbar.update_absolute(max(0, min(100, int(round(value)))), total=100)
 
 
+def _check_interrupted():
+    fn = getattr(comfy.model_management, "throw_exception_if_processing_interrupted", None)
+    if fn is not None:
+        fn()
+
+
 def _resize_fast(image, width, height, mode="gpu_bicubic", chunk_size=64):
     """[B, H, W, C] -> [B, height, width, 3]; no-op when size already matches."""
     if image.shape[2] == width and image.shape[1] == height:
@@ -211,6 +217,7 @@ def _make_fast_process_tokens(target_dtype, use_prefetch, stats):
         embeds_info = []
 
         for x in tokens:
+            _check_interrupted()
             attention_mask = []
             tokens_temp = []
             other_embeds = []
@@ -265,6 +272,7 @@ def _make_fast_process_tokens(target_dtype, use_prefetch, stats):
                     _progress_tick(stats, vit_pct * frac)
 
                 for (_, gh, gw), group in shape_groups.items():
+                    _check_interrupted()
                     n_blocks = len(group)
                     cat_flatten = torch.cat([g[1] for g in group], dim=0).to(device=device, dtype=target_dtype)
                     cat_grid = torch.cat([g[2] for g in group], dim=0)
@@ -690,6 +698,7 @@ def _make_fast_adaptive_encode(vae_tiling, max_batch, stats):
         encoded = [None] * len(coords)
         pos = 0
         while pos < len(coords):
+            _check_interrupted()
             cur_batch = min(batch, len(coords) - pos)
             group = coords[pos:pos + cur_batch]
             tiles = [x[..., ip:ip + il, jp:jp + jl] for _, _, ip, il, jp, jl in group]
@@ -840,6 +849,7 @@ def _encode_video_resized_chunked(vae, video_frames, cw, ch, stats=None):
         n_chunks = max(1, math.ceil(x.shape[2] / self.clip_length))
         outer_range = stats.get("vae_job_range") if isinstance(stats, dict) else None
         for i in range(n_chunks):
+            _check_interrupted()
             if outer_range is not None:
                 j0, j1 = outer_range
                 stats["vae_range"] = (j0 + (j1 - j0) * i / n_chunks, j0 + (j1 - j0) * (i + 1) / n_chunks)
@@ -1065,6 +1075,7 @@ class MiniMaxH3ReferenceToVideoFast(io.ComfyNode):
         stats["vit_pct"] = int(clip_pct * 0.25)
 
         # 4. Run Qwen3-VL first (keeps Video VAE hot in VRAM afterward for downstream inpaint)
+        _check_interrupted()
         tokens = clip.tokenize(prompt, minimax_ref_items=ref_items)
         with _fast_clip_context(clip, tokens, qwen_precision, stats):
             cond = clip.encode_from_tokens_scheduled(tokens)
@@ -1115,9 +1126,11 @@ class MiniMaxH3ReferenceToVideoFast(io.ComfyNode):
             stats["vae_range"] = (j0, j1)
             return j1
 
+        _check_interrupted()
         with _fast_vae_context(vae, vae_tiling, vae_tile_batch, vae_fp16_accum, stats):
             t_vae_enc0 = time.perf_counter()
             for item in pending_vae:
+                _check_interrupted()
                 kind = item[0]
                 if kind == "image":
                     _, data, lh, lw, _ = item

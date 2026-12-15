@@ -340,3 +340,66 @@ def test_load_video_updates_progress_bar_to_completion(sample_mp4: Path, monkeyp
     assert len(bars) == 1
     assert bars[0].updates[-1] == (orig_frames, orig_frames)
     assert len(bars[0].updates) >= orig_frames
+
+
+def test_load_video_cancels_mid_decode_and_kills_ffmpeg(
+    sample_mp4: Path, monkeypatch: pytest.MonkeyPatch
+):
+    import comfy.model_management as mm
+    import video_io
+
+    class _FakeInterrupt(BaseException):
+        pass
+
+    ffmpeg_procs = []
+    real_popen = video_io.subprocess.Popen
+
+    def _spy_popen(*args, **kwargs):
+        p = real_popen(*args, **kwargs)
+        cmd = args[0] if args else kwargs.get("args", [])
+        if cmd and "ffprobe" not in os.path.basename(str(cmd[0])).lower():
+            ffmpeg_procs.append(p)
+        return p
+
+    monkeypatch.setattr(video_io.subprocess, "Popen", _spy_popen)
+
+    calls = 0
+
+    def _interrupt_mid_loop():
+        nonlocal calls
+        calls += 1
+        if calls >= 5:
+            raise _FakeInterrupt()
+
+    monkeypatch.setattr(mm, "throw_exception_if_processing_interrupted", _interrupt_mid_loop)
+
+    with pytest.raises(_FakeInterrupt):
+        load_video_frames_padded(str(sample_mp4), megapixels=0.02, force_rate=24.0, as_mask=True)
+
+    assert len(ffmpeg_procs) == 1
+    assert ffmpeg_procs[0].poll() is not None
+
+
+def test_compare_video_files_cancels_and_cleans_partial_output(
+    sample_mp4: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    import comfy.model_management as mm
+
+    class _FakeInterrupt(BaseException):
+        pass
+
+    calls = 0
+
+    def _interrupt_during_poll():
+        nonlocal calls
+        calls += 1
+        if calls >= 3:
+            raise _FakeInterrupt()
+
+    monkeypatch.setattr(mm, "throw_exception_if_processing_interrupted", _interrupt_during_poll)
+    dest = tmp_path / "cancelled_compare.mp4"
+
+    with pytest.raises(_FakeInterrupt):
+        compare_video_files(str(sample_mp4), str(sample_mp4), str(dest))
+
+    assert not dest.exists()

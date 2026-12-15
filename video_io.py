@@ -13,9 +13,25 @@ import torch
 from comfy_api.latest import io, ui
 
 try:
-    from ._ffmpeg import compute_target_size, expand_filename_prefix, find_ffmpeg, pad_17k5, probe_video
+    from ._ffmpeg import (
+        check_interrupted,
+        compute_target_size,
+        expand_filename_prefix,
+        find_ffmpeg,
+        pad_17k5,
+        probe_video,
+        run_cancellable_subprocess,
+    )
 except ImportError:
-    from _ffmpeg import compute_target_size, expand_filename_prefix, find_ffmpeg, pad_17k5, probe_video
+    from _ffmpeg import (
+        check_interrupted,
+        compute_target_size,
+        expand_filename_prefix,
+        find_ffmpeg,
+        pad_17k5,
+        probe_video,
+        run_cancellable_subprocess,
+    )
 
 _VIDEO_EXTENSIONS = {".mp4", ".mov", ".mkv", ".webm", ".avi", ".m4v", ".gif"}
 
@@ -82,7 +98,7 @@ def _extract_audio(
         "44100",
         "pipe:1",
     ])
-    proc = subprocess.run(cmd, capture_output=True)
+    proc = run_cancellable_subprocess(cmd, capture_stdout=True)
     if proc.returncode != 0:
         raise RuntimeError(
             f"ffmpeg audio decode failed ({proc.returncode}): {proc.stderr.decode(errors='replace').strip()}"
@@ -112,6 +128,7 @@ def load_video_frames_padded(
     as_mask: bool = False,
 ) -> tuple[torch.Tensor, int, int, int, int, dict | None, float]:
     """Decode, resize, and optionally 17k+5-pad video/mask frames in one FFmpeg pipe pass."""
+    check_interrupted()
     probe = probe_video(video_path)
     tw, th = compute_target_size(probe["width"], probe["height"], megapixels, multiple)
     out_fps = float(force_rate) if force_rate and force_rate > 0 else float(probe["fps"] or 24.0)
@@ -144,6 +161,7 @@ def load_video_frames_padded(
     try:
         assert proc.stdout is not None and proc.stderr is not None
         while True:
+            check_interrupted()
             raw = _read_exact(proc.stdout, frame_bytes)
             if not raw:
                 break
@@ -162,8 +180,13 @@ def load_video_frames_padded(
         stderr_bytes = proc.stderr.read()
         proc.stderr.close()
         returncode = proc.wait()
-    except Exception:
-        proc.kill()
+    except BaseException:
+        if proc.stdout is not None and not proc.stdout.closed:
+            proc.stdout.close()
+        if proc.poll() is None:
+            proc.kill()
+        if proc.stderr is not None and not proc.stderr.closed:
+            proc.stderr.close()
         proc.wait()
         raise
 
@@ -194,6 +217,7 @@ def load_video_frames_padded(
     if padded_frames > actual:
         out[actual:padded_frames] = out[actual - 1]
 
+    check_interrupted()
     audio = (
         _extract_audio(video_path, out_fps, skip_first_frames, actual, padded_frames)
         if probe["has_audio"] and not as_mask
@@ -345,6 +369,7 @@ def compare_video_files(
     crf: int = 23,
 ) -> str:
     """Normalize source to output fps/size/SAR and encode side-by-side hstack MP4."""
+    check_interrupted()
     out_info = probe_video(output_path)
     out_w = int(out_info["width"])
     out_h = int(out_info["height"])
@@ -390,11 +415,16 @@ def compare_video_files(
         cmd.extend(["-c:a", "copy"])
     cmd.extend(["-shortest", "-movflags", "+faststart", str(dest_path)])
 
-    proc = subprocess.run(cmd, capture_output=True)
-    if proc.returncode != 0:
-        raise RuntimeError(
-            f"ffmpeg compare failed ({proc.returncode}): {proc.stderr.decode(errors='replace').strip()}"
-        )
+    try:
+        proc = run_cancellable_subprocess(cmd)
+        if proc.returncode != 0:
+            raise RuntimeError(
+                f"ffmpeg compare failed ({proc.returncode}): {proc.stderr.decode(errors='replace').strip()}"
+            )
+    except BaseException:
+        if os.path.exists(dest_path):
+            os.unlink(dest_path)
+        raise
     return dest_path
 
 

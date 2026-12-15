@@ -30,6 +30,71 @@ _DATE_TOKEN_RE = re.compile(r"yyyy|yy|MM|dd|HH|hh|mm|ss")
 _DATE_BLOCK_RE = re.compile(r"%date:([^%]+)%")
 
 
+def check_interrupted() -> None:
+    """Raise ComfyUI's InterruptProcessingException if processing was interrupted."""
+    try:
+        import comfy.model_management as mm
+    except ImportError:
+        return
+    fn = getattr(mm, "throw_exception_if_processing_interrupted", None)
+    if fn is not None:
+        fn()
+
+
+def wait_process_cancellable(proc: subprocess.Popen[Any], poll_interval: float = 0.1) -> int:
+    """Wait for a Popen process while polling ComfyUI's interrupt flag."""
+    while True:
+        check_interrupted()
+        try:
+            return proc.wait(timeout=poll_interval)
+        except subprocess.TimeoutExpired:
+            continue
+
+
+def run_cancellable_subprocess(
+    cmd: list[str],
+    *,
+    input_bytes: bytes | None = None,
+    capture_stdout: bool = False,
+    poll_interval: float = 0.1,
+) -> subprocess.CompletedProcess[bytes]:
+    """Run a subprocess, polling for ComfyUI interrupts without pipe deadlocks."""
+    check_interrupted()
+    stdin_file = tempfile.TemporaryFile() if input_bytes is not None else None
+    stdout_file = tempfile.TemporaryFile() if capture_stdout else None
+    stderr_file = tempfile.TemporaryFile()
+    proc: subprocess.Popen[bytes] | None = None
+    try:
+        if stdin_file is not None and input_bytes is not None:
+            stdin_file.write(input_bytes)
+            stdin_file.seek(0)
+        proc = subprocess.Popen(
+            cmd,
+            stdin=stdin_file if stdin_file is not None else subprocess.DEVNULL,
+            stdout=stdout_file if stdout_file is not None else subprocess.DEVNULL,
+            stderr=stderr_file,
+        )
+        rc = wait_process_cancellable(proc, poll_interval=poll_interval)
+        stdout_data = b""
+        if stdout_file is not None:
+            stdout_file.seek(0)
+            stdout_data = stdout_file.read()
+        stderr_file.seek(0)
+        stderr_data = stderr_file.read()
+        return subprocess.CompletedProcess(cmd, rc, stdout=stdout_data, stderr=stderr_data)
+    except BaseException:
+        if proc is not None and proc.poll() is None:
+            proc.kill()
+            proc.wait()
+        raise
+    finally:
+        if stdin_file is not None:
+            stdin_file.close()
+        if stdout_file is not None:
+            stdout_file.close()
+        stderr_file.close()
+
+
 def find_ffmpeg() -> str:
     """Locate ffmpeg executable via PATH or imageio_ffmpeg fallback."""
     exe = shutil.which("ffmpeg")
@@ -277,7 +342,7 @@ def write_ffmetadata_file(prompt: dict | None, extra_pnginfo: dict | None) -> st
     try:
         with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
             handle.write("\n".join(lines) + "\n")
-    except Exception:
+    except BaseException:
         if os.path.exists(path):
             os.unlink(path)
         raise
@@ -349,7 +414,7 @@ def mux_audio_and_metadata(
             meta_args.extend(["-movflags", "+faststart"])
 
         cmd.extend([*maps, "-c:v", "copy", *audio_args, *meta_args, str(target_path)])
-        proc = subprocess.run(cmd, input=audio_bytes, capture_output=True)
+        proc = run_cancellable_subprocess(cmd, input_bytes=audio_bytes)
         if proc.returncode != 0:
             raise RuntimeError(
                 f"ffmpeg mux failed ({proc.returncode}): {proc.stderr.decode(errors='replace')}"
@@ -358,6 +423,10 @@ def mux_audio_and_metadata(
             os.replace(tmp_out, out_path)
             tmp_out = None
         return str(out_path)
+    except BaseException:
+        if tmp_out is None and os.path.exists(out_path):
+            os.unlink(out_path)
+        raise
     finally:
         if meta_path is not None and os.path.exists(meta_path):
             os.unlink(meta_path)

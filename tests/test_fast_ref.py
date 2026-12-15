@@ -611,3 +611,42 @@ def test_fast_ref_updates_progress_bar_to_100(monkeypatch):
     assert bars[0].total == 100
     assert (55, 100) in bars[0].updates
     assert bars[0].updates[-1] == (100, 100)
+
+
+def test_fast_ref_cancels_before_vae_load(monkeypatch):
+    import comfy.model_management as mm
+
+    class _FakeInterrupt(BaseException):
+        pass
+
+    vae_loaded = []
+    monkeypatch.setattr(mm, "load_models_gpu", lambda models, **kw: vae_loaded.extend(models), raising=False)
+
+    calls = 0
+
+    def _interrupt_before_vae():
+        nonlocal calls
+        calls += 1
+        if calls >= 2:
+            raise _FakeInterrupt()
+
+    monkeypatch.setattr(mm, "throw_exception_if_processing_interrupted", _interrupt_before_vae, raising=False)
+    clip = _FakeClip()
+    vae = _FakeVAE()
+    video = torch.rand((22, 1344, 768, 3), dtype=torch.float32)
+
+    with pytest.raises(_FakeInterrupt):
+        MiniMaxH3ReferenceToVideoFast.execute(
+            clip=clip,
+            vae=vae,
+            prompt="test cancel",
+            width=768,
+            height=1344,
+            length=22,
+            ref_videos={"ref_video_0": video},
+        )
+
+    assert vae_loaded == []
+    assert vae.encode_calls == []
+    assert clip.quant_layer._full_precision_mm is True
+    assert clip.quant_layer.comfy_force_cast_weights is True

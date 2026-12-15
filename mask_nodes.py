@@ -5,7 +5,8 @@ from __future__ import annotations
 import os
 import re
 import subprocess
-from concurrent.futures import ThreadPoolExecutor
+import tempfile
+from concurrent.futures import ThreadPoolExecutor, as_completed
 
 import comfy.utils
 import cv2
@@ -19,15 +20,19 @@ if __package__:
     from ._ffmpeg import (
         bt709_input_args,
         bt709_output_vf_args,
+        check_interrupted,
         expand_filename_prefix,
         find_ffmpeg,
+        wait_process_cancellable,
     )
 else:
     from _ffmpeg import (
         bt709_input_args,
         bt709_output_vf_args,
+        check_interrupted,
         expand_filename_prefix,
         find_ffmpeg,
+        wait_process_cancellable,
     )
 
 
@@ -112,6 +117,7 @@ def _prep_mask_cpu(
     invert: bool,
     pbar: comfy.utils.ProgressBar | None = None,
 ) -> None:
+    check_interrupted()
     if copy_n <= 1:
         _prep_frame_cpu(src[0], src_h, src_w, out_h, out_w, threshold, grow, blur, invert, out[0])
         if pbar is not None:
@@ -119,17 +125,32 @@ def _prep_mask_cpu(
         return
     workers = min(8, os.cpu_count() or 1, copy_n)
     with ThreadPoolExecutor(max_workers=workers) as pool:
-        for done, _ in enumerate(
-            pool.map(
-                lambda i: _prep_frame_cpu(
-                    src[i], src_h, src_w, out_h, out_w, threshold, grow, blur, invert, out[i]
-                ),
-                range(copy_n),
-            ),
-            1,
-        ):
-            if pbar is not None:
-                pbar.update_absolute(done, total=copy_n)
+        futures = [
+            pool.submit(
+                _prep_frame_cpu,
+                src[i],
+                src_h,
+                src_w,
+                out_h,
+                out_w,
+                threshold,
+                grow,
+                blur,
+                invert,
+                out[i],
+            )
+            for i in range(copy_n)
+        ]
+        try:
+            for done, fut in enumerate(as_completed(futures), 1):
+                fut.result()
+                check_interrupted()
+                if pbar is not None:
+                    pbar.update_absolute(done, total=copy_n)
+        except BaseException:
+            for f in futures:
+                f.cancel()
+            raise
 
 
 def _prep_mask_cuda(
@@ -159,6 +180,7 @@ def _prep_mask_cuda(
 
     with torch.no_grad():
         for s in range(0, copy_n, chunk):
+            check_interrupted()
             e = min(s + chunk, copy_n)
             m = e - s
             t = src[s:e].to(device=device, dtype=torch.float32).unsqueeze(0)
@@ -303,11 +325,14 @@ def render_mask_preview_video(
     )
 
     pbar = comfy.utils.ProgressBar(n)
-    proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stderr=subprocess.PIPE)
+    check_interrupted()
+    stderr_file = tempfile.TemporaryFile()
+    proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stderr=stderr_file)
     broken_pipe = False
     try:
         with torch.no_grad():
             for start in range(0, n, chunk_size):
+                check_interrupted()
                 end = min(start + chunk_size, n)
                 if video is not None:
                     vid_c = video[start:end, :, :, :3].to(device=device, dtype=torch.float32)
@@ -341,11 +366,13 @@ def render_mask_preview_video(
 
         if proc.stdin is not None and not proc.stdin.closed:
             proc.stdin.close()
-        stderr_data = proc.stderr.read() if proc.stderr is not None else b""
-        if proc.stderr is not None and not proc.stderr.closed:
-            proc.stderr.close()
-        rc = proc.wait()
-    except Exception:
+        rc = wait_process_cancellable(proc)
+        stderr_file.seek(0)
+        stderr_data = stderr_file.read()
+        if broken_pipe or rc != 0:
+            err = stderr_data.decode(errors="replace").strip()
+            raise RuntimeError(f"ffmpeg mask preview failed ({rc}): {err}")
+    except BaseException:
         if proc.stdin is not None and not proc.stdin.closed:
             try:
                 proc.stdin.close()
@@ -353,14 +380,13 @@ def render_mask_preview_video(
                 pass
         if proc.poll() is None:
             proc.kill()
-        if proc.stderr is not None and not proc.stderr.closed:
-            proc.stderr.close()
         proc.wait()
+        if os.path.exists(out_path):
+            os.unlink(out_path)
         raise
+    finally:
+        stderr_file.close()
 
-    if broken_pipe or rc != 0:
-        err = stderr_data.decode(errors="replace").strip()
-        raise RuntimeError(f"ffmpeg mask preview failed ({rc}): {err}")
     return str(out_path)
 
 
