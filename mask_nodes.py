@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import re
 import subprocess
+from concurrent.futures import ThreadPoolExecutor
 
 import cv2
 import folder_paths
@@ -59,6 +60,136 @@ def _parse_rgb_color(color: str) -> tuple[float, float, float]:
     return vals[0], vals[1], vals[2]
 
 
+def _make_diamond_kernel(radius: int, device: torch.device, dtype: torch.dtype) -> torch.Tensor:
+    coords = torch.arange(-radius, radius + 1, device=device)
+    yy, xx = torch.meshgrid(coords, coords, indexing="ij")
+    size = radius * 2 + 1
+    return (yy.abs() + xx.abs() <= radius).to(dtype).view(1, 1, size, size)
+
+
+def _prep_frame_cpu(
+    frame: torch.Tensor,
+    src_h: int,
+    src_w: int,
+    out_h: int,
+    out_w: int,
+    threshold: float,
+    grow: int,
+    blur: int,
+    invert: bool,
+    out_dst: torch.Tensor,
+) -> None:
+    f = np.ascontiguousarray(frame.detach().cpu().float().numpy(), dtype=np.float32)
+    if (src_h, src_w) != (out_h, out_w):
+        f = cv2.resize(f, (out_w, out_h), interpolation=cv2.INTER_LINEAR)
+    b = (f > threshold).astype(np.uint8)
+    if grow > 0:
+        f = (cv2.distanceTransform(1 - b, cv2.DIST_L1, 3) <= grow).astype(np.float32)
+    elif grow < 0:
+        f = (cv2.distanceTransform(b, cv2.DIST_L1, 3) > -grow).astype(np.float32)
+    else:
+        f = b.astype(np.float32)
+    if blur > 0:
+        blur_k = blur * 2 + 1
+        f = cv2.GaussianBlur(f, (blur_k, blur_k), 0)
+    if invert:
+        f = 1.0 - f
+    out_dst.copy_(torch.from_numpy(np.ascontiguousarray(f)))
+
+
+def _prep_mask_cpu(
+    src: torch.Tensor,
+    out: torch.Tensor,
+    copy_n: int,
+    src_h: int,
+    src_w: int,
+    out_h: int,
+    out_w: int,
+    threshold: float,
+    grow: int,
+    blur: int,
+    invert: bool,
+) -> None:
+    if copy_n <= 1:
+        _prep_frame_cpu(src[0], src_h, src_w, out_h, out_w, threshold, grow, blur, invert, out[0])
+        return
+    workers = min(8, os.cpu_count() or 1, copy_n)
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        list(
+            pool.map(
+                lambda i: _prep_frame_cpu(
+                    src[i], src_h, src_w, out_h, out_w, threshold, grow, blur, invert, out[i]
+                ),
+                range(copy_n),
+            )
+        )
+
+
+def _prep_mask_cuda(
+    src: torch.Tensor,
+    out: torch.Tensor,
+    copy_n: int,
+    src_h: int,
+    src_w: int,
+    out_h: int,
+    out_w: int,
+    threshold: float,
+    grow: int,
+    blur: int,
+    invert: bool,
+) -> None:
+    device = torch.device("cuda")
+    frame_px = max(1, out_h * out_w)
+    chunk = max(1, min(64, copy_n, 67_000_000 // frame_px))
+    dk2_base = _make_diamond_kernel(2, device, torch.float16) if abs(grow) >= 2 else None
+    dk1_base = _make_diamond_kernel(1, device, torch.float16) if (abs(grow) % 2) == 1 else None
+    if blur > 0:
+        ksize = blur * 2 + 1
+        g = torch.tensor(cv2.getGaussianKernel(ksize, 0).reshape(-1), device=device, dtype=torch.float32)
+        gh_base = g.view(1, 1, 1, ksize)
+        gv_base = g.view(1, 1, ksize, 1)
+
+    with torch.no_grad():
+        for s in range(0, copy_n, chunk):
+            e = min(s + chunk, copy_n)
+            m = e - s
+            t = src[s:e].to(device=device, dtype=torch.float32).unsqueeze(0)
+            if (src_h, src_w) != (out_h, out_w):
+                t = F.interpolate(t, size=(out_h, out_w), mode="bilinear", align_corners=False)
+            b = t > threshold
+            if grow != 0:
+                if grow < 0:
+                    b = ~b
+                tf = b.to(torch.float16)
+                rem = abs(grow)
+                if rem >= 2:
+                    assert dk2_base is not None
+                    dk2 = dk2_base.expand(m, 1, 5, 5).contiguous() if m > 1 else dk2_base
+                    while rem >= 2:
+                        tf = (F.conv2d(tf, dk2, padding=2, groups=m) > 0.5).to(torch.float16)
+                        rem -= 2
+                if rem == 1:
+                    assert dk1_base is not None
+                    dk1 = dk1_base.expand(m, 1, 3, 3).contiguous() if m > 1 else dk1_base
+                    tf = (F.conv2d(tf, dk1, padding=1, groups=m) > 0.5).to(torch.float16)
+                if grow < 0:
+                    tf = 1.0 - tf
+            else:
+                tf = b
+
+            if blur > 0:
+                tp = F.pad(tf.float(), (blur, blur, blur, blur), mode="reflect")
+                gh = gh_base.expand(m, 1, 1, ksize).contiguous() if m > 1 else gh_base
+                gv = gv_base.expand(m, 1, ksize, 1).contiguous() if m > 1 else gv_base
+                tf = F.conv2d(F.conv2d(tp, gh, groups=m), gv, groups=m)
+
+            if invert:
+                tf = 1.0 - tf.float()
+            elif tf.dtype != torch.float32:
+                tf = tf.float()
+            out[s:e].copy_(tf.squeeze(0))
+
+
 def prep_mask_single_channel(
     mask_or_image: torch.Tensor,
     target_width: int = 0,
@@ -77,28 +208,28 @@ def prep_mask_single_channel(
     out_n = target_frames if target_frames > 0 else src_n
 
     out = torch.empty((out_n, out_h, out_w), dtype=torch.float32)
-    if src_n == 0:
+    if src_n == 0 or out_n == 0:
         out.zero_()
         return out
 
-    kernel = cv2.getStructuringElement(cv2.MORPH_CROSS, (3, 3)) if grow != 0 else None
     copy_n = min(src_n, out_n)
-    blur_k = blur * 2 + 1 if blur > 0 else 0
-
-    for i in range(copy_n):
-        f = np.ascontiguousarray(src[i].detach().cpu().float().numpy(), dtype=np.float32)
-        if (src_h, src_w) != (out_h, out_w):
-            f = cv2.resize(f, (out_w, out_h), interpolation=cv2.INTER_LINEAR)
-        f = (f > threshold).astype(np.float32)
-        if grow > 0:
-            f = cv2.dilate(f, kernel, iterations=grow)
-        elif grow < 0:
-            f = cv2.erode(f, kernel, iterations=-grow)
-        if blur_k > 0:
-            f = cv2.GaussianBlur(f, (blur_k, blur_k), 0)
-        if invert:
-            f = 1.0 - f
-        out[i].copy_(torch.from_numpy(np.ascontiguousarray(f)))
+    use_cuda = torch.cuda.is_available() and blur < min(out_h, out_w)
+    if use_cuda:
+        try:
+            _prep_mask_cuda(
+                src, out, copy_n, src_h, src_w, out_h, out_w, threshold, grow, blur, invert
+            )
+        except RuntimeError as exc:
+            if "out of memory" not in str(exc).lower():
+                raise
+            torch.cuda.empty_cache()
+            _prep_mask_cpu(
+                src, out, copy_n, src_h, src_w, out_h, out_w, threshold, grow, blur, invert
+            )
+    else:
+        _prep_mask_cpu(
+            src, out, copy_n, src_h, src_w, out_h, out_w, threshold, grow, blur, invert
+        )
 
     if out_n > src_n and src_n > 0:
         out[src_n:out_n] = out[src_n - 1]

@@ -22,7 +22,7 @@ Optimized native SAM 3.1 text detector for image/video batches (`image/detection
 Fused `ffmpeg` load + rotation-aware resize + `17k + 5` tail-pad node (`video/minimax`) with `as_mask` 1-channel grayscale mode, VFR drift handling, `skip_first_frames` / `frame_load_cap`, silence-padded audio extraction, and per-node change-epoch fingerprinting (toggling and reverting params like `frame_load_cap`: `0 -> N -> 0` forces a fresh reload instead of hitting older RAM-cache entries, while unchanged runs stay cached and `megapixels`-only changes still hit `SAM3_DetectFast`'s `_SAM3_MASK_CACHE`).
 
 ### `MaskPrepFast` — *Prep Mask (Fast 1-ch)*
-Single-channel mask/image resize, `17k + 5` pad/trim, threshold, cross-kernel grow/erode, Gaussian blur, and invert into one `[padded, H, W]` float32 buffer (`mask/minimax`).
+Single-channel mask/image resize, `17k + 5` pad/trim, threshold, cross-kernel grow/erode, Gaussian blur, and invert into one `[padded, H, W]` float32 buffer (`mask/minimax`), using chunked depthwise CUDA conv ops when CUDA is available and multi-threaded `cv2.distanceTransform` + `GaussianBlur` on CPU fallback.
 
 ### `MaskVideoPreviewFast` — *Mask Video Preview (Fast)*
 Streams 16-frame GPU opaque mask overlay previews (when `video` is connected) or raw B&W mask videos directly to `ffmpeg` (`h264`, BT.709 tags, `active_frames` trim) with native UI preview (`mask/minimax`).

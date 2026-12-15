@@ -136,3 +136,59 @@ def test_render_mask_preview_resizes_mismatched_mask_and_validates_inputs(tmp_pa
     with pytest.raises(ValueError):
         render_mask_preview_video(torch.zeros(0, 32, 32), str(tmp_path / "empty.mp4"), 24.0)
 
+
+def test_prep_mask_cpu_and_cuda_match_morph_blur(monkeypatch: pytest.MonkeyPatch):
+    import cv2
+    import numpy as np
+    import mask_nodes
+
+    rng = torch.Generator().manual_seed(7)
+    x = torch.rand(6, 48, 64, generator=rng)
+    k = cv2.getStructuringElement(cv2.MORPH_CROSS, (3, 3))
+
+    def ref_impl(src, tw, th, tf, thresh, grow, blur, invert):
+        out_n = tf if tf > 0 else src.shape[0]
+        out_h = th if th > 0 else src.shape[1]
+        out_w = tw if tw > 0 else src.shape[2]
+        out = torch.empty((out_n, out_h, out_w), dtype=torch.float32)
+        for i in range(min(src.shape[0], out_n)):
+            f = src[i].numpy().astype(np.float32)
+            if (src.shape[1], src.shape[2]) != (out_h, out_w):
+                f = cv2.resize(f, (out_w, out_h), interpolation=cv2.INTER_LINEAR)
+            f = (f > thresh).astype(np.float32)
+            if grow > 0:
+                f = cv2.dilate(f, k, iterations=grow)
+            elif grow < 0:
+                f = cv2.erode(f, k, iterations=-grow)
+            if blur > 0:
+                f = cv2.GaussianBlur(f, (blur * 2 + 1, blur * 2 + 1), 0)
+            if invert:
+                f = 1.0 - f
+            out[i].copy_(torch.from_numpy(f))
+        if out_n > src.shape[0]:
+            out[src.shape[0] :] = out[src.shape[0] - 1]
+        return out
+
+    cases = [
+        (80, 60, 8, 0.5, 5, 4, False),
+        (0, 0, 4, 0.5, -3, 6, True),
+        (0, 0, 0, 0.5, 0, 0, True),
+        (32, 32, 0, 0.5, 2, 40, False),  # blur >= min(H, W) CPU fallback
+    ]
+    for tw, th, tf, thresh, grow, blur, invert in cases:
+        expected = ref_impl(x, tw, th, tf, thresh, grow, blur, invert)
+        got_default = prep_mask_single_channel(
+            x, target_width=tw, target_height=th, target_frames=tf,
+            threshold=thresh, grow=grow, blur=blur, invert=invert,
+        )
+        assert torch.allclose(got_default, expected, atol=1e-4)
+
+        monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+        got_cpu = prep_mask_single_channel(
+            x, target_width=tw, target_height=th, target_frames=tf,
+            threshold=thresh, grow=grow, blur=blur, invert=invert,
+        )
+        assert torch.allclose(got_cpu, expected, atol=1e-5)
+        monkeypatch.undo()
+
+
