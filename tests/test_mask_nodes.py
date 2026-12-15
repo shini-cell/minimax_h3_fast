@@ -192,3 +192,28 @@ def test_prep_mask_cpu_and_cuda_match_morph_blur(monkeypatch: pytest.MonkeyPatch
         monkeypatch.undo()
 
 
+def test_mask_nodes_update_progress_bars(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    import comfy.utils
+
+    bars = []
+
+    class _SpyBar:
+        def __init__(self, total: int):
+            self.total = total
+            self.updates: list[tuple[int, int]] = []
+            bars.append(self)
+
+        def update_absolute(self, value: int, total: int | None = None) -> None:
+            if total is not None:
+                self.total = total
+            self.updates.append((value, self.total))
+
+    monkeypatch.setattr(comfy.utils, "ProgressBar", _SpyBar)
+    msk = torch.zeros(10, 32, 48)
+    prep_mask_single_channel(msk, grow=2, blur=1)
+    render_mask_preview_video(msk, str(tmp_path / "m.mp4"), 24.0, chunk_size=4)
+    assert len(bars) == 2
+    assert bars[0].updates[-1] == (10, 10)
+    assert bars[1].updates == [(4, 10), (8, 10), (10, 10)]
+
+

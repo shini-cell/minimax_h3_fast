@@ -58,6 +58,12 @@ def _cuda_sync(device=None):
         torch.cuda.synchronize(device)
 
 
+def _progress_tick(stats, value):
+    pbar = stats.get("pbar") if isinstance(stats, dict) else None
+    if pbar is not None:
+        pbar.update_absolute(max(0, min(100, int(round(value)))), total=100)
+
+
 def _resize_fast(image, width, height, mode="gpu_bicubic", chunk_size=64):
     """[B, H, W, C] -> [B, height, width, 3]; no-op when size already matches."""
     if image.shape[2] == width and image.shape[1] == height:
@@ -108,7 +114,7 @@ def _fast_process_video_block(frames, patch_size=16, temporal_patch_size=2, merg
     return flatten, grid_thw
 
 
-def _fast_vision_forward(visual, x, grid_thw, equal_blocks, use_prefetch=False):
+def _fast_vision_forward(visual, x, grid_thw, equal_blocks, use_prefetch=False, progress_fn=None):
     """Batched Qwen3VLVisionModel forward: shared pos/rot embeds + batched SDPA (no .tolist() syncs)."""
     x = visual.patch_embed(x)
     if equal_blocks > 1:
@@ -132,6 +138,7 @@ def _fast_vision_forward(visual, x, grid_thw, equal_blocks, use_prefetch=False):
 
     block_len = seq_len // equal_blocks
     deepstack_features = []
+    n_blocks = max(1, len(visual.blocks))
     prefetch_queue = comfy.model_prefetch.make_prefetch_queue(
         list(visual.blocks), x.device, {"prefetch_dynamic_vbars": use_prefetch}
     )
@@ -156,6 +163,8 @@ def _fast_vision_forward(visual, x, grid_thw, equal_blocks, use_prefetch=False):
             )
             if visual.deepstack_merger_list is not None and layer_num in visual.deepstack_visual_indexes:
                 deepstack_features.append(visual.deepstack_merger_list[visual.deepstack_visual_indexes.index(layer_num)](x))
+            if progress_fn is not None:
+                progress_fn(layer_num + 1, n_blocks)
         comfy.model_prefetch.prefetch_queue_pop(prefetch_queue, x.device, None, malloc_scope="block")
     except BaseException:
         if prefetch_queue is not None:
@@ -233,21 +242,37 @@ def _make_fast_process_tokens(target_dtype, use_prefetch, stats):
             # Batch all equal-resolution minimax_video_block embeds into one ViT forward per shape group.
             precomputed = {}
             visual = getattr(self.transformer, "visual", None)
+            vit_pct = stats.get("vit_pct", 0)
+            vit_calls = 0
+            vit_done = 0
             if visual is not None and hasattr(visual, "fast_pos_embed_interpolate"):
                 shape_groups = {}
+                ungrouped_imgs = 0
                 for pos_i, (_, raw_emb) in enumerate(other_embeds):
-                    if isinstance(raw_emb, dict) and raw_emb.get("type") == "image" and raw_emb.get("minimax_video_block", False):
-                        flatten, grid = _fast_process_video_block(raw_emb["data"])
-                        key = tuple(grid[0].tolist())
-                        shape_groups.setdefault(key, []).append((pos_i, flatten, grid))
+                    if isinstance(raw_emb, dict) and raw_emb.get("type") == "image":
+                        if raw_emb.get("minimax_video_block", False):
+                            flatten, grid = _fast_process_video_block(raw_emb["data"])
+                            key = tuple(grid[0].tolist())
+                            shape_groups.setdefault(key, []).append((pos_i, flatten, grid))
+                        else:
+                            ungrouped_imgs += 1
+                vit_calls = len(shape_groups) + ungrouped_imgs
+
+                def _vit_progress(step, total):
+                    if vit_calls <= 0 or vit_pct <= 0:
+                        return
+                    frac = (vit_done + step / max(1, total)) / vit_calls
+                    _progress_tick(stats, vit_pct * frac)
 
                 for (_, gh, gw), group in shape_groups.items():
                     n_blocks = len(group)
                     cat_flatten = torch.cat([g[1] for g in group], dim=0).to(device=device, dtype=target_dtype)
                     cat_grid = torch.cat([g[2] for g in group], dim=0)
                     merged, deepstack = _fast_vision_forward(
-                        visual, cat_flatten, cat_grid, equal_blocks=n_blocks, use_prefetch=use_prefetch
+                        visual, cat_flatten, cat_grid, equal_blocks=n_blocks, use_prefetch=use_prefetch,
+                        progress_fn=_vit_progress if vit_pct > 0 else None,
                     )
+                    vit_done += 1
                     merged_chunks = merged.chunk(n_blocks, dim=0)
                     ds_chunks = [ds.chunk(n_blocks, dim=0) for ds in deepstack] if deepstack else []
                     for idx_in_group, (pos_i, _, single_grid) in enumerate(group):
@@ -287,8 +312,10 @@ def _make_fast_process_tokens(target_dtype, use_prefetch, stats):
                             emb["data"], patch_size=16, image_mean=[0.5, 0.5, 0.5], image_std=[0.5, 0.5, 0.5]
                         )
                         merged, deepstack = _fast_vision_forward(
-                            visual, image.to(device=device, dtype=target_dtype), grid, equal_blocks=1, use_prefetch=use_prefetch
+                            visual, image.to(device=device, dtype=target_dtype), grid, equal_blocks=1, use_prefetch=use_prefetch,
+                            progress_fn=_vit_progress if vit_pct > 0 else None,
                         )
+                        vit_done += 1
                         emb, extra = merged, {"grid": grid, "deepstack": deepstack}
                     else:
                         emb, extra = self.transformer.preprocess_embed(emb, device=device)
@@ -327,6 +354,11 @@ def _make_fast_process_tokens(target_dtype, use_prefetch, stats):
             num_tokens.append(sum(mask_parts))
 
         _cuda_sync(device)
+        if vit_calls > 0 and vit_pct > 0:
+            stats["vit_end"] = vit_pct
+            _progress_tick(stats, vit_pct)
+        else:
+            stats["vit_end"] = 0
         stats["vit"] += time.perf_counter() - t_start
         return torch.cat(embeds_out), torch.tensor(attention_masks, device=device, dtype=torch.long), num_tokens, embeds_info
 
@@ -375,6 +407,9 @@ def _make_fast_llama_forward(orig_forward, use_prefetch, stats):
             elif intermediate_output < 0:
                 intermediate_output = len(self.layers) + intermediate_output
 
+        vit_end = stats.get("vit_end", 0)
+        clip_pct = stats.get("clip_pct", 100)
+        n_layers = max(1, len(self.layers))
         prefetch_queue = comfy.model_prefetch.make_prefetch_queue(
             list(self.layers), x.device, {"prefetch_dynamic_vbars": use_prefetch}
         )
@@ -400,6 +435,7 @@ def _make_fast_llama_forward(orig_forward, use_prefetch, stats):
                     x[visual_pos_masks] = x[visual_pos_masks] + deepstack_embeds[i].to(x)
                 if i == intermediate_output:
                     intermediate = x.clone()
+                _progress_tick(stats, vit_end + (clip_pct - vit_end) * (i + 1) / n_layers)
 
             comfy.model_prefetch.prefetch_queue_pop(prefetch_queue, x.device, None, malloc_scope="block")
         except BaseException:
@@ -671,6 +707,10 @@ def _make_fast_adaptive_encode(vae_tiling, max_batch, stats):
             for offset, out_tile in enumerate(outs):
                 encoded[pos + offset] = out_tile
             pos += cur_batch
+            vae_range = stats.get("vae_range")
+            if vae_range is not None:
+                v0, v1 = vae_range
+                _progress_tick(stats, v0 + (v1 - v0) * pos / len(coords))
 
         nx = len(x_idx)
         rows = [encoded[i * nx:(i + 1) * nx] for i in range(len(y_idx))]
@@ -781,7 +821,7 @@ def _fast_vae_context(vae, vae_tiling, vae_tile_batch, vae_fp16_accum, stats):
             torch.backends.cudnn.benchmark = prev_cudnn_bench
 
 
-def _encode_video_resized_chunked(vae, video_frames, cw, ch):
+def _encode_video_resized_chunked(vae, video_frames, cw, ch, stats=None):
     """Encode video_frames at target (cw, ch), resizing per 17-frame chunk inside encode_temporal
     to avoid pre-allocating a full resized video tensor.
     """
@@ -797,7 +837,12 @@ def _encode_video_resized_chunked(vae, video_frames, cw, ch):
 
     def encode_temporal_resized(self, x, device):
         z_list = []
-        for i in range(math.ceil(x.shape[2] / self.clip_length)):
+        n_chunks = max(1, math.ceil(x.shape[2] / self.clip_length))
+        outer_range = stats.get("vae_job_range") if isinstance(stats, dict) else None
+        for i in range(n_chunks):
+            if outer_range is not None:
+                j0, j1 = outer_range
+                stats["vae_range"] = (j0 + (j1 - j0) * i / n_chunks, j0 + (j1 - j0) * (i + 1) / n_chunks)
             clip_x = x[:, :, i * self.clip_length:(i + 1) * self.clip_length, :, :].to(device)
             if clip_x.shape[2] < self.clip_length:
                 pad_frames = clip_x[:, :, -1:].repeat(1, 1, self.clip_length - clip_x.shape[2], 1, 1)
@@ -1014,10 +1059,16 @@ class MiniMaxH3ReferenceToVideoFast(io.ComfyNode):
 
         t_prep = time.perf_counter()
 
+        clip_pct = 55 if pending_vae else 100
+        stats["pbar"] = comfy.utils.ProgressBar(100)
+        stats["clip_pct"] = clip_pct
+        stats["vit_pct"] = int(clip_pct * 0.25)
+
         # 4. Run Qwen3-VL first (keeps Video VAE hot in VRAM afterward for downstream inpaint)
         tokens = clip.tokenize(prompt, minimax_ref_items=ref_items)
         with _fast_clip_context(clip, tokens, qwen_precision, stats):
             cond = clip.encode_from_tokens_scheduled(tokens)
+        _progress_tick(stats, clip_pct)
 
         for item in cond or ():
             if not isinstance(item, (list, tuple)) or len(item) < 2:
@@ -1046,23 +1097,47 @@ class MiniMaxH3ReferenceToVideoFast(io.ComfyNode):
         ref_blocks = []
         first_video_latent = None
         seen_first_video = False
+        extra_inpaint_job = 0
+        for item in pending_vae:
+            if item[0] == "video":
+                _, _, _, _, _, cw, ch = item
+                extra_inpaint_job = int(encode_inpaint_latent and (cw, ch) != (width, height))
+                break
+        total_vae_jobs = max(1, len(pending_vae) + extra_inpaint_job)
+        vae_job_idx = 0
+
+        def _next_vae_range():
+            nonlocal vae_job_idx
+            j0 = clip_pct + (100 - clip_pct) * vae_job_idx / total_vae_jobs
+            vae_job_idx += 1
+            j1 = clip_pct + (100 - clip_pct) * vae_job_idx / total_vae_jobs
+            stats["vae_job_range"] = (j0, j1)
+            stats["vae_range"] = (j0, j1)
+            return j1
+
         with _fast_vae_context(vae, vae_tiling, vae_tile_batch, vae_fp16_accum, stats):
             t_vae_enc0 = time.perf_counter()
             for item in pending_vae:
                 kind = item[0]
                 if kind == "image":
                     _, data, lh, lw, _ = item
+                    job_end = _next_vae_range()
                     z = vae.encode(data)
                     ref_blocks.append({"kind": "image", "latent_h": lh, "latent_w": lw, "latent": z})
+                    _progress_tick(stats, job_end)
                 elif kind == "video":
                     _, data, lh, lw, audio, cw, ch = item
-                    z = _encode_video_resized_chunked(vae, data, cw, ch)
+                    job_end = _next_vae_range()
+                    z = _encode_video_resized_chunked(vae, data, cw, ch, stats=stats)
+                    _progress_tick(stats, job_end)
                     if not seen_first_video:
                         seen_first_video = True
                         if (cw, ch) == (width, height):
                             first_video_latent = z
                         elif encode_inpaint_latent:
-                            first_video_latent = _encode_video_resized_chunked(vae, data, width, height)
+                            job_end = _next_vae_range()
+                            first_video_latent = _encode_video_resized_chunked(vae, data, width, height, stats=stats)
+                            _progress_tick(stats, job_end)
                     audio_latent, ref_audio_t = (None, 0)
                     if audio is not None and audio_vae is not None:
                         audio_latent, ref_audio_t = _encode_ref_audio(audio_vae, audio)
@@ -1077,11 +1152,14 @@ class MiniMaxH3ReferenceToVideoFast(io.ComfyNode):
                     })
                 elif kind == "audio":
                     _, _, _, _, audio = item
+                    job_end = _next_vae_range()
                     audio_latent, ref_audio_t = _encode_ref_audio(audio_vae, audio)
                     ref_blocks.append({"kind": "audio", "ref_audio_t": ref_audio_t, "audio_latent": audio_latent})
+                    _progress_tick(stats, job_end)
             if vae is not None:
                 _cuda_sync(vae.device)
             vae_enc_s = time.perf_counter() - t_vae_enc0
+        _progress_tick(stats, 100)
 
         t_vae = time.perf_counter()
 

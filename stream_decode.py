@@ -8,6 +8,7 @@ import subprocess
 from collections.abc import Iterator
 
 import comfy.model_management
+import comfy.utils
 import folder_paths
 import numpy as np
 import torch
@@ -176,6 +177,28 @@ def _slice_pad_frames(tensor: torch.Tensor, f0: int, f1: int, count: int) -> tor
     return chunk
 
 
+def _estimate_decode_frames(vae, latent: torch.Tensor, orig_frames: int) -> int:
+    if orig_frames > 0:
+        return int(orig_frames)
+    batch = max(1, int(latent.shape[0]))
+    t = int(latent.shape[2])
+    if t <= 1:
+        return batch
+    fsm = getattr(vae, "first_stage_model", None)
+    if fsm is not None and hasattr(fsm, "decode_output_shape"):
+        try:
+            return max(1, int(fsm.decode_output_shape(latent.shape)[2]) * batch)
+        except Exception:
+            pass
+    upscale = getattr(vae, "upscale_ratio", None)
+    if isinstance(upscale, (tuple, list)) and upscale and callable(upscale[0]):
+        try:
+            return max(1, int(upscale[0](t)) * batch)
+        except Exception:
+            pass
+    return max(1, batch * t * 4)
+
+
 def stream_decode_composite_save(
     vae,
     samples,
@@ -243,6 +266,8 @@ def stream_decode_composite_save(
     if out_dir:
         os.makedirs(out_dir, exist_ok=True)
     tmp_mp4 = f"{out_path}.raw.tmp.mp4"
+    est_frames = _estimate_decode_frames(vae, latent, orig_frames)
+    pbar = comfy.utils.ProgressBar(est_frames)
 
     proc: subprocess.Popen[bytes] | None = None
     written = 0
@@ -313,6 +338,7 @@ def stream_decode_composite_save(
                     break
 
                 written += n_blk
+                pbar.update_absolute(written, total=max(est_frames, written))
 
         if proc is None or written == 0:
             raise RuntimeError("No frames decoded from latent")
@@ -339,6 +365,7 @@ def stream_decode_composite_save(
             prompt if save_metadata else None,
             extra_pnginfo if save_metadata else None,
         )
+        pbar.update_absolute(written, total=written)
         return str(out_path), written
     finally:
         if proc is not None and proc.poll() is None:

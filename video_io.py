@@ -6,6 +6,7 @@ import math
 import os
 import subprocess
 
+import comfy.utils
 import folder_paths
 import numpy as np
 import torch
@@ -117,6 +118,7 @@ def load_video_frames_padded(
 
     est_frames = _estimate_frame_count(probe, out_fps, skip_first_frames, frame_load_cap)
     est_pad = pad_17k5(est_frames) if pad_to_17k5 else est_frames
+    pbar = comfy.utils.ProgressBar(est_frames)
 
     frame_shape = (th, tw) if as_mask else (th, tw, 3)
     frame_bytes = th * tw * (1 if as_mask else 3)
@@ -155,6 +157,7 @@ def load_video_frames_padded(
             else:
                 overflow.append(frame_u8)
             actual += 1
+            pbar.update_absolute(actual, total=max(est_frames, actual))
         proc.stdout.close()
         stderr_bytes = proc.stderr.read()
         proc.stderr.close()
@@ -172,6 +175,9 @@ def load_video_frames_padded(
         raise RuntimeError(f"ffmpeg emitted truncated frame ({truncated_len} != {frame_bytes} bytes)")
     if actual == 0:
         raise ValueError(f"No video frames decoded from {video_path}")
+
+    if actual != est_frames:
+        pbar.update_absolute(actual, total=actual)
 
     padded_frames = pad_17k5(actual) if pad_to_17k5 else actual
     if overflow or padded_frames != est_pad:

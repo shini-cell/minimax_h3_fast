@@ -147,9 +147,20 @@ def _install_local_stubs() -> None:
         "comfy.nested_tensor",
         "comfy.ops",
         "comfy.quant_ops",
-        "comfy.utils",
     ):
         _ensure_mod(sub)
+
+    utils_mod = _ensure_mod("comfy.utils")
+    if not hasattr(utils_mod, "ProgressBar"):
+        utils_mod.ProgressBar = type(
+            "ProgressBar",
+            (),
+            {
+                "__init__": lambda self, total: setattr(self, "total", total),
+                "update": lambda self, n=1: None,
+                "update_absolute": lambda self, v, total=None: None,
+            },
+        )
 
     _ensure_pkg("comfy.ldm")
     _ensure_pkg("comfy.ldm.sam3")
@@ -564,3 +575,39 @@ def test_recording_clip_window_reencode_uses_fast_context(monkeypatch):
     assert inner_clip.quant_layer._full_precision_mm is True
     assert inner_clip.quant_layer.comfy_force_cast_weights is True
     assert "load_model" not in inner_clip.__dict__
+
+
+def test_fast_ref_updates_progress_bar_to_100(monkeypatch):
+    import comfy.utils
+
+    bars = []
+
+    class _SpyBar:
+        def __init__(self, total: int):
+            self.total = total
+            self.updates: list[tuple[int, int]] = []
+            bars.append(self)
+
+        def update_absolute(self, value: int, total: int | None = None) -> None:
+            if total is not None:
+                self.total = total
+            self.updates.append((value, self.total))
+
+    monkeypatch.setattr(comfy.utils, "ProgressBar", _SpyBar)
+    clip = _FakeClip()
+    vae = _FakeVAE()
+    video = torch.rand((22, 1344, 768, 3), dtype=torch.float32)
+
+    MiniMaxH3ReferenceToVideoFast.execute(
+        clip=clip,
+        vae=vae,
+        prompt="test progress",
+        width=768,
+        height=1344,
+        length=22,
+        ref_videos={"ref_video_0": video},
+    )
+    assert len(bars) == 1
+    assert bars[0].total == 100
+    assert (55, 100) in bars[0].updates
+    assert bars[0].updates[-1] == (100, 100)

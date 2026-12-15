@@ -7,6 +7,7 @@ import re
 import subprocess
 from concurrent.futures import ThreadPoolExecutor
 
+import comfy.utils
 import cv2
 import folder_paths
 import numpy as np
@@ -109,20 +110,26 @@ def _prep_mask_cpu(
     grow: int,
     blur: int,
     invert: bool,
+    pbar: comfy.utils.ProgressBar | None = None,
 ) -> None:
     if copy_n <= 1:
         _prep_frame_cpu(src[0], src_h, src_w, out_h, out_w, threshold, grow, blur, invert, out[0])
+        if pbar is not None:
+            pbar.update_absolute(1, total=1)
         return
     workers = min(8, os.cpu_count() or 1, copy_n)
     with ThreadPoolExecutor(max_workers=workers) as pool:
-        list(
+        for done, _ in enumerate(
             pool.map(
                 lambda i: _prep_frame_cpu(
                     src[i], src_h, src_w, out_h, out_w, threshold, grow, blur, invert, out[i]
                 ),
                 range(copy_n),
-            )
-        )
+            ),
+            1,
+        ):
+            if pbar is not None:
+                pbar.update_absolute(done, total=copy_n)
 
 
 def _prep_mask_cuda(
@@ -137,6 +144,7 @@ def _prep_mask_cuda(
     grow: int,
     blur: int,
     invert: bool,
+    pbar: comfy.utils.ProgressBar | None = None,
 ) -> None:
     device = torch.device("cuda")
     frame_px = max(1, out_h * out_w)
@@ -188,6 +196,8 @@ def _prep_mask_cuda(
             elif tf.dtype != torch.float32:
                 tf = tf.float()
             out[s:e].copy_(tf.squeeze(0))
+            if pbar is not None:
+                pbar.update_absolute(e, total=copy_n)
 
 
 def prep_mask_single_channel(
@@ -213,22 +223,23 @@ def prep_mask_single_channel(
         return out
 
     copy_n = min(src_n, out_n)
+    pbar = comfy.utils.ProgressBar(copy_n)
     use_cuda = torch.cuda.is_available() and blur < min(out_h, out_w)
     if use_cuda:
         try:
             _prep_mask_cuda(
-                src, out, copy_n, src_h, src_w, out_h, out_w, threshold, grow, blur, invert
+                src, out, copy_n, src_h, src_w, out_h, out_w, threshold, grow, blur, invert, pbar=pbar
             )
         except RuntimeError as exc:
             if "out of memory" not in str(exc).lower():
                 raise
             torch.cuda.empty_cache()
             _prep_mask_cpu(
-                src, out, copy_n, src_h, src_w, out_h, out_w, threshold, grow, blur, invert
+                src, out, copy_n, src_h, src_w, out_h, out_w, threshold, grow, blur, invert, pbar=pbar
             )
     else:
         _prep_mask_cpu(
-            src, out, copy_n, src_h, src_w, out_h, out_w, threshold, grow, blur, invert
+            src, out, copy_n, src_h, src_w, out_h, out_w, threshold, grow, blur, invert, pbar=pbar
         )
 
     if out_n > src_n and src_n > 0:
@@ -291,6 +302,7 @@ def render_mask_preview_video(
         else None
     )
 
+    pbar = comfy.utils.ProgressBar(n)
     proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stderr=subprocess.PIPE)
     broken_pipe = False
     try:
@@ -325,6 +337,7 @@ def render_mask_preview_video(
                 except BrokenPipeError:
                     broken_pipe = True
                     break
+                pbar.update_absolute(end, total=n)
 
         if proc.stdin is not None and not proc.stdin.closed:
             proc.stdin.close()

@@ -33,6 +33,16 @@ Streams Sol-VAE (`noncausal=True`) and stock MiniMax VAE (`noncausal=False`) 17-
 ### `VideoCompareFilesFast` — *Compare Video Files (Fast)*
 Disk-to-disk `ffmpeg hstack` side-by-side comparison normalizing fps, resolution, rotation, and `skip_first_frames` with zero tensor RAM (`video/minimax`).
 
+## Node Progress Bars
+
+Slow processing nodes report live execution progress via ComfyUI's native `comfy.utils.ProgressBar` (green bar under the node title):
+
+- **`MiniMaxH3ReferenceToVideoFast`:** Tracks Qwen3-VL ViT blocks, LM layers, and Video VAE temporal chunks / spatial tile batches (`0–100%`).
+- **`SAM3_DetectFast`:** Tracks sampled detection frame batches.
+- **`LoadVideoFast`:** Tracks decoded `ffmpeg` frames against the probed estimate.
+- **`MaskPrepFast` & `MaskVideoPreviewFast`:** Tracks CUDA chunks / CPU frames and streamed `ffmpeg` preview chunks.
+- **`MiniMaxH3StreamDecodeSave`:** Tracks decoded VAE frame blocks through audio/metadata muxing.
+
 ## UI Preview Controls
 
 All four preview-capable nodes (`LoadVideoFast`, `MaskVideoPreviewFast`, `MiniMaxH3StreamDecodeSave`, `VideoCompareFilesFast`) load a lightweight frontend extension (`web/js/preview_toggle.js`) via `WEB_DIRECTORY = "./web"`:

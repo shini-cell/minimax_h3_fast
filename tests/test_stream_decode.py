@@ -456,3 +456,38 @@ def test_stock_noncausal_false_vae_and_still_frame(tmp_path: Path):
 
     with pytest.raises(ValueError):
         stream_decode_composite_save(vae, {"samples": z_still}, str(tmp_path / "bad.mp4"), 24.0, codec="vp9")
+
+
+def test_stream_decode_updates_progress_bar_to_completion(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    import comfy.utils
+
+    bars = []
+
+    class _SpyBar:
+        def __init__(self, total: int):
+            self.total = total
+            self.updates: list[tuple[int, int]] = []
+            bars.append(self)
+
+        def update_absolute(self, value: int, total: int | None = None) -> None:
+            if total is not None:
+                self.total = total
+            self.updates.append((value, self.total))
+
+    monkeypatch.setattr(comfy.utils, "ProgressBar", _SpyBar)
+    vae, _ = _make_fake_sol_vae((0.5, 0.5, 0.5), block_frames=(17, 5))
+    z_vid = torch.zeros((1, 24, 7, 4, 4), dtype=torch.float32)
+    out_mp4 = tmp_path / "pbar.mp4"
+    _, written = stream_decode_composite_save(
+        vae=vae,
+        samples={"samples": z_vid},
+        out_path=str(out_mp4),
+        fps=24.0,
+        codec="h264-8bit",
+        orig_frames=0,
+        save_metadata=False,
+    )
+    assert written == 22
+    assert len(bars) == 1
+    assert bars[0].updates[0] == (17, 22)
+    assert bars[0].updates[-1] == (22, 22)

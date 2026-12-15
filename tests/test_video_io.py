@@ -315,3 +315,28 @@ def test_video_compare_node_execute_temp_output(
     assert os.path.isfile(saved_path)
     assert str(out_dir) in saved_path
     assert res_saved.ui.as_dict()["images"][0]["type"] == "output"
+
+
+def test_load_video_updates_progress_bar_to_completion(sample_mp4: Path, monkeypatch: pytest.MonkeyPatch):
+    import comfy.utils
+
+    bars = []
+
+    class _SpyBar:
+        def __init__(self, total: int):
+            self.total = total
+            self.updates: list[tuple[int, int]] = []
+            bars.append(self)
+
+        def update_absolute(self, value: int, total: int | None = None) -> None:
+            if total is not None:
+                self.total = total
+            self.updates.append((value, self.total))
+
+    monkeypatch.setattr(comfy.utils, "ProgressBar", _SpyBar)
+    _tensor, orig_frames, *_ = load_video_frames_padded(
+        str(sample_mp4), megapixels=0.02, force_rate=24.0, as_mask=True
+    )
+    assert len(bars) == 1
+    assert bars[0].updates[-1] == (orig_frames, orig_frames)
+    assert len(bars[0].updates) >= orig_frames
