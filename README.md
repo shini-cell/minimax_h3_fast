@@ -39,6 +39,7 @@ All four preview-capable nodes (`LoadVideoFast`, `MaskVideoPreviewFast`, `MiniMa
 
 - **Hide / Show preview:** Right-click menu toggles and persists `node.properties.hidePreview`, hiding async-created DOM previews and shrinking node height.
 - **Resizable previews:** Caps preview `computeLayoutSize` min-height to `60 px` with `object-fit: contain` so you can drag-resize nodes freely.
+- **Default preview volume:** Initializes `<video>` preview volume to `15%` (`0.15`) once per element without overriding manual slider adjustments.
 - **Layout placeholders:** Right-click **Show / Hide layout placeholder** (or **Show all / Clear all layout placeholders**) overlays a non-serialized `768×1344` (`1536×1344` for `VideoCompareFilesFast`) box for arranging workflows before running.
 
 ## Installation

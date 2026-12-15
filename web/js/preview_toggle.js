@@ -9,6 +9,26 @@ const PREVIEW_NODES = new Set([
 
 const PLACEHOLDER_WIDGET = "minimax_layout_placeholder";
 const MIN_PREVIEW_HEIGHT = 60;
+const DEFAULT_VIDEO_VOLUME = 0.15;
+
+function applyDefaultVideoVolume(root) {
+    if (!root?.querySelectorAll) return;
+    for (const video of root.querySelectorAll("video")) {
+        if (video.dataset.minimaxVolumeInit) continue;
+        video.volume = DEFAULT_VIDEO_VOLUME;
+        video.dataset.minimaxVolumeInit = "1";
+    }
+}
+
+function observePreviewVolume(element) {
+    applyDefaultVideoVolume(element);
+    if (!element || element.dataset?.minimaxVolObserved || typeof MutationObserver !== "function") return;
+    element.dataset.minimaxVolObserved = "1";
+    new MutationObserver(() => applyDefaultVideoVolume(element)).observe(element, {
+        childList: true,
+        subtree: true,
+    });
+}
 
 function isPreviewWidget(w) {
     if (!w || w.name === PLACEHOLDER_WIDGET) return false;
@@ -50,6 +70,7 @@ function applyWidgetSizing(w, hidden) {
         w.element.hidden = hidden;
         w.element.style.display = hidden ? "none" : "";
         w.element.style.overflow = "hidden";
+        observePreviewVolume(w.element);
         for (const media of w.element.querySelectorAll?.("video, img") || []) {
             media.style.width = "100%";
             media.style.height = "100%";
