@@ -403,3 +403,50 @@ def test_compare_video_files_cancels_and_cleans_partial_output(
         compare_video_files(str(sample_mp4), str(sample_mp4), str(dest))
 
     assert not dest.exists()
+
+
+def test_video_save_fast_encodes_with_metadata_and_nvenc_fallback(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    import folder_paths
+    from PIL import Image
+    from video_io import VideoSaveFast, save_video_fast
+
+    out_dir = tmp_path / "output"
+    out_dir.mkdir()
+    monkeypatch.setattr(folder_paths, "get_output_directory", lambda: str(out_dir))
+
+    schema = VideoSaveFast.define_schema()
+    assert schema.node_id == "VideoSaveFast"
+    assert schema.is_output_node is True
+
+    frames = torch.rand((6, 256, 256, 3), dtype=torch.float32)
+    out_mp4 = tmp_path / "saved_gpu.mp4"
+    save_video_fast(
+        frames,
+        str(out_mp4),
+        fps=24.0,
+        codec="h264-8bit",
+        crf=20,
+        prompt={"1": {"class_type": "VideoSaveFast"}},
+        extra_pnginfo={"workflow": {"nodes": []}},
+        save_metadata=True,
+        use_gpu_codec=True,
+    )
+    assert out_mp4.is_file()
+    probed = probe_video(str(out_mp4))
+    assert probed["width"] == 256 and probed["height"] == 256
+    png_path = tmp_path / "saved_gpu.png"
+    assert png_path.is_file()
+    with Image.open(png_path) as im:
+        assert "prompt" in im.info and "workflow" in im.info
+
+    node_out = VideoSaveFast.execute(
+        images=frames,
+        fps=24.0,
+        filename_prefix="test_vid",
+        codec="h264-8bit",
+        crf=21,
+        save_output=True,
+        save_metadata=False,
+        use_gpu_codec=False,
+    )
+    assert os.path.isfile(node_out[0])

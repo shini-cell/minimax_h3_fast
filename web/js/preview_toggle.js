@@ -5,6 +5,7 @@ const PREVIEW_NODES = new Set([
     "MaskVideoPreviewFast",
     "MiniMaxH3StreamDecodeSave",
     "VideoCompareFilesFast",
+    "VideoSaveFast",
 ]);
 
 const PLACEHOLDER_WIDGET = "minimax_layout_placeholder";
@@ -25,6 +26,8 @@ function clampIntWidget(widget, val) {
 function attachResetToZeroButton(node, widget) {
     if (!widget || widget._minimaxResetAttached) return;
     widget._minimaxResetAttached = true;
+    // LiteGraph skips widget.mouse for built-in type === "number"; custom type enables our handler
+    widget.type = "minimax.int_reset";
 
     widget.draw = function (ctx, _node, widget_width, y, H) {
         const LG = globalThis.LiteGraph;

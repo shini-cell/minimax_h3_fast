@@ -5,6 +5,7 @@ from __future__ import annotations
 import math
 import os
 import subprocess
+import tempfile
 
 import comfy.utils
 import folder_paths
@@ -14,23 +15,35 @@ from comfy_api.latest import io, ui
 
 try:
     from ._ffmpeg import (
+        bt709_input_args,
+        bt709_output_vf_args,
         check_interrupted,
         compute_target_size,
         expand_filename_prefix,
         find_ffmpeg,
+        mux_audio_and_metadata,
         pad_17k5,
         probe_video,
         run_cancellable_subprocess,
+        video_encoder_args,
+        wait_process_cancellable,
+        write_metadata_png,
     )
 except ImportError:
     from _ffmpeg import (
+        bt709_input_args,
+        bt709_output_vf_args,
         check_interrupted,
         compute_target_size,
         expand_filename_prefix,
         find_ffmpeg,
+        mux_audio_and_metadata,
         pad_17k5,
         probe_video,
         run_cancellable_subprocess,
+        video_encoder_args,
+        wait_process_cancellable,
+        write_metadata_png,
     )
 
 _VIDEO_EXTENSIONS = {".mp4", ".mov", ".mkv", ".webm", ".avi", ".m4v", ".gif"}
@@ -480,3 +493,177 @@ class VideoCompareFilesFast(io.ComfyNode):
             crf=crf,
         )
         return io.NodeOutput(dest_path, ui=ui.PreviewVideo([ui.SavedResult(file, subfolder, folder_type)]))
+
+
+def save_video_fast(
+    images: torch.Tensor,
+    out_path: str,
+    fps: float = 24.0,
+    codec: str = "h264-8bit",
+    crf: int = 19,
+    audio: dict | None = None,
+    prompt: dict | None = None,
+    extra_pnginfo: dict | None = None,
+    save_metadata: bool = True,
+    use_gpu_codec: bool = True,
+    chunk_size: int = 16,
+) -> str:
+    """Stream an IMAGE batch [N, H, W, C] directly to MP4 with optional NVENC, audio, and metadata."""
+    if images.ndim == 3:
+        images = images.unsqueeze(0)
+    if images.ndim != 4 or int(images.shape[0]) <= 0:
+        raise ValueError(f"Expected non-empty 4D IMAGE tensor, got shape {tuple(images.shape)}")
+
+    n, h, w = int(images.shape[0]), int(images.shape[1]), int(images.shape[2])
+    pix_fmt, enc_args = video_encoder_args(codec, crf, w, h, use_gpu=use_gpu_codec)
+
+    parent = os.path.dirname(os.path.abspath(out_path))
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    tmp_mp4 = out_path + ".tmp.mp4"
+
+    cmd = [
+        find_ffmpeg(),
+        *bt709_input_args(w, h, fps, pix_fmt),
+        *bt709_output_vf_args(),
+        *enc_args,
+        "-movflags",
+        "+faststart",
+        "-y",
+        tmp_mp4,
+    ]
+
+    pbar = comfy.utils.ProgressBar(n)
+    check_interrupted()
+    stderr_file = tempfile.TemporaryFile()
+    proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stderr=stderr_file)
+    broken_pipe = False
+    first_frame_u8: np.ndarray | None = None
+    step = max(1, int(chunk_size))
+    try:
+        for start in range(0, n, step):
+            check_interrupted()
+            end = min(start + step, n)
+            chunk = images[start:end, :, :, :3].float().clamp(0.0, 1.0)
+            if chunk.shape[-1] == 1:
+                chunk = chunk.expand(-1, -1, -1, 3)
+            if save_metadata and first_frame_u8 is None and (prompt or extra_pnginfo):
+                first_frame_u8 = (chunk[0] * 255.0).round().to(torch.uint8).cpu().numpy()
+            if codec == "h265-10bit":
+                arr = (chunk * 65535.0).round().to(torch.uint16).cpu().numpy().astype("<u2", copy=False)
+            else:
+                arr = (chunk * 255.0).round().to(torch.uint8).cpu().numpy()
+            try:
+                assert proc.stdin is not None
+                proc.stdin.write(np.ascontiguousarray(arr).tobytes())
+            except BrokenPipeError:
+                broken_pipe = True
+                break
+            pbar.update_absolute(end, total=n)
+
+        if proc.stdin is not None and not proc.stdin.closed:
+            proc.stdin.close()
+        rc = wait_process_cancellable(proc)
+        stderr_file.seek(0)
+        stderr_data = stderr_file.read()
+        if broken_pipe or rc != 0:
+            err = stderr_data.decode(errors="replace").strip()
+            raise RuntimeError(f"ffmpeg save video failed ({rc}): {err}")
+
+        mux_audio_and_metadata(
+            tmp_mp4,
+            out_path,
+            audio,
+            n / float(fps),
+            prompt if save_metadata else None,
+            extra_pnginfo if save_metadata else None,
+        )
+        if save_metadata and (prompt or extra_pnginfo) and first_frame_u8 is not None:
+            write_metadata_png(first_frame_u8, os.path.splitext(out_path)[0] + ".png", prompt, extra_pnginfo)
+        pbar.update_absolute(n, total=n)
+        return str(out_path)
+    finally:
+        if proc.poll() is None:
+            if proc.stdin is not None and not proc.stdin.closed:
+                try:
+                    proc.stdin.close()
+                except OSError:
+                    pass
+            proc.kill()
+            proc.wait()
+        stderr_file.close()
+        if os.path.exists(tmp_mp4):
+            os.unlink(tmp_mp4)
+
+
+class VideoSaveFast(io.ComfyNode):
+    """Streaming FFmpeg video saver (VHS Video Combine alternative) with NVENC and metadata."""
+
+    @classmethod
+    def define_schema(cls) -> io.Schema:
+        return io.Schema(
+            node_id="VideoSaveFast",
+            display_name="Save Video (Fast)",
+            category="video/minimax",
+            search_aliases=["save video", "video combine", "vhs", "mp4"],
+            is_output_node=True,
+            inputs=[
+                io.Image.Input("images"),
+                io.Float.Input("fps", default=24.0, min=0.1, max=240.0, step=0.1),
+                io.String.Input("filename_prefix", default="video-%date:MMdd%"),
+                io.Combo.Input("codec", options=["h264-8bit", "h265-10bit"], default="h264-8bit"),
+                io.Int.Input("crf", default=19, min=0, max=51),
+                io.Boolean.Input("save_output", default=True),
+                io.Boolean.Input("save_metadata", default=True),
+                io.Boolean.Input(
+                    "use_gpu_codec",
+                    default=True,
+                    optional=True,
+                    tooltip="Use NVIDIA NVENC (h264_nvenc/hevc_nvenc) when available; auto-falls back to CPU",
+                ),
+                io.Audio.Input("audio", optional=True),
+            ],
+            hidden=[io.Hidden.prompt, io.Hidden.extra_pnginfo],
+            outputs=[io.String.Output(display_name="video_path")],
+        )
+
+    @classmethod
+    def execute(
+        cls,
+        images: torch.Tensor,
+        fps: float = 24.0,
+        filename_prefix: str = "video-%date:MMdd%",
+        codec: str = "h264-8bit",
+        crf: int = 19,
+        save_output: bool = True,
+        save_metadata: bool = True,
+        use_gpu_codec: bool = True,
+        audio: dict | None = None,
+    ) -> io.NodeOutput:
+        h, w = int(images.shape[1]), int(images.shape[2])
+        folder_type = io.FolderType.output if save_output else io.FolderType.temp
+        base_dir = folder_paths.get_output_directory() if save_output else folder_paths.get_temp_directory()
+        prefix = expand_filename_prefix(filename_prefix or "video-%date:MMdd%")
+        full_output_folder, filename, counter, subfolder, _ = folder_paths.get_save_image_path(
+            prefix, base_dir, w, h
+        )
+        file = f"{filename}_{counter:05}_.mp4"
+        out_path = os.path.join(full_output_folder, file)
+
+        hidden = getattr(cls, "hidden", None)
+        prompt = getattr(hidden, "prompt", None) if hidden is not None else None
+        extra_pnginfo = getattr(hidden, "extra_pnginfo", None) if hidden is not None else None
+
+        save_video_fast(
+            images,
+            out_path,
+            fps=fps,
+            codec=codec,
+            crf=crf,
+            audio=audio,
+            prompt=prompt,
+            extra_pnginfo=extra_pnginfo,
+            save_metadata=save_metadata,
+            use_gpu_codec=use_gpu_codec,
+        )
+        return io.NodeOutput(out_path, ui=ui.PreviewVideo([ui.SavedResult(file, subfolder, folder_type)]))
