@@ -24,6 +24,8 @@ if __package__:
         expand_filename_prefix,
         find_ffmpeg,
         wait_process_cancellable,
+        write_ffmetadata_file,
+        write_metadata_png,
     )
 else:
     from _ffmpeg import (
@@ -33,6 +35,8 @@ else:
         expand_filename_prefix,
         find_ffmpeg,
         wait_process_cancellable,
+        write_ffmetadata_file,
+        write_metadata_png,
     )
 
 
@@ -317,6 +321,9 @@ def render_mask_preview_video(
     color: str = "8, 143, 143",
     crf: int = 23,
     chunk_size: int = 16,
+    prompt: dict | None = None,
+    extra_pnginfo: dict | None = None,
+    save_metadata: bool = True,
 ) -> str:
     """Stream mask overlay (with video) or raw B&W mask (without video) to an H.264 MP4."""
     mask3 = _to_3d_mask(mask)
@@ -337,10 +344,19 @@ def render_mask_preview_video(
     if parent:
         os.makedirs(parent, exist_ok=True)
 
+    meta_path = (
+        write_ffmetadata_file(prompt, extra_pnginfo)
+        if save_metadata and (prompt or extra_pnginfo)
+        else None
+    )
     pix_fmt = "rgb24" if video is not None else "gray"
     cmd = [
         find_ffmpeg(),
         *bt709_input_args(w, h, fps, pix_fmt),
+    ]
+    if meta_path is not None:
+        cmd.extend(["-f", "ffmetadata", "-i", meta_path, "-map", "0:v", "-map_metadata", "1"])
+    cmd.extend([
         *bt709_output_vf_args(),
         "-c:v",
         "libx264",
@@ -351,10 +367,10 @@ def render_mask_preview_video(
         "-preset",
         "fast",
         "-movflags",
-        "+faststart",
+        "+faststart+use_metadata_tags" if meta_path is not None else "+faststart",
         "-y",
         str(out_path),
-    ]
+    ])
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     color_t = (
@@ -368,6 +384,7 @@ def render_mask_preview_video(
     stderr_file = tempfile.TemporaryFile()
     proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stderr=stderr_file)
     broken_pipe = False
+    first_frame_u8: np.ndarray | None = None
     try:
         with torch.no_grad():
             for start in range(0, n, chunk_size):
@@ -386,15 +403,17 @@ def render_mask_preview_video(
                     chunk_t = vid_c * (1.0 - alpha) + color_t * alpha
                 else:
                     chunk_t = mask3[start:end].float()
-                raw_bytes = (
+                u8_arr = (
                     (chunk_t.clamp(0.0, 1.0) * 255.0)
                     .round()
                     .to(torch.uint8)
                     .cpu()
                     .contiguous()
                     .numpy()
-                    .tobytes()
                 )
+                if save_metadata and first_frame_u8 is None and (prompt or extra_pnginfo):
+                    first_frame_u8 = u8_arr[0].copy()
+                raw_bytes = u8_arr.tobytes()
                 try:
                     assert proc.stdin is not None
                     proc.stdin.write(raw_bytes)
@@ -411,6 +430,9 @@ def render_mask_preview_video(
         if broken_pipe or rc != 0:
             err = stderr_data.decode(errors="replace").strip()
             raise RuntimeError(f"ffmpeg mask preview failed ({rc}): {err}")
+        if save_metadata and (prompt or extra_pnginfo) and first_frame_u8 is not None:
+            png_path = os.path.splitext(out_path)[0] + ".png"
+            write_metadata_png(first_frame_u8, png_path, prompt, extra_pnginfo)
     except BaseException:
         if proc.stdin is not None and not proc.stdin.closed:
             try:
@@ -425,6 +447,8 @@ def render_mask_preview_video(
         raise
     finally:
         stderr_file.close()
+        if meta_path is not None and os.path.exists(meta_path):
+            os.unlink(meta_path)
 
     return str(out_path)
 
@@ -503,7 +527,9 @@ class MaskVideoPreviewFast(io.ComfyNode):
                 io.String.Input("color", default="8, 143, 143"),
                 io.Image.Input("video", optional=True),
                 io.Int.Input("active_frames", default=0, min=0, max=100000, optional=True),
+                io.Boolean.Input("save_metadata", default=True, optional=True),
             ],
+            hidden=[io.Hidden.prompt, io.Hidden.extra_pnginfo],
             outputs=[io.String.Output(display_name="video_path")],
         )
 
@@ -518,6 +544,7 @@ class MaskVideoPreviewFast(io.ComfyNode):
         color: str = "8, 143, 143",
         video: torch.Tensor | None = None,
         active_frames: int = 0,
+        save_metadata: bool = True,
     ) -> io.NodeOutput:
         mask3 = _to_3d_mask(mask)
         if video is not None:
@@ -535,6 +562,10 @@ class MaskVideoPreviewFast(io.ComfyNode):
         file = f"{filename}_{counter:05}_.mp4"
         out_path = os.path.join(full_output_folder, file)
 
+        hidden = getattr(cls, "hidden", None)
+        prompt = getattr(hidden, "prompt", None) if hidden is not None else None
+        extra_pnginfo = getattr(hidden, "extra_pnginfo", None) if hidden is not None else None
+
         render_mask_preview_video(
             mask3,
             out_path,
@@ -543,5 +574,8 @@ class MaskVideoPreviewFast(io.ComfyNode):
             active_frames=active_frames,
             color=color,
             crf=crf,
+            prompt=prompt,
+            extra_pnginfo=extra_pnginfo,
+            save_metadata=save_metadata,
         )
         return io.NodeOutput(out_path, ui=ui.PreviewVideo([ui.SavedResult(file, subfolder, folder_type)]))

@@ -308,3 +308,52 @@ def test_prep_mask_extra_mask_union_and_resize():
     assert out.shape == (3, 32, 32)
     assert float(out[:, 4:10, 4:10].mean()) == 1.0
     assert float(out[:, 22:26, 22:26].mean()) == 1.0
+
+
+def test_render_mask_preview_saves_mp4_and_png_metadata(tmp_path: Path):
+    import json
+    import subprocess
+    from PIL import Image
+    from _ffmpeg import find_ffprobe
+
+    msk = torch.zeros((4, 32, 48), dtype=torch.float32)
+    msk[:, 8:24, 12:36] = 1.0
+    vid = torch.full((4, 32, 48, 3), 0.3, dtype=torch.float32)
+    prompt = {"1": {"class_type": "MaskVideoPreviewFast"}}
+    extra = {"workflow": {"nodes": [{"id": 1}]}}
+
+    out_mp4 = tmp_path / "meta_overlay.mp4"
+    render_mask_preview_video(
+        msk,
+        str(out_mp4),
+        24.0,
+        video=vid,
+        prompt=prompt,
+        extra_pnginfo=extra,
+        save_metadata=True,
+    )
+    png_path = tmp_path / "meta_overlay.png"
+    assert png_path.is_file()
+    with Image.open(png_path) as im:
+        assert json.loads(im.info["prompt"]) == prompt
+        assert json.loads(im.info["workflow"]) == extra["workflow"]
+
+    raw = subprocess.check_output(
+        [find_ffprobe(), "-v", "error", "-show_format", "-of", "json", str(out_mp4)],
+        text=True,
+    )
+    tags = json.loads(raw)["format"].get("tags", {})
+    assert "prompt" in tags or "comment" in tags
+
+    # Also verify save_metadata=False skips PNG and tags
+    out_nometa = tmp_path / "no_meta.mp4"
+    render_mask_preview_video(
+        msk,
+        str(out_nometa),
+        24.0,
+        video=None,
+        prompt=prompt,
+        extra_pnginfo=extra,
+        save_metadata=False,
+    )
+    assert not (tmp_path / "no_meta.png").exists()
