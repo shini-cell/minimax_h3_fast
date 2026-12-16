@@ -432,3 +432,113 @@ def mux_audio_and_metadata(
             os.unlink(meta_path)
         if tmp_out is not None and os.path.exists(tmp_out):
             os.unlink(tmp_out)
+
+
+_NVENC_PROBE_CACHE: dict[tuple[str, str], bool] = {}
+_NVENC_MIN_DIM = 256
+
+
+def nvenc_available(encoder: str = "h264_nvenc") -> bool:
+    """Return True if ffmpeg can actually encode with the given NVENC encoder on this machine."""
+    ff = find_ffmpeg()
+    key = (ff, encoder)
+    cached = _NVENC_PROBE_CACHE.get(key)
+    if cached is not None:
+        return cached
+    pix_fmt = "p010le" if encoder == "hevc_nvenc" else "yuv420p"
+    cmd = [
+        ff,
+        "-v",
+        "error",
+        "-f",
+        "lavfi",
+        "-i",
+        f"color=black:s={_NVENC_MIN_DIM}x{_NVENC_MIN_DIM}:d=0.05:r=24",
+        "-frames:v",
+        "1",
+        "-c:v",
+        encoder,
+        "-pix_fmt",
+        pix_fmt,
+        "-f",
+        "null",
+        "-",
+    ]
+    try:
+        res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=5)
+        ok = res.returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        ok = False
+    _NVENC_PROBE_CACHE[key] = ok
+    return ok
+
+
+def video_encoder_args(
+    codec: str,
+    crf: int,
+    width: int,
+    height: int,
+    use_gpu: bool = True,
+) -> tuple[str, list[str]]:
+    """Return (raw_input_pix_fmt, ffmpeg_encoder_args) with optional NVENC auto-fallback."""
+    q = str(int(crf))
+    can_gpu = use_gpu and width >= _NVENC_MIN_DIM and height >= _NVENC_MIN_DIM
+    if codec == "h265-10bit":
+        if can_gpu and nvenc_available("hevc_nvenc"):
+            return "rgb48le", [
+                "-c:v",
+                "hevc_nvenc",
+                "-preset",
+                "p4",
+                "-rc",
+                "vbr",
+                "-cq",
+                q,
+                "-b:v",
+                "0",
+                "-pix_fmt",
+                "p010le",
+                "-tag:v",
+                "hvc1",
+            ]
+        return "rgb48le", [
+            "-c:v",
+            "libx265",
+            "-pix_fmt",
+            "yuv420p10le",
+            "-tag:v",
+            "hvc1",
+            "-crf",
+            q,
+            "-preset",
+            "medium",
+            "-x265-params",
+            "log-level=error",
+        ]
+    if codec == "h264-8bit":
+        if can_gpu and nvenc_available("h264_nvenc"):
+            return "rgb24", [
+                "-c:v",
+                "h264_nvenc",
+                "-preset",
+                "p4",
+                "-rc",
+                "vbr",
+                "-cq",
+                q,
+                "-b:v",
+                "0",
+                "-pix_fmt",
+                "yuv420p",
+            ]
+        return "rgb24", [
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p",
+            "-crf",
+            q,
+            "-preset",
+            "fast",
+        ]
+    raise ValueError(f"Unsupported codec: {codec!r}")

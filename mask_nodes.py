@@ -23,6 +23,7 @@ if __package__:
         check_interrupted,
         expand_filename_prefix,
         find_ffmpeg,
+        video_encoder_args,
         wait_process_cancellable,
         write_ffmetadata_file,
         write_metadata_png,
@@ -34,6 +35,7 @@ else:
         check_interrupted,
         expand_filename_prefix,
         find_ffmpeg,
+        video_encoder_args,
         wait_process_cancellable,
         write_ffmetadata_file,
         write_metadata_png,
@@ -324,6 +326,7 @@ def render_mask_preview_video(
     prompt: dict | None = None,
     extra_pnginfo: dict | None = None,
     save_metadata: bool = True,
+    use_gpu_codec: bool = True,
 ) -> str:
     """Stream mask overlay (with video) or raw B&W mask (without video) to an H.264 MP4."""
     mask3 = _to_3d_mask(mask)
@@ -350,6 +353,7 @@ def render_mask_preview_video(
         else None
     )
     pix_fmt = "rgb24" if video is not None else "gray"
+    _, enc_args = video_encoder_args("h264-8bit", crf, w, h, use_gpu=use_gpu_codec)
     cmd = [
         find_ffmpeg(),
         *bt709_input_args(w, h, fps, pix_fmt),
@@ -358,14 +362,7 @@ def render_mask_preview_video(
         cmd.extend(["-f", "ffmetadata", "-i", meta_path, "-map", "0:v", "-map_metadata", "1"])
     cmd.extend([
         *bt709_output_vf_args(),
-        "-c:v",
-        "libx264",
-        "-pix_fmt",
-        "yuv420p",
-        "-crf",
-        str(crf),
-        "-preset",
-        "fast",
+        *enc_args,
         "-movflags",
         "+faststart+use_metadata_tags" if meta_path is not None else "+faststart",
         "-y",
@@ -528,6 +525,8 @@ class MaskVideoPreviewFast(io.ComfyNode):
                 io.Image.Input("video", optional=True),
                 io.Int.Input("active_frames", default=0, min=0, max=100000, optional=True),
                 io.Boolean.Input("save_metadata", default=True, optional=True),
+                io.Boolean.Input("use_gpu_codec", default=True, optional=True,
+                                 tooltip="Use NVIDIA NVENC (h264_nvenc) when available; auto-falls back to libx264"),
             ],
             hidden=[io.Hidden.prompt, io.Hidden.extra_pnginfo],
             outputs=[io.String.Output(display_name="video_path")],
@@ -545,6 +544,7 @@ class MaskVideoPreviewFast(io.ComfyNode):
         video: torch.Tensor | None = None,
         active_frames: int = 0,
         save_metadata: bool = True,
+        use_gpu_codec: bool = True,
     ) -> io.NodeOutput:
         mask3 = _to_3d_mask(mask)
         if video is not None:
@@ -577,5 +577,6 @@ class MaskVideoPreviewFast(io.ComfyNode):
             prompt=prompt,
             extra_pnginfo=extra_pnginfo,
             save_metadata=save_metadata,
+            use_gpu_codec=use_gpu_codec,
         )
         return io.NodeOutput(out_path, ui=ui.PreviewVideo([ui.SavedResult(file, subfolder, folder_type)]))

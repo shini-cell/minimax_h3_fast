@@ -216,3 +216,16 @@ def test_probe_video_utf8_metadata(sample_mp4: Path, tmp_path: Path):
     )
     assert sub.returncode == 0, sub.stderr
     assert sub.stdout.strip() == "128"
+
+
+def test_video_encoder_args_gpu_fallback_and_small_dims():
+    from _ffmpeg import video_encoder_args
+
+    # Small frames (<256) always fall back to CPU even when use_gpu=True
+    pix, args = video_encoder_args("h264-8bit", 23, 64, 64, use_gpu=True)
+    assert pix == "rgb24"
+    assert "libx264" in args
+
+    pix10, args10 = video_encoder_args("h265-10bit", 20, 512, 512, use_gpu=False)
+    assert pix10 == "rgb48le"
+    assert "libx265" in args10
