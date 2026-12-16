@@ -314,6 +314,7 @@ class SAM3_DetectFast(io.ComfyNode):
 from .minimax_fast_ref import MiniMaxH3ReferenceToVideoFast
 from .video_io import LoadVideoFast, VideoCompareFilesFast
 from .mask_nodes import MaskPrepFast, MaskVideoPreviewFast
+from .segformer_nodes import SegFormerClothesFast
 from .stream_decode import MiniMaxH3StreamDecodeSave
 
 
@@ -329,6 +330,7 @@ class MiniMaxH3FastExtension(ComfyExtension):
             VideoCompareFilesFast,
             MaskPrepFast,
             MaskVideoPreviewFast,
+            SegFormerClothesFast,
             MiniMaxH3StreamDecodeSave,
         ]
 

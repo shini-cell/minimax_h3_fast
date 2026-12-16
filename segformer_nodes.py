@@ -1,0 +1,267 @@
+"""Fast batched GPU SegFormer garment/fashion segmentation node."""
+
+from __future__ import annotations
+
+import os
+import torch
+import torch.nn.functional as F
+import comfy.model_management
+import comfy.utils
+import folder_paths
+from comfy_api.latest import io
+
+SEGFORMER_MODELS = [
+    "sayeed99/segformer-b3-fashion",
+    "sayeed99/segformer_b3_clothes",
+    "mattmdjaga/segformer_b2_clothes",
+]
+
+_CLOTHES_MAP: dict[str, tuple[int, ...]] = {
+    "upper_clothes": (4,),
+    "skirt": (5,),
+    "pants": (6,),
+    "dress": (7,),
+    "belt": (8,),
+    "scarf": (17,),
+    "trim_details": (),
+    "arms": (14, 15),
+    "legs": (12, 13),
+}
+
+_FASHION_MAP: dict[str, tuple[int, ...]] = {
+    "upper_clothes": (1, 2, 3, 4, 5, 6, 10, 13, 28, 29, 30, 31, 32, 33, 34),
+    "skirt": (9,),
+    "pants": (7, 8),
+    "dress": (11, 12),
+    "belt": (20,),
+    "scarf": (26, 17),
+    "trim_details": (35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46),
+    "arms": (),
+    "legs": (),
+}
+
+_IMAGENET_MEAN = (0.485, 0.456, 0.406)
+_IMAGENET_STD = (0.229, 0.224, 0.225)
+
+_MODEL_CACHE: tuple[str, object] | None = None
+
+
+def resolve_selected_class_ids(
+    model_name: str,
+    *,
+    upper_clothes: bool = True,
+    dress: bool = True,
+    skirt: bool = False,
+    pants: bool = False,
+    belt: bool = False,
+    scarf: bool = False,
+    trim_details: bool = True,
+    arms: bool = False,
+    legs: bool = False,
+) -> list[int]:
+    """Return sorted semantic class IDs for the chosen SegFormer checkpoint."""
+    cmap = _FASHION_MAP if "fashion" in model_name.lower() else _CLOTHES_MAP
+    flags = {
+        "upper_clothes": upper_clothes,
+        "dress": dress,
+        "skirt": skirt,
+        "pants": pants,
+        "belt": belt,
+        "scarf": scarf,
+        "trim_details": trim_details,
+        "arms": arms,
+        "legs": legs,
+    }
+    ids: set[int] = set()
+    for key, enabled in flags.items():
+        if enabled:
+            ids.update(cmap[key])
+    return sorted(ids)
+
+
+def _model_local_dir(model_name: str) -> str:
+    safe_name = model_name.replace("/", "__")
+    return os.path.join(folder_paths.models_dir, "segformer", safe_name)
+
+
+def _load_segformer_model(model_name: str):
+    """Load and cache SegformerForSemanticSegmentation on CPU."""
+    global _MODEL_CACHE
+    if _MODEL_CACHE is not None and _MODEL_CACHE[0] == model_name:
+        return _MODEL_CACHE[1]
+
+    from transformers import SegformerForSemanticSegmentation
+
+    local_dir = _model_local_dir(model_name)
+    if os.path.isdir(local_dir) and os.path.isfile(os.path.join(local_dir, "config.json")):
+        model = SegformerForSemanticSegmentation.from_pretrained(local_dir)
+    else:
+        os.makedirs(local_dir, exist_ok=True)
+        model = SegformerForSemanticSegmentation.from_pretrained(model_name)
+        model.save_pretrained(local_dir)
+
+    model.eval()
+    _MODEL_CACHE = (model_name, model)
+    return model
+
+
+def run_segformer_masks(
+    model,
+    image: torch.Tensor,
+    class_ids: list[int],
+    *,
+    infer_size: int = 512,
+    batch_size: int = 8,
+    active_frames: int = 0,
+    device: torch.device | None = None,
+) -> torch.Tensor:
+    """Run batched SegFormer inference and return [B, H, W] float32 masks."""
+    b, h, w = int(image.shape[0]), int(image.shape[1]), int(image.shape[2])
+    idev = comfy.model_management.intermediate_device()
+    eff_b = b if not active_frames or active_frames <= 0 else min(active_frames, b)
+    out = torch.zeros((b, h, w), dtype=torch.float32, device=idev)
+    if eff_b == 0 or not class_ids:
+        return out
+
+    run_device = device if device is not None else comfy.model_management.get_torch_device()
+    use_fp16 = run_device.type == "cuda"
+    run_dtype = torch.float16 if use_fp16 else torch.float32
+
+    num_labels = int(getattr(getattr(model, "config", None), "num_labels", max(class_ids) + 1))
+    lut = torch.zeros(max(num_labels, max(class_ids) + 1), dtype=torch.bool, device=run_device)
+    lut[torch.tensor(class_ids, dtype=torch.long, device=run_device)] = True
+
+    mean = torch.tensor(_IMAGENET_MEAN, device=run_device, dtype=torch.float32).view(1, 3, 1, 1)
+    std = torch.tensor(_IMAGENET_STD, device=run_device, dtype=torch.float32).view(1, 3, 1, 1)
+
+    pbar = comfy.utils.ProgressBar(eff_b)
+    model.to(device=run_device, dtype=run_dtype)
+    try:
+        with torch.inference_mode():
+            for start in range(0, eff_b, max(1, int(batch_size))):
+                comfy.model_management.throw_exception_if_processing_interrupted()
+                end = min(start + max(1, int(batch_size)), eff_b)
+
+                chunk = image[start:end, :, :, :3].to(device=run_device, dtype=torch.float32).movedim(-1, 1)
+                if (int(chunk.shape[2]), int(chunk.shape[3])) != (infer_size, infer_size):
+                    chunk = F.interpolate(
+                        chunk, size=(infer_size, infer_size), mode="bilinear", align_corners=False
+                    )
+                chunk = ((chunk - mean) / std).to(dtype=run_dtype)
+
+                logits = model(pixel_values=chunk).logits
+                del chunk
+                up_logits = F.interpolate(logits.float(), size=(h, w), mode="bilinear", align_corners=False)
+                del logits
+                preds = up_logits.argmax(dim=1)
+                del up_logits
+                out[start:end] = lut[preds].float().to(idev)
+                pbar.update(end - start)
+    finally:
+        model.to(device="cpu", dtype=torch.float32)
+        if run_device.type == "cuda":
+            comfy.model_management.soft_empty_cache()
+
+    if 0 < eff_b < b:
+        out[eff_b:] = out[eff_b - 1]
+    return out
+
+
+class SegFormerClothesFast(io.ComfyNode):
+    """Fast batched GPU SegFormer garment parser for hair/collar-clean clothing masks."""
+
+    @classmethod
+    def define_schema(cls) -> io.Schema:
+        return io.Schema(
+            node_id="SegFormerClothesFast",
+            display_name="SegFormer Clothes (Fast)",
+            category="mask/minimax",
+            search_aliases=["segformer", "clothes", "garment", "fashion", "segment"],
+            inputs=[
+                io.Image.Input("image"),
+                io.Combo.Input("model", options=SEGFORMER_MODELS, default="sayeed99/segformer-b3-fashion"),
+                io.Combo.Input(
+                    "infer_size",
+                    options=["512", "640", "768", "1024"],
+                    default="512",
+                    tooltip="Inference resolution (512 fastest, 768/1024 sharper on fine details)",
+                ),
+                io.Int.Input("batch_size", default=8, min=1, max=32),
+                io.Boolean.Input("upper_clothes", default=True),
+                io.Boolean.Input("dress", default=True),
+                io.Boolean.Input("skirt", default=False),
+                io.Boolean.Input("pants", default=False),
+                io.Boolean.Input("belt", default=False),
+                io.Boolean.Input("scarf", default=False),
+                io.Boolean.Input(
+                    "trim_details",
+                    default=True,
+                    tooltip="Fashion model only: ribbons, fringes, tassels, bows, ruffles, zippers, buckles",
+                ),
+                io.Boolean.Input(
+                    "arms",
+                    default=False,
+                    tooltip="Clothes models only (b2/b3_clothes): include left/right arms",
+                ),
+                io.Boolean.Input(
+                    "legs",
+                    default=False,
+                    tooltip="Clothes models only (b2/b3_clothes): include left/right legs",
+                ),
+                io.Int.Input(
+                    "active_frames",
+                    default=0,
+                    min=0,
+                    max=100000,
+                    optional=True,
+                    tooltip="Only segment first N frames; tail frames copy last active mask (0 = all frames)",
+                ),
+            ],
+            outputs=[io.Mask.Output(display_name="mask")],
+        )
+
+    @classmethod
+    def execute(
+        cls,
+        image: torch.Tensor,
+        model: str = "sayeed99/segformer-b3-fashion",
+        infer_size: str = "512",
+        batch_size: int = 8,
+        upper_clothes: bool = True,
+        dress: bool = True,
+        skirt: bool = False,
+        pants: bool = False,
+        belt: bool = False,
+        scarf: bool = False,
+        trim_details: bool = True,
+        arms: bool = False,
+        legs: bool = False,
+        active_frames: int = 0,
+    ) -> io.NodeOutput:
+        class_ids = resolve_selected_class_ids(
+            model,
+            upper_clothes=upper_clothes,
+            dress=dress,
+            skirt=skirt,
+            pants=pants,
+            belt=belt,
+            scarf=scarf,
+            trim_details=trim_details,
+            arms=arms,
+            legs=legs,
+        )
+        if not class_ids:
+            b, h, w = int(image.shape[0]), int(image.shape[1]), int(image.shape[2])
+            return io.NodeOutput(
+                torch.zeros((b, h, w), dtype=torch.float32, device=comfy.model_management.intermediate_device())
+            )
+        seg_model = _load_segformer_model(model)
+        masks = run_segformer_masks(
+            seg_model,
+            image,
+            class_ids,
+            infer_size=int(infer_size),
+            batch_size=batch_size,
+            active_frames=active_frames,
+        )
+        return io.NodeOutput(masks)
