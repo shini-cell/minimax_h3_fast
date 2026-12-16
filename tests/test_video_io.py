@@ -276,6 +276,7 @@ def test_video_compare_node_execute_temp_output(
         "crf",
         "skip_first_frames",
         "save_output",
+        "use_gpu_codec",
     ]
     assert schema.inputs[0].force_input is True
     assert schema.inputs[1].force_input is True

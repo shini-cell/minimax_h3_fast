@@ -380,6 +380,7 @@ def compare_video_files(
     dest_path: str,
     skip_first_frames: int = 0,
     crf: int = 23,
+    use_gpu_codec: bool = True,
 ) -> str:
     """Normalize source to output fps/size/SAR and encode side-by-side hstack MP4."""
     check_interrupted()
@@ -400,6 +401,7 @@ def compare_video_files(
         f"[left][right]hstack=inputs=2:shortest=1{pad_even}[v]"
     )
 
+    _, enc_args = video_encoder_args("h264-8bit", crf, out_w * 2, out_h, use_gpu=use_gpu_codec)
     cmd = [
         find_ffmpeg(),
         "-v",
@@ -415,14 +417,7 @@ def compare_video_files(
         "[v]",
         "-map",
         "1:a?",
-        "-c:v",
-        "libx264",
-        "-pix_fmt",
-        "yuv420p",
-        "-crf",
-        str(int(crf)),
-        "-preset",
-        "fast",
+        *enc_args,
     ]
     if out_info["has_audio"]:
         cmd.extend(["-c:a", "copy"])
@@ -458,6 +453,12 @@ class VideoCompareFilesFast(io.ComfyNode):
                 io.Int.Input("crf", default=23, min=0, max=51),
                 io.Int.Input("skip_first_frames", default=0, min=0, max=100000),
                 io.Boolean.Input("save_output", default=False),
+                io.Boolean.Input(
+                    "use_gpu_codec",
+                    default=True,
+                    optional=True,
+                    tooltip="Use NVIDIA NVENC (h264_nvenc) when available; auto-falls back to libx264",
+                ),
             ],
             outputs=[io.String.Output(display_name="video_path")],
         )
@@ -471,6 +472,7 @@ class VideoCompareFilesFast(io.ComfyNode):
         crf: int = 23,
         skip_first_frames: int = 0,
         save_output: bool = False,
+        use_gpu_codec: bool = True,
     ) -> io.NodeOutput:
         out_info = probe_video(output_video_path)
         out_w = int(out_info["width"])
@@ -491,6 +493,7 @@ class VideoCompareFilesFast(io.ComfyNode):
             dest_path,
             skip_first_frames=skip_first_frames,
             crf=crf,
+            use_gpu_codec=use_gpu_codec,
         )
         return io.NodeOutput(dest_path, ui=ui.PreviewVideo([ui.SavedResult(file, subfolder, folder_type)]))
 
