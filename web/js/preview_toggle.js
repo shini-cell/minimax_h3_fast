@@ -23,144 +23,169 @@ function clampIntWidget(widget, val) {
     return n;
 }
 
-function attachResetToZeroButton(node, widget) {
-    if (!widget || widget._minimaxResetAttached) return;
-    widget._minimaxResetAttached = true;
-    // LiteGraph skips widget.mouse for built-in type === "number"; custom type enables our handler
-    widget.type = "minimax.int_reset";
-
-    widget.draw = function (ctx, _node, widget_width, y, H) {
-        const LG = globalThis.LiteGraph;
-        const showText =
-            LG?.vueNodesMode ||
-            (app.canvas?.ds?.scale ?? 1) >= (app.canvas?.low_quality_zoom_threshold ?? 0.5);
-        const margin = 15;
-        ctx.save();
-        ctx.strokeStyle = LG?.WIDGET_OUTLINE_COLOR || "#666";
-        ctx.fillStyle = LG?.WIDGET_BGCOLOR || "#222";
-        ctx.beginPath();
-        if (showText && ctx.roundRect) {
-            ctx.roundRect(margin, y, widget_width - margin * 2, H, [H * 0.5]);
-        } else {
-            ctx.rect(margin, y, widget_width - margin * 2, H);
-        }
-        ctx.fill();
-
-        if (showText) {
-            if (!this.disabled) ctx.stroke();
-
-            // Circular reset-to-0 icon just left of the right stepper arrow
-            const active = Number(this.value) !== 0 && !this.disabled;
-            const rcx = widget_width - margin - 26;
-            const rcy = y + H * 0.5;
+function buildResetToZeroWidget(node, orig) {
+    const origCallback = typeof orig.callback === "function" ? orig.callback : null;
+    const w = {
+        name: orig.name,
+        label: orig.label,
+        type: "minimax.int_reset",
+        value: clampIntWidget(orig, orig.value ?? orig.options?.default ?? 0),
+        options: Object.assign({}, orig.options || {}),
+        config: orig.config,
+        y: orig.y,
+        last_y: orig.last_y,
+        _minimaxResetAttached: true,
+        _minimaxDownZone: 0,
+        _minimaxDragged: false,
+        computeSize(width) {
+            return [width, 20];
+        },
+        callback(v, canvas, targetNode, pos, event) {
+            const clamped = clampIntWidget(this, v);
+            this.value = clamped;
+            if (origCallback) {
+                return origCallback.call(this, clamped, canvas, targetNode, pos, event);
+            }
+        },
+        draw(ctx, _node, widget_width, y, H) {
+            const LG = globalThis.LiteGraph;
+            const showText =
+                LG?.vueNodesMode ||
+                (app.canvas?.ds?.scale ?? 1) >= (app.canvas?.low_quality_zoom_threshold ?? 0.5);
+            const margin = 15;
             ctx.save();
-            ctx.strokeStyle = active
-                ? (LG?.WIDGET_TEXT_COLOR || "#ddd")
-                : (LG?.WIDGET_OUTLINE_COLOR || "#666");
-            ctx.fillStyle = ctx.strokeStyle;
-            ctx.lineWidth = 1.25;
+            ctx.strokeStyle = LG?.WIDGET_OUTLINE_COLOR || "#666";
+            ctx.fillStyle = LG?.WIDGET_BGCOLOR || "#222";
             ctx.beginPath();
-            ctx.arc(rcx, rcy, 4, Math.PI * 1.5, Math.PI);
-            ctx.stroke();
-            ctx.beginPath();
-            ctx.moveTo(rcx, rcy - 1.5);
-            ctx.lineTo(rcx, rcy - 6.5);
-            ctx.lineTo(rcx - 4, rcy - 3.5);
-            ctx.closePath();
+            if (showText && ctx.roundRect) {
+                ctx.roundRect(margin, y, widget_width - margin * 2, H, [H * 0.5]);
+            } else {
+                ctx.rect(margin, y, widget_width - margin * 2, H);
+            }
             ctx.fill();
-            ctx.restore();
 
-            // Left / right stepper triangles
-            if (!this.disabled) {
+            if (showText) {
+                if (!this.disabled) ctx.stroke();
+
+                // Circular reset-to-0 icon just left of the right stepper arrow
+                const active = Number(this.value) !== 0 && !this.disabled;
+                const rcx = widget_width - margin - 26;
+                const rcy = y + H * 0.5;
+                ctx.save();
+                ctx.strokeStyle = active
+                    ? (LG?.WIDGET_TEXT_COLOR || "#ddd")
+                    : (LG?.WIDGET_OUTLINE_COLOR || "#666");
+                ctx.fillStyle = ctx.strokeStyle;
+                ctx.lineWidth = 1.25;
+                ctx.beginPath();
+                ctx.arc(rcx, rcy, 4, Math.PI * 1.5, Math.PI);
+                ctx.stroke();
+                ctx.beginPath();
+                ctx.moveTo(rcx, rcy - 1.5);
+                ctx.lineTo(rcx, rcy - 6.5);
+                ctx.lineTo(rcx - 4, rcy - 3.5);
+                ctx.closePath();
+                ctx.fill();
+                ctx.restore();
+
+                // Left / right stepper triangles
+                if (!this.disabled) {
+                    ctx.fillStyle = LG?.WIDGET_TEXT_COLOR || "#ddd";
+                    ctx.beginPath();
+                    ctx.moveTo(margin + 16, y + 5);
+                    ctx.lineTo(margin + 6, y + H * 0.5);
+                    ctx.lineTo(margin + 16, y + H - 5);
+                    ctx.closePath();
+                    ctx.fill();
+
+                    ctx.beginPath();
+                    ctx.moveTo(widget_width - margin - 16, y + 5);
+                    ctx.lineTo(widget_width - margin - 6, y + H * 0.5);
+                    ctx.lineTo(widget_width - margin - 16, y + H - 5);
+                    ctx.closePath();
+                    ctx.fill();
+                }
+
+                // Label and value
+                ctx.textAlign = "left";
+                ctx.fillStyle = LG?.WIDGET_SECONDARY_TEXT_COLOR || "#999";
+                ctx.fillText(this.label || this.name, margin * 2 + 5, y + H * 0.7);
+
+                ctx.textAlign = "right";
                 ctx.fillStyle = LG?.WIDGET_TEXT_COLOR || "#ddd";
-                ctx.beginPath();
-                ctx.moveTo(margin + 16, y + 5);
-                ctx.lineTo(margin + 6, y + H * 0.5);
-                ctx.lineTo(margin + 16, y + H - 5);
-                ctx.closePath();
-                ctx.fill();
+                ctx.fillText(String(this.value ?? 0), widget_width - margin * 2 - 20, y + H * 0.7);
+            }
+            ctx.restore();
+        },
+        mouse(event, pos, targetNode) {
+            if (this.disabled) return false;
+            const n = targetNode || node;
+            const widgetWidth = this.width || n.size?.[0] || 200;
+            const margin = 15;
+            const x = pos[0];
+            const step = Math.max(1, Math.round((this.options?.step2 ?? this.options?.step ?? 10) / 10));
 
-                ctx.beginPath();
-                ctx.moveTo(widget_width - margin - 16, y + 5);
-                ctx.lineTo(widget_width - margin - 6, y + H * 0.5);
-                ctx.lineTo(widget_width - margin - 16, y + H - 5);
-                ctx.closePath();
-                ctx.fill();
+            let zone = 0; // -1=dec, 1=inc, 2=reset
+            if (x > margin + 2 && x < margin + 18) {
+                zone = -1;
+            } else if (x > widgetWidth - margin - 18 && x < widgetWidth - margin - 2) {
+                zone = 1;
+            } else if (x > widgetWidth - margin - 34 && x < widgetWidth - margin - 18) {
+                zone = 2;
             }
 
-            // Label and value
-            ctx.textAlign = "left";
-            ctx.fillStyle = LG?.WIDGET_SECONDARY_TEXT_COLOR || "#999";
-            ctx.fillText(this.label || this.name, margin * 2 + 5, y + H * 0.7);
+            const commit = (nextVal) => {
+                const clamped = clampIntWidget(this, nextVal);
+                if (clamped !== this.value) {
+                    this.value = clamped;
+                    this.callback?.(this.value, app.canvas, n, pos, event);
+                    n.setDirtyCanvas?.(true, true);
+                }
+            };
 
-            ctx.textAlign = "right";
-            ctx.fillStyle = LG?.WIDGET_TEXT_COLOR || "#ddd";
-            ctx.fillText(String(this.value ?? 0), widget_width - margin * 2 - 20, y + H * 0.7);
-        }
-        ctx.restore();
-    };
-
-    widget.mouse = function (event, pos, targetNode) {
-        if (this.disabled) return false;
-        const n = targetNode || node;
-        const widgetWidth = this.width || n.size?.[0] || 200;
-        const margin = 15;
-        const x = pos[0];
-        const step = Math.max(1, Math.round((this.options?.step2 ?? this.options?.step ?? 10) / 10));
-        const oldVal = this.value;
-
-        let zone = 0; // -1=dec, 1=inc, 2=reset
-        if (x > margin + 2 && x < margin + 18) {
-            zone = -1;
-        } else if (x > widgetWidth - margin - 18 && x < widgetWidth - margin - 2) {
-            zone = 1;
-        } else if (x > widgetWidth - margin - 34 && x < widgetWidth - margin - 18) {
-            zone = 2;
-        }
-
-        const commit = (nextVal) => {
-            const clamped = clampIntWidget(this, nextVal);
-            if (clamped !== this.value) {
-                this.value = clamped;
-                this.callback?.(this.value, app.canvas, n, pos, event);
-                n.setDirtyCanvas?.(true, true);
-            }
-        };
-
-        if (event.type === "pointerdown") {
-            if (zone === 2) {
-                commit(0);
+            if (event.type === "pointerdown") {
+                this._minimaxDownZone = zone;
+                this._minimaxDragged = false;
+                if (zone === 2) {
+                    commit(0);
+                    return true;
+                }
+                if (zone === -1 || zone === 1) {
+                    commit(Number(this.value || 0) + zone * step);
+                    return true;
+                }
+            } else if (event.type === "pointermove" && this._minimaxDownZone !== 2 && event.deltaX) {
+                this._minimaxDragged = true;
+                commit(Number(this.value || 0) + Math.sign(event.deltaX) * step);
+                return true;
+            } else if (event.type === "pointerup") {
+                const wasButton = this._minimaxDownZone !== 0 || zone !== 0;
+                const dragged = this._minimaxDragged;
+                this._minimaxDownZone = 0;
+                this._minimaxDragged = false;
+                if (!wasButton && !dragged && event.click_time < 200) {
+                    app.canvas?.prompt?.(
+                        "Value",
+                        String(this.value ?? 0),
+                        (v) => commit(v),
+                        event
+                    );
+                }
                 return true;
             }
-            if (zone === -1 || zone === 1) {
-                commit(Number(this.value || 0) + zone * step);
-                return true;
-            }
-        } else if (event.type === "pointermove" && zone !== 2 && event.deltaX) {
-            commit(Number(this.value || 0) + Math.sign(event.deltaX) * step);
             return true;
-        } else if (event.type === "pointerup") {
-            if (zone === 2) return true;
-            if (event.click_time < 200 && zone === 0 && oldVal === this.value) {
-                app.canvas?.prompt?.(
-                    "Value",
-                    String(this.value ?? 0),
-                    (v) => commit(v),
-                    event
-                );
-                return true;
-            }
-        }
-        return true;
+        },
     };
+    return w;
 }
 
 function attachLoadVideoResetButtons(node) {
     const cls = node?.comfyClass || node?.type;
     if (cls !== "LoadVideoFast" || !Array.isArray(node.widgets)) return;
-    for (const w of node.widgets) {
-        if (RESET_ZERO_WIDGETS.has(w?.name)) {
-            attachResetToZeroButton(node, w);
+    for (let i = 0; i < node.widgets.length; i++) {
+        const w = node.widgets[i];
+        if (w && RESET_ZERO_WIDGETS.has(w.name) && !w._minimaxResetAttached) {
+            node.widgets[i] = buildResetToZeroWidget(node, w);
         }
     }
 }
