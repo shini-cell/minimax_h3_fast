@@ -24,6 +24,7 @@ if __package__:
         expand_filename_prefix,
         find_ffmpeg,
         mux_audio_and_metadata,
+        video_encoder_args,
         wait_process_cancellable,
         write_metadata_png,
     )
@@ -35,6 +36,7 @@ else:
         expand_filename_prefix,
         find_ffmpeg,
         mux_audio_and_metadata,
+        video_encoder_args,
         wait_process_cancellable,
         write_metadata_png,
     )
@@ -264,37 +266,10 @@ def stream_decode_composite_save(
     save_metadata: bool = True,
     color_match: bool = False,
     color_match_strength: float = 1.0,
+    use_gpu_codec: bool = True,
 ) -> tuple[str, int]:
     """Stream VAE decode blocks, optionally composite over source_video, and encode/mux MP4."""
-    if codec == "h265-10bit":
-        pix_fmt = "rgb48le"
-        codec_args = [
-            "-c:v",
-            "libx265",
-            "-pix_fmt",
-            "yuv420p10le",
-            "-tag:v",
-            "hvc1",
-            "-crf",
-            str(int(crf)),
-            "-preset",
-            "medium",
-            "-x265-params",
-            "log-level=error",
-        ]
-    elif codec == "h264-8bit":
-        pix_fmt = "rgb24"
-        codec_args = [
-            "-c:v",
-            "libx264",
-            "-pix_fmt",
-            "yuv420p",
-            "-crf",
-            str(int(crf)),
-            "-preset",
-            "fast",
-        ]
-    else:
+    if codec not in ("h265-10bit", "h264-8bit"):
         raise ValueError(f"Unsupported codec: {codec!r}")
 
     latent = _unwrap_video_latent(samples)
@@ -364,6 +339,7 @@ def stream_decode_composite_save(
                     block = src + m_clamped.unsqueeze(-1) * (blk_f - src)
 
                 if proc is None:
+                    pix_fmt, codec_args = video_encoder_args(codec, crf, w, h, use_gpu=use_gpu_codec)
                     cmd = [
                         find_ffmpeg(),
                         *bt709_input_args(w, h, fps, pix_fmt),
@@ -473,6 +449,12 @@ class MiniMaxH3StreamDecodeSave(io.ComfyNode):
                     optional=True,
                     tooltip="Blend strength for unmasked color matching (0.0 = off, 1.0 = full)",
                 ),
+                io.Boolean.Input(
+                    "use_gpu_codec",
+                    default=True,
+                    optional=True,
+                    tooltip="Use NVIDIA NVENC (hevc_nvenc/h264_nvenc) when available; auto-falls back to CPU",
+                ),
             ],
             hidden=[io.Hidden.prompt, io.Hidden.extra_pnginfo],
             outputs=[io.String.Output(display_name="video_path")],
@@ -495,6 +477,7 @@ class MiniMaxH3StreamDecodeSave(io.ComfyNode):
         audio: dict | None = None,
         color_match: bool = False,
         color_match_strength: float = 1.0,
+        use_gpu_codec: bool = True,
     ) -> io.NodeOutput:
         latent = _unwrap_video_latent(samples)
         upscale = getattr(vae, "upscale_ratio", 16)
@@ -537,5 +520,6 @@ class MiniMaxH3StreamDecodeSave(io.ComfyNode):
             save_metadata=save_metadata,
             color_match=color_match,
             color_match_strength=color_match_strength,
+            use_gpu_codec=use_gpu_codec,
         )
         return io.NodeOutput(out_path, ui=ui.PreviewVideo([ui.SavedResult(file, subfolder, folder_type)]))
