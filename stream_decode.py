@@ -209,6 +209,45 @@ def _estimate_decode_frames(vae, latent: torch.Tensor, orig_frames: int) -> int:
     return max(1, batch * t * 4)
 
 
+def match_color_unmasked(
+    block: torch.Tensor,
+    src: torch.Tensor,
+    mask: torch.Tensor,
+    strength: float = 1.0,
+    unmasked_thresh: float = 0.05,
+) -> torch.Tensor:
+    """Match generated block's per-channel mean/std to src using only unmasked pixels."""
+    if strength <= 0.0:
+        return block
+    blk = block.float()
+    ref = src.float()
+    h, w = int(blk.shape[1]), int(blk.shape[2])
+    min_px = max(16, int(0.01 * h * w))
+
+    unmasked = (mask < unmasked_thresh).unsqueeze(-1)
+    n_unmasked = unmasked.sum(dim=(1, 2), keepdim=True)
+    valid = n_unmasked >= min_px
+    if not bool(valid.any()):
+        return blk
+
+    w_mask = unmasked.float()
+    denom = n_unmasked.clamp(min=1.0)
+    src_mean = (ref * w_mask).sum(dim=(1, 2), keepdim=True) / denom
+    blk_mean = (blk * w_mask).sum(dim=(1, 2), keepdim=True) / denom
+    src_std = ((((ref - src_mean) ** 2) * w_mask).sum(dim=(1, 2), keepdim=True) / denom).sqrt()
+    blk_std = ((((blk - blk_mean) ** 2) * w_mask).sum(dim=(1, 2), keepdim=True) / denom).sqrt()
+
+    scale = torch.where(
+        blk_std > 1e-4,
+        (src_std / blk_std.clamp(min=1e-4)).clamp(0.5, 2.0),
+        torch.ones_like(blk_std),
+    )
+    matched = ((blk - blk_mean) * scale + src_mean).clamp(0.0, 1.0)
+    if strength < 1.0:
+        matched = blk + float(strength) * (matched - blk)
+    return torch.where(valid, matched, blk)
+
+
 def stream_decode_composite_save(
     vae,
     samples,
@@ -223,6 +262,8 @@ def stream_decode_composite_save(
     prompt: dict | None = None,
     extra_pnginfo: dict | None = None,
     save_metadata: bool = True,
+    color_match: bool = False,
+    color_match_strength: float = 1.0,
 ) -> tuple[str, int]:
     """Stream VAE decode blocks, optionally composite over source_video, and encode/mux MP4."""
     if codec == "h265-10bit":
@@ -316,7 +357,11 @@ def stream_decode_composite_save(
                             m.unsqueeze(1), size=(h, w), mode="bilinear", align_corners=False
                         ).squeeze(1)
 
-                    block = src + m.clamp(0.0, 1.0).unsqueeze(-1) * (block.float() - src)
+                    m_clamped = m.clamp(0.0, 1.0)
+                    blk_f = block.float()
+                    if color_match and color_match_strength > 0.0:
+                        blk_f = match_color_unmasked(blk_f, src, m_clamped, strength=color_match_strength)
+                    block = src + m_clamped.unsqueeze(-1) * (blk_f - src)
 
                 if proc is None:
                     cmd = [
@@ -413,6 +458,21 @@ class MiniMaxH3StreamDecodeSave(io.ComfyNode):
                 io.Image.Input("source_video", optional=True),
                 io.Mask.Input("mask", optional=True),
                 io.Audio.Input("audio", optional=True),
+                io.Boolean.Input(
+                    "color_match",
+                    default=False,
+                    optional=True,
+                    tooltip="Match generated block luma/color to source_video using unmasked pixels only",
+                ),
+                io.Float.Input(
+                    "color_match_strength",
+                    default=1.0,
+                    min=0.0,
+                    max=1.0,
+                    step=0.05,
+                    optional=True,
+                    tooltip="Blend strength for unmasked color matching (0.0 = off, 1.0 = full)",
+                ),
             ],
             hidden=[io.Hidden.prompt, io.Hidden.extra_pnginfo],
             outputs=[io.String.Output(display_name="video_path")],
@@ -433,6 +493,8 @@ class MiniMaxH3StreamDecodeSave(io.ComfyNode):
         source_video: torch.Tensor | None = None,
         mask: torch.Tensor | None = None,
         audio: dict | None = None,
+        color_match: bool = False,
+        color_match_strength: float = 1.0,
     ) -> io.NodeOutput:
         latent = _unwrap_video_latent(samples)
         upscale = getattr(vae, "upscale_ratio", 16)
@@ -473,5 +535,7 @@ class MiniMaxH3StreamDecodeSave(io.ComfyNode):
             prompt=prompt,
             extra_pnginfo=extra_pnginfo,
             save_metadata=save_metadata,
+            color_match=color_match,
+            color_match_strength=color_match_strength,
         )
         return io.NodeOutput(out_path, ui=ui.PreviewVideo([ui.SavedResult(file, subfolder, folder_type)]))

@@ -529,3 +529,36 @@ def test_stream_decode_cancels_mid_blocks_and_cleans_tmp_mp4(
     assert not out_mp4.exists()
     assert not Path(f"{out_mp4}.raw.tmp.mp4").exists()
     assert not out_mp4.with_suffix(".png").exists()
+
+
+def test_match_color_unmasked_fixes_drift_without_tinting_masked_garment():
+    from stream_decode import match_color_unmasked
+
+    torch.manual_seed(0)
+    src = torch.rand((2, 64, 64, 3), dtype=torch.float32) * 0.4 + 0.3
+    mask = torch.zeros((2, 64, 64), dtype=torch.float32)
+    mask[:, 20:44, 20:44] = 1.0  # center garment region
+
+    # Generated frame has +0.12 global VAE brightness drift AND a bright red new garment
+    gen = (src + 0.12).clamp(0.0, 1.0)
+    gen[:, 20:44, 20:44, 0] = 0.90
+    gen[:, 20:44, 20:44, 1] = 0.15
+    gen[:, 20:44, 20:44, 2] = 0.15
+
+    matched = match_color_unmasked(gen, src, mask, strength=1.0)
+    unmasked = mask < 0.05
+    # Unmasked region matches source closely
+    assert float((matched[unmasked] - src[unmasked]).abs().mean()) < 0.01
+    # Masked new red garment remains distinctly red (not pulled to neutral grey)
+    garment_r = float(matched[:, 20:44, 20:44, 0].mean())
+    garment_g = float(matched[:, 20:44, 20:44, 1].mean())
+    assert garment_r - garment_g > 0.55
+
+    # Strength 0.0 is a no-op
+    noop = match_color_unmasked(gen, src, mask, strength=0.0)
+    assert torch.equal(noop, gen)
+
+    # 100% masked frame falls back cleanly without NaN
+    full_mask = torch.ones_like(mask)
+    safe = match_color_unmasked(gen, src, full_mask, strength=1.0)
+    assert torch.equal(safe, gen)
