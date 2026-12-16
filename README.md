@@ -22,30 +22,38 @@ Optimized native SAM 3.1 text detector for image/video batches (`image/detection
 Fused `ffmpeg` load + rotation-aware resize + `17k + 5` tail-pad node (`video/minimax`) with `as_mask` 1-channel grayscale mode, VFR drift handling, `skip_first_frames` / `frame_load_cap`, silence-padded audio extraction, and per-node change-epoch fingerprinting (toggling and reverting params like `frame_load_cap`: `0 -> N -> 0` forces a fresh reload instead of hitting older RAM-cache entries, while unchanged runs stay cached and `megapixels`-only changes still hit `SAM3_DetectFast`'s `_SAM3_MASK_CACHE`).
 
 ### `MaskPrepFast` — *Prep Mask (Fast 1-ch)*
-Single-channel mask/image resize, `17k + 5` pad/trim, threshold, cross-kernel grow/erode, Gaussian blur, and invert into one `[padded, H, W]` float32 buffer (`mask/minimax`), using chunked depthwise CUDA conv ops when CUDA is available and multi-threaded `cv2.distanceTransform` + `GaussianBlur` on CPU fallback.
+Single-channel mask/image resize, optional `extra_mask` union (`max`), sliding `temporal_max` gap-fill (e.g. `3` fills 1-frame strap dropouts without eroding thin lines), `17k + 5` pad/trim, threshold, cross-kernel grow/erode, Gaussian blur, and invert into one `[padded, H, W]` float32 buffer (`mask/minimax`), using chunked depthwise CUDA conv ops when CUDA is available and multi-threaded `cv2.distanceTransform` + `GaussianBlur` on CPU fallback.
+
+### `SegFormerClothesFast` — *SegFormer Clothes (Fast)*
+Batched `fp16` GPU semantic garment parser (`mask/minimax`) using ComfyUI's bundled `transformers` (`sayeed99/segformer-b3-fashion`, `sayeed99/segformer_b3_clothes`, `mattmdjaga/segformer_b2_clothes`, cached under `models/segformer/`), with configurable `infer_size` (`512`–`1024`), garment/trim toggles (`upper_clothes`, `dress`, `skirt`, `pants`, `belt`, `scarf`, `trim_details`, `arms`, `legs`), `active_frames` tail copy, and automatic CPU offload after inference.
 
 ### `MaskVideoPreviewFast` — *Mask Video Preview (Fast)*
-Streams 16-frame GPU opaque mask overlay previews (when `video` is connected) or raw B&W mask videos directly to `ffmpeg` (`h264`, BT.709 tags, `active_frames` trim) with native UI preview (`mask/minimax`).
+Streams 16-frame GPU opaque mask overlay previews (when `video` is connected) or raw B&W mask videos directly to `ffmpeg` (`h264_nvenc` when available with automatic `libx264` fallback via `use_gpu_codec`, BT.709 tags, `active_frames` trim), embedding ComfyUI prompt/workflow metadata in both `.mp4` and companion `.png` (`save_metadata=True`) with native UI preview (`mask/minimax`).
 
 ### `MiniMaxH3StreamDecodeSave` — *MiniMax H3 Stream Decode & Save*
-Streams Sol-VAE (`noncausal=True`) and stock MiniMax VAE (`noncausal=False`) 17-frame blocks directly to GPU masked composite and `ffmpeg` (`h265-10bit` `yuv420p10le` / `h264-8bit`), with BT.709 tags, `apad` audio muxing, and embedded + companion `.png` workflow metadata (`video/minimax`).
+Streams Sol-VAE (`noncausal=True`) and stock MiniMax VAE (`noncausal=False`) 17-frame blocks directly to optional unmasked-region color matching (`color_match` / `color_match_strength`, neutralizing VAE/diffusion drift from unmasked pixels without tinting new garments), GPU masked composite, and `ffmpeg` (`h265-10bit` `hevc_nvenc`/`libx265` or `h264-8bit` `h264_nvenc`/`libx264` via `use_gpu_codec`), with BT.709 tags, `apad` audio muxing, and embedded + companion `.png` workflow metadata (`video/minimax`).
+
+### `VideoSaveFast` — *Save Video (Fast)*
+Streaming chunked `IMAGE`-batch FFmpeg video saver (`video/minimax`, lightweight VHS Video Combine alternative) supporting `h264-8bit` / `h265-10bit`, GPU NVENC (`use_gpu_codec=True` with automatic CPU fallback), optional `audio` muxing, and embedded + companion `.png` workflow metadata (`save_metadata=True`).
 
 ### `VideoCompareFilesFast` — *Compare Video Files (Fast)*
-Disk-to-disk `ffmpeg hstack` side-by-side comparison normalizing fps, resolution, rotation, and `skip_first_frames` with zero tensor RAM (`video/minimax`).
+Disk-to-disk `ffmpeg hstack` side-by-side comparison normalizing fps, resolution, rotation, and `skip_first_frames` with zero tensor RAM and optional NVENC GPU encoding (`use_gpu_codec=True`, `h264_nvenc` with `libx264` fallback) (`video/minimax`).
 
 ## Node Progress Bars
 
 Slow processing nodes report live execution progress via ComfyUI's native `comfy.utils.ProgressBar` (green bar under the node title):
 
 - **`MiniMaxH3ReferenceToVideoFast`:** Tracks Qwen3-VL ViT blocks, LM layers, and Video VAE temporal chunks / spatial tile batches (`0–100%`).
-- **`SAM3_DetectFast`:** Tracks sampled detection frame batches.
-- **`LoadVideoFast`:** Tracks decoded `ffmpeg` frames against the probed estimate.
+- **`SAM3_DetectFast` & `SegFormerClothesFast`:** Tracks sampled detection / segmentation frame batches.
+- **`LoadVideoFast` & `VideoSaveFast`:** Tracks decoded / encoded `ffmpeg` frame batches.
 - **`MaskPrepFast` & `MaskVideoPreviewFast`:** Tracks CUDA chunks / CPU frames and streamed `ffmpeg` preview chunks.
 - **`MiniMaxH3StreamDecodeSave`:** Tracks decoded VAE frame blocks through audio/metadata muxing.
 
 ## UI Preview Controls
 
-All four preview-capable nodes (`LoadVideoFast`, `MaskVideoPreviewFast`, `MiniMaxH3StreamDecodeSave`, `VideoCompareFilesFast`) load a lightweight frontend extension (`web/js/preview_toggle.js`) via `WEB_DIRECTORY = "./web"`:
+All five preview-capable nodes (`LoadVideoFast`, `MaskVideoPreviewFast`, `MiniMaxH3StreamDecodeSave`, `VideoCompareFilesFast`, `VideoSaveFast`) load a lightweight frontend extension (`web/js/preview_toggle.js`) via `WEB_DIRECTORY = "./web"`:
+
+- **Reset-to-0 widget buttons (`LoadVideoFast`):** VHS-style circular reset icons beside `frame_load_cap` and `skip_first_frames` reset non-zero values to `0` in one click.
 
 - **Hide / Show preview:** Right-click menu toggles and persists `node.properties.hidePreview`, hiding async-created DOM previews and shrinking node height.
 - **Resizable previews:** Caps preview `computeLayoutSize` min-height to `60 px` with `object-fit: contain` so you can drag-resize nodes freely.
