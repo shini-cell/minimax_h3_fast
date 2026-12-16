@@ -222,6 +222,39 @@ def _prep_mask_cuda(
                 pbar.update_absolute(e, total=copy_n)
 
 
+def _apply_temporal_max(src: torch.Tensor, window: int) -> torch.Tensor:
+    """Sliding temporal maximum across frames to fill brief mask dropouts."""
+    n = int(src.shape[0])
+    r = int(window) // 2
+    if r <= 0 or n <= 1:
+        return src
+    res = src.clone()
+    for offset in range(1, min(r + 1, n)):
+        res[offset:] = torch.maximum(res[offset:], src[:-offset])
+        res[:-offset] = torch.maximum(res[:-offset], src[offset:])
+    return res
+
+
+def _union_extra_mask(src: torch.Tensor, extra_mask: torch.Tensor, copy_n: int) -> torch.Tensor:
+    """Union extra_mask onto src[:copy_n] via element-wise maximum, resizing if needed."""
+    ext = _to_3d_mask(extra_mask)
+    ext_n, ext_h, ext_w = int(ext.shape[0]), int(ext.shape[1]), int(ext.shape[2])
+    if ext_n == 0:
+        return src[:copy_n]
+    src_h, src_w = int(src.shape[1]), int(src.shape[2])
+    out = src[:copy_n].clone()
+    for s in range(0, copy_n, 16):
+        e = min(s + 16, copy_n)
+        idx = torch.arange(s, e, dtype=torch.long).clamp_(max=ext_n - 1)
+        chunk = ext[idx].to(device=out.device, dtype=torch.float32)
+        if (ext_h, ext_w) != (src_h, src_w):
+            chunk = F.interpolate(
+                chunk.unsqueeze(1), size=(src_h, src_w), mode="bilinear", align_corners=False
+            ).squeeze(1)
+        out[s:e] = torch.maximum(out[s:e], chunk)
+    return out
+
+
 def prep_mask_single_channel(
     mask_or_image: torch.Tensor,
     target_width: int = 0,
@@ -231,8 +264,10 @@ def prep_mask_single_channel(
     grow: int = 32,
     blur: int = 16,
     invert: bool = False,
+    extra_mask: torch.Tensor | None = None,
+    temporal_max: int = 0,
 ) -> torch.Tensor:
-    """Resize, threshold, morph, blur, and tail-pad a mask into one [N, H, W] buffer."""
+    """Resize, union, temporal-max, threshold, morph, blur, and tail-pad a mask into [N, H, W]."""
     src = _to_3d_mask(mask_or_image)
     src_n, src_h, src_w = int(src.shape[0]), int(src.shape[1]), int(src.shape[2])
     out_h = target_height if target_height > 0 else src_h
@@ -245,6 +280,10 @@ def prep_mask_single_channel(
         return out
 
     copy_n = min(src_n, out_n)
+    if extra_mask is not None:
+        src = _union_extra_mask(src, extra_mask, copy_n)
+    if temporal_max > 1 and copy_n > 1:
+        src = _apply_temporal_max(src[:copy_n], temporal_max)
     pbar = comfy.utils.ProgressBar(copy_n)
     use_cuda = torch.cuda.is_available() and blur < min(out_h, out_w)
     if use_cuda:
@@ -408,6 +447,9 @@ class MaskPrepFast(io.ComfyNode):
                 io.Int.Input("target_width", default=0, min=0, max=8192, optional=True),
                 io.Int.Input("target_height", default=0, min=0, max=8192, optional=True),
                 io.Int.Input("target_frames", default=0, min=0, max=100000, optional=True),
+                io.Mask.Input("extra_mask", optional=True),
+                io.Int.Input("temporal_max", default=0, min=0, max=7, optional=True,
+                             tooltip="Sliding temporal max window (0=off, 3=max of t-1..t+1 to fill 1-frame flicker)"),
             ],
             outputs=[io.Mask.Output(display_name="mask")],
         )
@@ -423,6 +465,8 @@ class MaskPrepFast(io.ComfyNode):
         target_width: int = 0,
         target_height: int = 0,
         target_frames: int = 0,
+        extra_mask: torch.Tensor | None = None,
+        temporal_max: int = 0,
     ) -> io.NodeOutput:
         return io.NodeOutput(
             prep_mask_single_channel(
@@ -434,6 +478,8 @@ class MaskPrepFast(io.ComfyNode):
                 grow=grow,
                 blur=blur,
                 invert=invert,
+                extra_mask=extra_mask,
+                temporal_max=temporal_max,
             )
         )
 

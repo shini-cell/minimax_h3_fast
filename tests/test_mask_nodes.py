@@ -276,3 +276,35 @@ def test_render_mask_preview_cancels_mid_stream_and_cleans_mp4(
     assert not out_mp4.exists()
 
 
+
+
+def test_prep_mask_temporal_max_fills_single_frame_dropout():
+    msk = torch.zeros((5, 32, 32), dtype=torch.float32)
+    msk[:, 14:16, 4:28] = 1.0  # thin 2px strap
+    msk[2] = 0.0  # 1-frame flicker dropout
+
+    without_tmax = prep_mask_single_channel(msk, grow=0, blur=0, temporal_max=0)
+    with_tmax = prep_mask_single_channel(msk, grow=0, blur=0, temporal_max=3)
+
+    assert float(without_tmax[2].sum()) == 0.0
+    assert torch.equal(with_tmax[2], with_tmax[1])
+    assert float(with_tmax[2, 14:16, 4:28].mean()) == 1.0
+
+
+def test_prep_mask_extra_mask_union_and_resize():
+    base = torch.zeros((3, 32, 32), dtype=torch.float32)
+    base[:, 4:10, 4:10] = 1.0
+    extra = torch.zeros((3, 16, 16), dtype=torch.float32)
+    extra[:, 10:14, 10:14] = 1.0
+
+    out = MaskPrepFast.execute(
+        mask=base,
+        grow=0,
+        blur=0,
+        threshold=0.5,
+        extra_mask=extra,
+        temporal_max=0,
+    )[0]
+    assert out.shape == (3, 32, 32)
+    assert float(out[:, 4:10, 4:10].mean()) == 1.0
+    assert float(out[:, 22:26, 22:26].mean()) == 1.0
