@@ -10,6 +10,157 @@ const PREVIEW_NODES = new Set([
 const PLACEHOLDER_WIDGET = "minimax_layout_placeholder";
 const MIN_PREVIEW_HEIGHT = 60;
 const DEFAULT_VIDEO_VOLUME = 0.15;
+const RESET_ZERO_WIDGETS = new Set(["frame_load_cap", "skip_first_frames"]);
+
+function clampIntWidget(widget, val) {
+    let n = Math.round(Number(val));
+    if (!Number.isFinite(n)) n = 0;
+    const min = widget.options?.min;
+    const max = widget.options?.max;
+    if (min != null && n < min) n = min;
+    if (max != null && n > max) n = max;
+    return n;
+}
+
+function attachResetToZeroButton(node, widget) {
+    if (!widget || widget._minimaxResetAttached) return;
+    widget._minimaxResetAttached = true;
+
+    widget.draw = function (ctx, _node, widget_width, y, H) {
+        const LG = globalThis.LiteGraph;
+        const showText =
+            LG?.vueNodesMode ||
+            (app.canvas?.ds?.scale ?? 1) >= (app.canvas?.low_quality_zoom_threshold ?? 0.5);
+        const margin = 15;
+        ctx.save();
+        ctx.strokeStyle = LG?.WIDGET_OUTLINE_COLOR || "#666";
+        ctx.fillStyle = LG?.WIDGET_BGCOLOR || "#222";
+        ctx.beginPath();
+        if (showText && ctx.roundRect) {
+            ctx.roundRect(margin, y, widget_width - margin * 2, H, [H * 0.5]);
+        } else {
+            ctx.rect(margin, y, widget_width - margin * 2, H);
+        }
+        ctx.fill();
+
+        if (showText) {
+            if (!this.disabled) ctx.stroke();
+
+            // Circular reset-to-0 icon just left of the right stepper arrow
+            const active = Number(this.value) !== 0 && !this.disabled;
+            const rcx = widget_width - margin - 26;
+            const rcy = y + H * 0.5;
+            ctx.save();
+            ctx.strokeStyle = active
+                ? (LG?.WIDGET_TEXT_COLOR || "#ddd")
+                : (LG?.WIDGET_OUTLINE_COLOR || "#666");
+            ctx.fillStyle = ctx.strokeStyle;
+            ctx.lineWidth = 1.25;
+            ctx.beginPath();
+            ctx.arc(rcx, rcy, 4, Math.PI * 1.5, Math.PI);
+            ctx.stroke();
+            ctx.beginPath();
+            ctx.moveTo(rcx, rcy - 1.5);
+            ctx.lineTo(rcx, rcy - 6.5);
+            ctx.lineTo(rcx - 4, rcy - 3.5);
+            ctx.closePath();
+            ctx.fill();
+            ctx.restore();
+
+            // Left / right stepper triangles
+            if (!this.disabled) {
+                ctx.fillStyle = LG?.WIDGET_TEXT_COLOR || "#ddd";
+                ctx.beginPath();
+                ctx.moveTo(margin + 16, y + 5);
+                ctx.lineTo(margin + 6, y + H * 0.5);
+                ctx.lineTo(margin + 16, y + H - 5);
+                ctx.closePath();
+                ctx.fill();
+
+                ctx.beginPath();
+                ctx.moveTo(widget_width - margin - 16, y + 5);
+                ctx.lineTo(widget_width - margin - 6, y + H * 0.5);
+                ctx.lineTo(widget_width - margin - 16, y + H - 5);
+                ctx.closePath();
+                ctx.fill();
+            }
+
+            // Label and value
+            ctx.textAlign = "left";
+            ctx.fillStyle = LG?.WIDGET_SECONDARY_TEXT_COLOR || "#999";
+            ctx.fillText(this.label || this.name, margin * 2 + 5, y + H * 0.7);
+
+            ctx.textAlign = "right";
+            ctx.fillStyle = LG?.WIDGET_TEXT_COLOR || "#ddd";
+            ctx.fillText(String(this.value ?? 0), widget_width - margin * 2 - 20, y + H * 0.7);
+        }
+        ctx.restore();
+    };
+
+    widget.mouse = function (event, pos, targetNode) {
+        if (this.disabled) return false;
+        const n = targetNode || node;
+        const widgetWidth = this.width || n.size?.[0] || 200;
+        const margin = 15;
+        const x = pos[0];
+        const step = Math.max(1, Math.round((this.options?.step2 ?? this.options?.step ?? 10) / 10));
+        const oldVal = this.value;
+
+        let zone = 0; // -1=dec, 1=inc, 2=reset
+        if (x > margin + 2 && x < margin + 18) {
+            zone = -1;
+        } else if (x > widgetWidth - margin - 18 && x < widgetWidth - margin - 2) {
+            zone = 1;
+        } else if (x > widgetWidth - margin - 34 && x < widgetWidth - margin - 18) {
+            zone = 2;
+        }
+
+        const commit = (nextVal) => {
+            const clamped = clampIntWidget(this, nextVal);
+            if (clamped !== this.value) {
+                this.value = clamped;
+                this.callback?.(this.value, app.canvas, n, pos, event);
+                n.setDirtyCanvas?.(true, true);
+            }
+        };
+
+        if (event.type === "pointerdown") {
+            if (zone === 2) {
+                commit(0);
+                return true;
+            }
+            if (zone === -1 || zone === 1) {
+                commit(Number(this.value || 0) + zone * step);
+                return true;
+            }
+        } else if (event.type === "pointermove" && zone !== 2 && event.deltaX) {
+            commit(Number(this.value || 0) + Math.sign(event.deltaX) * step);
+            return true;
+        } else if (event.type === "pointerup") {
+            if (zone === 2) return true;
+            if (event.click_time < 200 && zone === 0 && oldVal === this.value) {
+                app.canvas?.prompt?.(
+                    "Value",
+                    String(this.value ?? 0),
+                    (v) => commit(v),
+                    event
+                );
+                return true;
+            }
+        }
+        return true;
+    };
+}
+
+function attachLoadVideoResetButtons(node) {
+    const cls = node?.comfyClass || node?.type;
+    if (cls !== "LoadVideoFast" || !Array.isArray(node.widgets)) return;
+    for (const w of node.widgets) {
+        if (RESET_ZERO_WIDGETS.has(w?.name)) {
+            attachResetToZeroButton(node, w);
+        }
+    }
+}
 
 function applyDefaultVideoVolume(root) {
     if (!root?.querySelectorAll) return;
@@ -253,6 +404,7 @@ app.registerExtension({
         const origOnNodeCreated = nodeType.prototype.onNodeCreated;
         nodeType.prototype.onNodeCreated = function (...args) {
             const res = origOnNodeCreated?.apply(this, args);
+            attachLoadVideoResetButtons(this);
             requestAnimationFrame(() => applyPreviewVisibility(this, false));
             return res;
         };
@@ -260,6 +412,7 @@ app.registerExtension({
         const origOnConfigure = nodeType.prototype.onConfigure;
         nodeType.prototype.onConfigure = function (...args) {
             const res = origOnConfigure?.apply(this, args);
+            attachLoadVideoResetButtons(this);
             requestAnimationFrame(() => applyPreviewVisibility(this, Boolean(this.properties?.hidePreview)));
             return res;
         };
