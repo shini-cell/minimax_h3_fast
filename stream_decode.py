@@ -46,6 +46,42 @@ else:
 logger = logging.getLogger(__name__)
 
 _DECODE_TILING_MODES = ("default", "512", "768", "untiled")
+_DECODE_TILING_FALLBACK = {"untiled": "768", "768": "512", "512": "default"}
+
+
+def _is_oom_error(exc: BaseException) -> bool:
+    oom_cls = getattr(torch, "OutOfMemoryError", None)
+    if oom_cls is not None and isinstance(exc, oom_cls):
+        return True
+    return isinstance(exc, RuntimeError) and "out of memory" in str(exc).lower()
+
+
+def _apply_decode_tiling_mode(fsm, mode: str, saved: tuple[bool, int] | None) -> None:
+    if saved is None:
+        return
+    if mode == "default":
+        fsm.tiling, fsm.tile_size = saved
+    elif mode == "untiled":
+        fsm.tiling = False
+    else:
+        fsm.tiling = True
+        fsm.tile_size = int(mode)
+
+
+def _adaptive_decode_with_fallback(fsm, z, frames, state):
+    while True:
+        try:
+            return fsm._adaptive_decode(z, frames)
+        except Exception as exc:  # noqa: BLE001 - filtered by _is_oom_error
+            mode = state["mode"]
+            fallback = _DECODE_TILING_FALLBACK.get(mode)
+            if not _is_oom_error(exc) or fallback is None:
+                raise
+            logger.warning("VAE decode OOM with tile mode %s; falling back to %s", mode, fallback)
+            if hasattr(torch, "cuda"):
+                torch.cuda.empty_cache()
+            state["mode"] = fallback
+            _apply_decode_tiling_mode(fsm, fallback, state["saved"])
 
 
 @contextlib.contextmanager
@@ -114,6 +150,13 @@ def iter_vae_decode_blocks(
             and (getattr(fsm, "noncausal", False) or hasattr(fsm, "decode_temporal"))
         )
 
+        saved_tiling = (
+            (fsm.tiling, fsm.tile_size)
+            if fsm is not None and hasattr(fsm, "tiling") and hasattr(fsm, "tile_size")
+            else None
+        )
+        state = {"mode": decode_tiling, "saved": saved_tiling}
+
         with _decode_context(fsm, decode_tiling):
             if not is_minimax:
                 decoded = vae.decode(latent)
@@ -145,10 +188,14 @@ def iter_vae_decode_blocks(
 
                 if z.shape[2] == 1:
                     if getattr(fsm, "still_frame", None) is not None:
-                        dec = fsm._adaptive_decode(z, slice(fsm.still_frame, fsm.still_frame + 1))
+                        dec = _adaptive_decode_with_fallback(
+                            fsm, z, slice(fsm.still_frame, fsm.still_frame + 1), state
+                        )
                     else:
                         first = slice(fsm.frame_pre_padding, fsm.frame_pre_padding + 1)
-                        dec = fsm._adaptive_decode(z.repeat(1, 1, fsm.tokens_chunk_size, 1, 1), first)
+                        dec = _adaptive_decode_with_fallback(
+                            fsm, z.repeat(1, 1, fsm.tokens_chunk_size, 1, 1), first, state
+                        )
                     px = fsm._finalize_pixels(dec)
                     yield px[0].permute(1, 2, 3, 0).contiguous()
                     continue
@@ -179,7 +226,7 @@ def iter_vae_decode_blocks(
                     t_start_idx = i * fsm.tokens_chunk_size
                     t_end_idx = t_start_idx + fsm.tokens_chunk_size + fsm.token_overlap
                     clip_z = z[:, :, t_start_idx:t_end_idx, :, :]
-                    clip_dec = fsm._adaptive_decode(clip_z)
+                    clip_dec = _adaptive_decode_with_fallback(fsm, clip_z, slice(None), state)
 
                     clip_dec_chunk = None
                     for j in range(split_count):

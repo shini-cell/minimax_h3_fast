@@ -266,6 +266,35 @@ def test_decode_tiling_ignored_for_sol_vae():
     assert not hasattr(vae.first_stage_model, "tiling")
 
 
+def test_decode_tiling_oom_falls_back_ladder():
+    vae = _make_fake_stock_vae((0.3, 0.6, 0.8), oom_on=((False, 256), (True, 768), (True, 512)))
+    fsm = vae.first_stage_model
+    z = torch.zeros((1, 24, 12, 2, 2), dtype=torch.float32)  # 2 chunks
+    blocks = list(iter_vae_decode_blocks(vae, z, decode_tiling="untiled"))
+    assert sum(b.shape[0] for b in blocks) == 39
+    assert fsm.tile_settings_calls == [(False, 256), (True, 768), (True, 512), (True, 256), (True, 256)]
+
+
+def test_decode_tiling_default_oom_propagates():
+    vae = _make_fake_stock_vae((0.3, 0.6, 0.8), oom_on=((True, 256),))
+    with pytest.raises(RuntimeError, match="out of memory"):
+        list(iter_vae_decode_blocks(vae, torch.zeros((1, 24, 12, 2, 2)), decode_tiling="default"))
+
+
+def test_decode_tiling_fallback_persists_for_remaining_chunks():
+    vae = _make_fake_stock_vae((0.3, 0.6, 0.8), oom_on=((False, 256),))
+    fsm = vae.first_stage_model
+    list(iter_vae_decode_blocks(vae, torch.zeros((1, 24, 12, 2, 2)), decode_tiling="untiled"))
+    assert fsm.tile_settings_calls == [(False, 256), (True, 768), (True, 768)]
+
+
+def test_decode_tiling_restored_after_oom_fallback():
+    vae = _make_fake_stock_vae((0.3, 0.6, 0.8), oom_on=((False, 256), (True, 768), (True, 512)))
+    fsm = vae.first_stage_model
+    list(iter_vae_decode_blocks(vae, torch.zeros((1, 24, 12, 2, 2)), decode_tiling="untiled"))
+    assert (fsm.tiling, fsm.tile_size) == (True, 256)
+
+
 def test_sol_vae_stream_composite_and_trim_h265_10bit(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     import comfy.model_management as mm
 
