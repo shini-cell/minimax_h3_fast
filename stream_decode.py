@@ -85,12 +85,17 @@ def _adaptive_decode_with_fallback(fsm, z, frames, state):
 
 
 @contextlib.contextmanager
-def _decode_context(fsm, decode_tiling: str):
+def _decode_context(fsm, decode_tiling: str, decode_fp16_accum: bool = True):
     if decode_tiling not in _DECODE_TILING_MODES:
         raise ValueError(f"Unsupported decode_tiling: {decode_tiling!r}")
     causal = fsm is not None and hasattr(fsm, "tiling") and hasattr(fsm, "tile_size")
     saved = (fsm.tiling, fsm.tile_size) if causal else None
+    matmul = torch.backends.cuda.matmul
+    has_fp16_attr = hasattr(matmul, "allow_fp16_accumulation")
+    prev_fp16 = getattr(matmul, "allow_fp16_accumulation", None)
     try:
+        if decode_fp16_accum and has_fp16_attr:
+            matmul.allow_fp16_accumulation = True
         if causal and not getattr(fsm, "noncausal", False):
             if decode_tiling == "untiled":
                 fsm.tiling = False
@@ -99,6 +104,8 @@ def _decode_context(fsm, decode_tiling: str):
                 fsm.tile_size = int(decode_tiling)
         yield
     finally:
+        if has_fp16_attr:
+            matmul.allow_fp16_accumulation = prev_fp16
         if causal:
             fsm.tiling, fsm.tile_size = saved
 
@@ -157,7 +164,7 @@ def iter_vae_decode_blocks(
         )
         state = {"mode": decode_tiling, "saved": saved_tiling}
 
-        with _decode_context(fsm, decode_tiling):
+        with _decode_context(fsm, decode_tiling, decode_fp16_accum):
             if not is_minimax:
                 decoded = vae.decode(latent)
                 if decoded.ndim == 5:

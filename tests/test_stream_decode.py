@@ -295,6 +295,50 @@ def test_decode_tiling_restored_after_oom_fallback():
     assert (fsm.tiling, fsm.tile_size) == (True, 256)
 
 
+def test_decode_fp16_accum_scoped_and_restored():
+    matmul = torch.backends.cuda.matmul
+    prev = getattr(matmul, "allow_fp16_accumulation", False)
+    try:
+        matmul.allow_fp16_accumulation = False
+        vae = _make_fake_stock_vae((0.3, 0.6, 0.8))
+        list(iter_vae_decode_blocks(vae, torch.zeros((1, 24, 12, 2, 2)), decode_fp16_accum=True))
+        assert vae.first_stage_model.fp16_seen == [True, True]
+        assert matmul.allow_fp16_accumulation is False
+    finally:
+        matmul.allow_fp16_accumulation = prev
+
+
+def test_decode_fp16_accum_false_leaves_global_unchanged():
+    matmul = torch.backends.cuda.matmul
+    prev = getattr(matmul, "allow_fp16_accumulation", False)
+    try:
+        matmul.allow_fp16_accumulation = True
+        vae = _make_fake_stock_vae((0.3, 0.6, 0.8))
+        list(iter_vae_decode_blocks(vae, torch.zeros((1, 24, 12, 2, 2)), decode_fp16_accum=False))
+        assert vae.first_stage_model.fp16_seen == [True, True]
+        assert matmul.allow_fp16_accumulation is True
+    finally:
+        matmul.allow_fp16_accumulation = prev
+
+
+def test_decode_options_restored_on_generator_close():
+    matmul = torch.backends.cuda.matmul
+    prev = getattr(matmul, "allow_fp16_accumulation", False)
+    try:
+        matmul.allow_fp16_accumulation = False
+        vae = _make_fake_stock_vae((0.3, 0.6, 0.8))
+        fsm = vae.first_stage_model
+        gen = iter_vae_decode_blocks(vae, torch.zeros((1, 24, 12, 2, 2)), decode_tiling="512", decode_fp16_accum=True)
+        next(gen)
+        assert fsm.tile_settings_calls == [(True, 512)]
+        assert matmul.allow_fp16_accumulation is True
+        gen.close()
+        assert (fsm.tiling, fsm.tile_size) == (True, 256)
+        assert matmul.allow_fp16_accumulation is False
+    finally:
+        matmul.allow_fp16_accumulation = prev
+
+
 def test_sol_vae_stream_composite_and_trim_h265_10bit(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     import comfy.model_management as mm
 
