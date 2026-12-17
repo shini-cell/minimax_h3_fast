@@ -68,6 +68,20 @@ def _apply_decode_tiling_mode(fsm, mode: str, saved: tuple[bool, int] | None) ->
         fsm.tile_size = int(mode)
 
 
+def _causal_fsm(fsm) -> bool:
+    return (
+        fsm is not None
+        and not getattr(fsm, "noncausal", False)
+        and hasattr(fsm, "tiling")
+        and hasattr(fsm, "tile_size")
+    )
+
+
+def _validate_decode_tiling(decode_tiling: str) -> None:
+    if decode_tiling not in _DECODE_TILING_MODES:
+        raise ValueError(f"Unsupported decode_tiling: {decode_tiling!r}")
+
+
 def _adaptive_decode_with_fallback(fsm, z, frames, state):
     while True:
         try:
@@ -77,18 +91,18 @@ def _adaptive_decode_with_fallback(fsm, z, frames, state):
             fallback = _DECODE_TILING_FALLBACK.get(mode)
             if not _is_oom_error(exc) or fallback is None:
                 raise
-            logger.warning("VAE decode OOM with tile mode %s; falling back to %s", mode, fallback)
-            if hasattr(torch, "cuda"):
-                torch.cuda.empty_cache()
-            state["mode"] = fallback
-            _apply_decode_tiling_mode(fsm, fallback, state["saved"])
+        # Leave the except block first so the traceback (and its GPU tensors) is freed.
+        logger.warning("VAE decode OOM with tile mode %s; falling back to %s", mode, fallback)
+        if hasattr(torch, "cuda"):
+            torch.cuda.empty_cache()
+        state["mode"] = fallback
+        _apply_decode_tiling_mode(fsm, fallback, state["saved"])
 
 
 @contextlib.contextmanager
 def _decode_context(fsm, decode_tiling: str, decode_fp16_accum: bool = True):
-    if decode_tiling not in _DECODE_TILING_MODES:
-        raise ValueError(f"Unsupported decode_tiling: {decode_tiling!r}")
-    causal = fsm is not None and hasattr(fsm, "tiling") and hasattr(fsm, "tile_size")
+    _validate_decode_tiling(decode_tiling)
+    causal = _causal_fsm(fsm)
     saved = (fsm.tiling, fsm.tile_size) if causal else None
     matmul = torch.backends.cuda.matmul
     has_fp16_attr = hasattr(matmul, "allow_fp16_accumulation")
@@ -96,7 +110,7 @@ def _decode_context(fsm, decode_tiling: str, decode_fp16_accum: bool = True):
     try:
         if decode_fp16_accum and has_fp16_attr:
             matmul.allow_fp16_accumulation = True
-        if causal and not getattr(fsm, "noncausal", False):
+        if causal:
             if decode_tiling == "untiled":
                 fsm.tiling = False
             elif decode_tiling in ("512", "768"):
@@ -126,6 +140,7 @@ def iter_vae_decode_blocks(
     decode_fp16_accum: bool = True,
 ) -> Iterator[torch.Tensor]:
     """Stream finalized float32 pixel blocks [F, H, W, 3] in [0, 1] without full-clip buffering."""
+    _validate_decode_tiling(decode_tiling)
     check_interrupted()
     if hasattr(vae, "throw_exception_if_invalid"):
         vae.throw_exception_if_invalid()
@@ -157,11 +172,7 @@ def iter_vae_decode_blocks(
             and (getattr(fsm, "noncausal", False) or hasattr(fsm, "decode_temporal"))
         )
 
-        saved_tiling = (
-            (fsm.tiling, fsm.tile_size)
-            if fsm is not None and hasattr(fsm, "tiling") and hasattr(fsm, "tile_size")
-            else None
-        )
+        saved_tiling = (fsm.tiling, fsm.tile_size) if _causal_fsm(fsm) else None
         state = {"mode": decode_tiling, "saved": saved_tiling}
 
         with _decode_context(fsm, decode_tiling, decode_fp16_accum):
@@ -359,6 +370,7 @@ def stream_decode_composite_save(
     """Stream VAE decode blocks, optionally composite over source_video, and encode/mux MP4."""
     if codec not in ("h265-10bit", "h264-8bit"):
         raise ValueError(f"Unsupported codec: {codec!r}")
+    _validate_decode_tiling(decode_tiling)
 
     latent = _unwrap_video_latent(samples)
 

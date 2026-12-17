@@ -90,6 +90,10 @@ def _make_fake_sol_vae(decoded_rgb: tuple[float, float, float], block_frames: tu
         latents_std = torch.ones(24, dtype=torch.float32)
         decoder = _SolDecoder()
 
+        def __init__(self):
+            self.tiling = True
+            self.tile_size = 256
+
         def post_quant_conv(self, z: torch.Tensor) -> torch.Tensor:
             return z
 
@@ -263,7 +267,7 @@ def test_decode_tiling_ignored_for_sol_vae():
     z = torch.zeros((1, 24, 7, 4, 4), dtype=torch.float32)
     blocks = list(iter_vae_decode_blocks(vae, z, decode_tiling="untiled"))
     assert sum(b.shape[0] for b in blocks) == 22
-    assert not hasattr(vae.first_stage_model, "tiling")
+    assert (vae.first_stage_model.tiling, vae.first_stage_model.tile_size) == (True, 256)
 
 
 def test_decode_tiling_oom_falls_back_ladder():
@@ -295,6 +299,10 @@ def test_decode_tiling_restored_after_oom_fallback():
     assert (fsm.tiling, fsm.tile_size) == (True, 256)
 
 
+_FP16_ACCUM_AVAILABLE = hasattr(torch.backends.cuda.matmul, "allow_fp16_accumulation")
+
+
+@pytest.mark.skipif(not _FP16_ACCUM_AVAILABLE, reason="torch build lacks allow_fp16_accumulation")
 def test_decode_fp16_accum_scoped_and_restored():
     matmul = torch.backends.cuda.matmul
     prev = getattr(matmul, "allow_fp16_accumulation", False)
@@ -308,6 +316,7 @@ def test_decode_fp16_accum_scoped_and_restored():
         matmul.allow_fp16_accumulation = prev
 
 
+@pytest.mark.skipif(not _FP16_ACCUM_AVAILABLE, reason="torch build lacks allow_fp16_accumulation")
 def test_decode_fp16_accum_false_leaves_global_unchanged():
     matmul = torch.backends.cuda.matmul
     prev = getattr(matmul, "allow_fp16_accumulation", False)
@@ -321,6 +330,7 @@ def test_decode_fp16_accum_false_leaves_global_unchanged():
         matmul.allow_fp16_accumulation = prev
 
 
+@pytest.mark.skipif(not _FP16_ACCUM_AVAILABLE, reason="torch build lacks allow_fp16_accumulation")
 def test_decode_options_restored_on_generator_close():
     matmul = torch.backends.cuda.matmul
     prev = getattr(matmul, "allow_fp16_accumulation", False)
