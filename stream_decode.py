@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import logging
 import os
 import subprocess
 import tempfile
@@ -42,6 +43,30 @@ else:
     )
 
 
+logger = logging.getLogger(__name__)
+
+_DECODE_TILING_MODES = ("default", "512", "768", "untiled")
+
+
+@contextlib.contextmanager
+def _decode_context(fsm, decode_tiling: str):
+    if decode_tiling not in _DECODE_TILING_MODES:
+        raise ValueError(f"Unsupported decode_tiling: {decode_tiling!r}")
+    causal = fsm is not None and hasattr(fsm, "tiling") and hasattr(fsm, "tile_size")
+    saved = (fsm.tiling, fsm.tile_size) if causal else None
+    try:
+        if causal and not getattr(fsm, "noncausal", False):
+            if decode_tiling == "untiled":
+                fsm.tiling = False
+            elif decode_tiling in ("512", "768"):
+                fsm.tiling = True
+                fsm.tile_size = int(decode_tiling)
+        yield
+    finally:
+        if causal:
+            fsm.tiling, fsm.tile_size = saved
+
+
 def _unwrap_video_latent(samples: dict) -> torch.Tensor:
     """Extract the video latent tensor from a ComfyUI LATENT dict (unbinding AV NestedTensor)."""
     latent = samples["samples"]
@@ -50,7 +75,13 @@ def _unwrap_video_latent(samples: dict) -> torch.Tensor:
     return latent
 
 
-def iter_vae_decode_blocks(vae, latent: torch.Tensor) -> Iterator[torch.Tensor]:
+def iter_vae_decode_blocks(
+    vae,
+    latent: torch.Tensor,
+    *,
+    decode_tiling: str = "default",
+    decode_fp16_accum: bool = True,
+) -> Iterator[torch.Tensor]:
     """Stream finalized float32 pixel blocks [F, H, W, 3] in [0, 1] without full-clip buffering."""
     check_interrupted()
     if hasattr(vae, "throw_exception_if_invalid"):
@@ -83,98 +114,99 @@ def iter_vae_decode_blocks(vae, latent: torch.Tensor) -> Iterator[torch.Tensor]:
             and (getattr(fsm, "noncausal", False) or hasattr(fsm, "decode_temporal"))
         )
 
-        if not is_minimax:
-            decoded = vae.decode(latent)
-            if decoded.ndim == 5:
-                decoded = decoded.reshape(-1, decoded.shape[-3], decoded.shape[-2], decoded.shape[-1])
-            for start in range(0, decoded.shape[0], 16):
-                check_interrupted()
-                yield decoded[start : start + 16].float()
-            return
-
-        for b in range(latent.shape[0]):
-            check_interrupted()
-            z = latent[b : b + 1].to(device=device, dtype=vae_dtype)
-            z = z * fsm.latents_std.view(1, -1, 1, 1, 1).to(z) + fsm.latents_mean.view(1, -1, 1, 1, 1).to(z)
-
-            if getattr(fsm, "noncausal", False):
-                still = z.shape[2] == 1
-                if still:
-                    z = z.repeat(1, 1, fsm.decoder.block, 1, 1)
-                for _f0, part in fsm.decoder.iter_decode(fsm.post_quant_conv(z)):
+        with _decode_context(fsm, decode_tiling):
+            if not is_minimax:
+                decoded = vae.decode(latent)
+                if decoded.ndim == 5:
+                    decoded = decoded.reshape(-1, decoded.shape[-3], decoded.shape[-2], decoded.shape[-1])
+                for start in range(0, decoded.shape[0], 16):
                     check_interrupted()
-                    if still:
-                        px = fsm._finalize_pixels(part[:, :, :1])
-                        yield px[0].permute(1, 2, 3, 0).contiguous()
-                        break
-                    px = fsm._finalize_pixels(part)
-                    yield px[0].permute(1, 2, 3, 0).contiguous()
-                continue
+                    yield decoded[start : start + 16].float()
+                return
 
-            if z.shape[2] == 1:
-                if getattr(fsm, "still_frame", None) is not None:
-                    dec = fsm._adaptive_decode(z, slice(fsm.still_frame, fsm.still_frame + 1))
-                else:
-                    first = slice(fsm.frame_pre_padding, fsm.frame_pre_padding + 1)
-                    dec = fsm._adaptive_decode(z.repeat(1, 1, fsm.tokens_chunk_size, 1, 1), first)
-                px = fsm._finalize_pixels(dec)
-                yield px[0].permute(1, 2, 3, 0).contiguous()
-                continue
-
-            total_frames = fsm.decode_output_shape(z.shape)[2]
-            chunk_dec = fsm.tokens_chunk_size * fsm.vae_ratio_t
-            split_count = int(fsm.token_drop > 0) + 1
-            pad_tokens, num_chunks = fsm._decode_temporal_chunks(z.shape[2])
-            if pad_tokens > 0:
-                z = torch.cat([z, z[:, :, -1:, :, :].repeat(1, 1, pad_tokens, 1, 1)], dim=2)
-
-            emitted = 0
-            dec_overlap = None
-
-            def _emit(part: torch.Tensor) -> torch.Tensor | None:
-                nonlocal emitted
-                if part.shape[2] <= 0 or emitted >= total_frames:
-                    return None
-                px = fsm._finalize_pixels(part)
-                keep = min(px.shape[2], total_frames - emitted)
-                if keep <= 0:
-                    return None
-                emitted += keep
-                return px[0, :, :keep].permute(1, 2, 3, 0).contiguous()
-
-            for i in range(num_chunks):
+            for b in range(latent.shape[0]):
                 check_interrupted()
-                t_start_idx = i * fsm.tokens_chunk_size
-                t_end_idx = t_start_idx + fsm.tokens_chunk_size + fsm.token_overlap
-                clip_z = z[:, :, t_start_idx:t_end_idx, :, :]
-                clip_dec = fsm._adaptive_decode(clip_z)
+                z = latent[b : b + 1].to(device=device, dtype=vae_dtype)
+                z = z * fsm.latents_std.view(1, -1, 1, 1, 1).to(z) + fsm.latents_mean.view(1, -1, 1, 1, 1).to(z)
 
-                clip_dec_chunk = None
-                for j in range(split_count):
-                    f_start_idx = j * chunk_dec
-                    f_end_idx = min(f_start_idx + chunk_dec, clip_dec.shape[2])
-                    clip_dec_chunk = clip_dec[:, :, f_start_idx:f_end_idx, :, :]
-                    clip_dec_chunk = clip_dec_chunk[:, :, fsm.frame_pre_padding :, :, :]
+                if getattr(fsm, "noncausal", False):
+                    still = z.shape[2] == 1
+                    if still:
+                        z = z.repeat(1, 1, fsm.decoder.block, 1, 1)
+                    for _f0, part in fsm.decoder.iter_decode(fsm.post_quant_conv(z)):
+                        check_interrupted()
+                        if still:
+                            px = fsm._finalize_pixels(part[:, :, :1])
+                            yield px[0].permute(1, 2, 3, 0).contiguous()
+                            break
+                        px = fsm._finalize_pixels(part)
+                        yield px[0].permute(1, 2, 3, 0).contiguous()
+                    continue
 
-                    if j == 0:
-                        if dec_overlap is not None:
-                            clip_dec_chunk = fsm.blend(
-                                dec_overlap, clip_dec_chunk, fsm.frame_overlap, dim=-3
-                            )
-                            dec_overlap = None
-                        block = _emit(clip_dec_chunk)
+                if z.shape[2] == 1:
+                    if getattr(fsm, "still_frame", None) is not None:
+                        dec = fsm._adaptive_decode(z, slice(fsm.still_frame, fsm.still_frame + 1))
+                    else:
+                        first = slice(fsm.frame_pre_padding, fsm.frame_pre_padding + 1)
+                        dec = fsm._adaptive_decode(z.repeat(1, 1, fsm.tokens_chunk_size, 1, 1), first)
+                    px = fsm._finalize_pixels(dec)
+                    yield px[0].permute(1, 2, 3, 0).contiguous()
+                    continue
+
+                total_frames = fsm.decode_output_shape(z.shape)[2]
+                chunk_dec = fsm.tokens_chunk_size * fsm.vae_ratio_t
+                split_count = int(fsm.token_drop > 0) + 1
+                pad_tokens, num_chunks = fsm._decode_temporal_chunks(z.shape[2])
+                if pad_tokens > 0:
+                    z = torch.cat([z, z[:, :, -1:, :, :].repeat(1, 1, pad_tokens, 1, 1)], dim=2)
+
+                emitted = 0
+                dec_overlap = None
+
+                def _emit(part: torch.Tensor) -> torch.Tensor | None:
+                    nonlocal emitted
+                    if part.shape[2] <= 0 or emitted >= total_frames:
+                        return None
+                    px = fsm._finalize_pixels(part)
+                    keep = min(px.shape[2], total_frames - emitted)
+                    if keep <= 0:
+                        return None
+                    emitted += keep
+                    return px[0, :, :keep].permute(1, 2, 3, 0).contiguous()
+
+                for i in range(num_chunks):
+                    check_interrupted()
+                    t_start_idx = i * fsm.tokens_chunk_size
+                    t_end_idx = t_start_idx + fsm.tokens_chunk_size + fsm.token_overlap
+                    clip_z = z[:, :, t_start_idx:t_end_idx, :, :]
+                    clip_dec = fsm._adaptive_decode(clip_z)
+
+                    clip_dec_chunk = None
+                    for j in range(split_count):
+                        f_start_idx = j * chunk_dec
+                        f_end_idx = min(f_start_idx + chunk_dec, clip_dec.shape[2])
+                        clip_dec_chunk = clip_dec[:, :, f_start_idx:f_end_idx, :, :]
+                        clip_dec_chunk = clip_dec_chunk[:, :, fsm.frame_pre_padding :, :, :]
+
+                        if j == 0:
+                            if dec_overlap is not None:
+                                clip_dec_chunk = fsm.blend(
+                                    dec_overlap, clip_dec_chunk, fsm.frame_overlap, dim=-3
+                                )
+                                dec_overlap = None
+                            block = _emit(clip_dec_chunk)
+                            if block is not None:
+                                yield block
+                        else:
+                            dec_overlap = clip_dec_chunk.contiguous()
+
+                    if i == num_chunks - 1 and dec_overlap is not None:
+                        block = _emit(dec_overlap)
                         if block is not None:
                             yield block
-                    else:
-                        dec_overlap = clip_dec_chunk.contiguous()
+                        dec_overlap = None
 
-                if i == num_chunks - 1 and dec_overlap is not None:
-                    block = _emit(dec_overlap)
-                    if block is not None:
-                        yield block
-                    dec_overlap = None
-
-                del clip_dec, clip_z, clip_dec_chunk
+                    del clip_dec, clip_z, clip_dec_chunk
 
 
 def _slice_pad_frames(tensor: torch.Tensor, f0: int, f1: int, count: int) -> torch.Tensor:
