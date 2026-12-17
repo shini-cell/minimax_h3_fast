@@ -556,7 +556,7 @@ class MiniMaxH3StreamDecodeSave(io.ComfyNode):
                     "decode_fp16_accum",
                     default=True,
                     optional=True,
-                    tooltip="Enable fp16 matmul accumulation during VAE decode only (restored after); turn off to A/B precision",
+                    tooltip="Enable fp16 matmul accumulation during VAE decode only (restored after); off leaves global flag unchanged",
                 ),
             ],
             hidden=[io.Hidden.prompt, io.Hidden.extra_pnginfo],
