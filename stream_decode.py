@@ -353,6 +353,8 @@ def stream_decode_composite_save(
     color_match: bool = False,
     color_match_strength: float = 1.0,
     use_gpu_codec: bool = True,
+    decode_tiling: str = "default",
+    decode_fp16_accum: bool = True,
 ) -> tuple[str, int]:
     """Stream VAE decode blocks, optionally composite over source_video, and encode/mux MP4."""
     if codec not in ("h265-10bit", "h264-8bit"):
@@ -389,7 +391,9 @@ def stream_decode_composite_save(
 
     try:
         with torch.no_grad():
-            for block in iter_vae_decode_blocks(vae, latent):
+            for block in iter_vae_decode_blocks(
+                vae, latent, decode_tiling=decode_tiling, decode_fp16_accum=decode_fp16_accum
+            ):
                 check_interrupted()
                 if orig_frames > 0 and written >= orig_frames:
                     break
@@ -541,6 +545,19 @@ class MiniMaxH3StreamDecodeSave(io.ComfyNode):
                     optional=True,
                     tooltip="Use NVIDIA NVENC (hevc_nvenc/h264_nvenc) when available; auto-falls back to CPU",
                 ),
+                io.Combo.Input(
+                    "decode_tiling",
+                    options=["default", "512", "768", "untiled"],
+                    default="default",
+                    optional=True,
+                    tooltip="Stock MiniMax VAE decode tile size (ignored for Sol VAE); larger = faster, higher VRAM. Auto-falls back untiled->768->512->default on OOM",
+                ),
+                io.Boolean.Input(
+                    "decode_fp16_accum",
+                    default=True,
+                    optional=True,
+                    tooltip="Enable fp16 matmul accumulation during VAE decode only (restored after); turn off to A/B precision",
+                ),
             ],
             hidden=[io.Hidden.prompt, io.Hidden.extra_pnginfo],
             outputs=[io.String.Output(display_name="video_path")],
@@ -564,6 +581,8 @@ class MiniMaxH3StreamDecodeSave(io.ComfyNode):
         color_match: bool = False,
         color_match_strength: float = 1.0,
         use_gpu_codec: bool = True,
+        decode_tiling: str = "default",
+        decode_fp16_accum: bool = True,
     ) -> io.NodeOutput:
         latent = _unwrap_video_latent(samples)
         upscale = getattr(vae, "upscale_ratio", 16)
@@ -607,5 +626,7 @@ class MiniMaxH3StreamDecodeSave(io.ComfyNode):
             color_match=color_match,
             color_match_strength=color_match_strength,
             use_gpu_codec=use_gpu_codec,
+            decode_tiling=decode_tiling,
+            decode_fp16_accum=decode_fp16_accum,
         )
         return io.NodeOutput(out_path, ui=ui.PreviewVideo([ui.SavedResult(file, subfolder, folder_type)]))

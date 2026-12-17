@@ -339,6 +339,39 @@ def test_decode_options_restored_on_generator_close():
         matmul.allow_fp16_accumulation = prev
 
 
+def test_stream_decode_schema_decode_options():
+    schema = MiniMaxH3StreamDecodeSave.define_schema()
+    inputs = {inp.id: inp for inp in schema.inputs}
+    assert inputs["decode_tiling"].options == ["default", "512", "768", "untiled"]
+    assert inputs["decode_tiling"].default == "default"
+    assert inputs["decode_fp16_accum"].default is True
+
+
+def test_stream_decode_node_forwards_decode_options(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    import stream_decode as sd
+
+    captured: dict = {}
+
+    def _fake_composite(**kwargs):
+        captured.update(kwargs)
+        return str(tmp_path / "out.mp4"), 0
+
+    monkeypatch.setattr(sd, "stream_decode_composite_save", _fake_composite)
+    monkeypatch.setattr(
+        MiniMaxH3StreamDecodeSave, "hidden", SimpleNamespace(prompt=None, extra_pnginfo=None)
+    )
+    fake_vae = SimpleNamespace(upscale_ratio=16)
+    MiniMaxH3StreamDecodeSave.execute(
+        samples={"samples": torch.zeros((1, 24, 2, 2, 2))},
+        vae=fake_vae,
+        fps=24.0,
+        decode_tiling="512",
+        decode_fp16_accum=False,
+    )
+    assert captured["decode_tiling"] == "512"
+    assert captured["decode_fp16_accum"] is False
+
+
 def test_sol_vae_stream_composite_and_trim_h265_10bit(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     import comfy.model_management as mm
 
