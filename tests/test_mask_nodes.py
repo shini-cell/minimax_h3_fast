@@ -434,3 +434,62 @@ def test_prep_mask_post_grow_inside_inference_mode_multiframe():
     assert out.shape == (4, 32, 32)
     assert out[0, 16, 16].item() == 1.0
     assert out[0, 16, 21].item() > 0.0
+
+
+def test_temporal_max_ring_buffer_matches_reference():
+    from mask_nodes import _apply_temporal_max
+
+    gen = torch.Generator().manual_seed(42)
+    for n in (1, 2, 5, 11, 20):
+        base = torch.rand((n, 16, 16), generator=gen, dtype=torch.float32)
+        for w in (1, 3, 5, 7):
+            ref = _apply_temporal_max(base, w, inplace=False)
+            got = _apply_temporal_max(base.clone(), w, inplace=True)
+            assert torch.equal(ref, got), f"mismatch for n={n}, w={w}"
+
+
+def test_prep_mask_noop_passthrough_zero_copy():
+    src = torch.rand((4, 16, 16), dtype=torch.float32)
+    out = prep_mask_single_channel(
+        src,
+        grow=0,
+        blur=0,
+        invert=False,
+        temporal_max=0,
+        post_subtract_grow=0,
+    )
+    assert out is src
+
+
+def test_prep_mask_chunked_union_and_protect_crosses_chunk_boundary():
+    # n=20 spans two 16-frame chunks.
+    cloth = torch.zeros((20, 16, 16), dtype=torch.float32)
+    fashn = torch.zeros((20, 16, 16), dtype=torch.float32)
+    skin = torch.zeros((20, 16, 16), dtype=torch.float32)
+    moved = torch.zeros((20, 16, 16), dtype=torch.float32)
+    rf = torch.zeros((20, 16, 16), dtype=torch.float32)
+
+    fashn[:, 0:8, 0:8] = 1.0
+    skin[:, 0:4, 0:4] = 1.0    # overridden by fashn
+    moved[:, 4:8, 0:4] = 1.0   # stays protected
+    skin[:, 4:8, 0:4] = 1.0
+    rf[:, 0:4, 4:8] = 1.0      # stays protected
+
+    out = prep_mask_single_channel(
+        cloth,
+        grow=0,
+        blur=0,
+        extra_mask=fashn,
+        skin_mask=skin,
+        apparel_moved_mask=moved,
+        protect_mask=rf,
+        extra_overrides_skin=True,
+        subtract_before=True,
+        subtract_after=True,
+        post_subtract_grow=0,
+    )
+    for fi in (0, 15, 16, 19):
+        assert out[fi, 2, 2].item() == 1.0
+        assert out[fi, 6, 2].item() == 0.0
+        assert out[fi, 2, 6].item() == 0.0
+        assert out[fi, 6, 6].item() == 1.0

@@ -159,12 +159,14 @@ def run_rfdetr_accessory_masks(
     glove_min_consec_frames: int = 3,
     active_frames: int = 0,
     device: torch.device | None = None,
+    output_native_res: bool = False,
 ) -> torch.Tensor:
-    """Run batched RF-DETR-Seg inference and return [B, H, W] float32 accessory protection mask."""
+    """Run batched RF-DETR-Seg inference and return [B, out_h, out_w] float32 accessory protection mask."""
     b, h, w = int(image.shape[0]), int(image.shape[1]), int(image.shape[2])
+    out_h, out_w = (min(h, 384), min(w, 384)) if output_native_res else (h, w)
     idev = comfy.model_management.intermediate_device()
     eff_b = b if not active_frames or active_frames <= 0 else min(active_frames, b)
-    out = torch.zeros((b, h, w), dtype=torch.float32, device=idev)
+    out = torch.zeros((b, out_h, out_w), dtype=torch.float32, device=idev)
     if eff_b == 0 or (not always_ids and not glove_enabled):
         return out
 
@@ -172,7 +174,7 @@ def run_rfdetr_accessory_masks(
     bs = max(1, int(batch_size))
     glove_raw: list[np.ndarray | None] = [None] * eff_b
     glove_flags = [False] * eff_b
-    always_np = np.zeros((eff_b, h, w), dtype=bool)
+    always_np = np.zeros((eff_b, out_h, out_w), dtype=bool)
 
     pbar = comfy.utils.ProgressBar(eff_b)
     _set_predictor_device(predictor, run_device)
@@ -205,8 +207,8 @@ def run_rfdetr_accessory_masks(
                         if not want_always and not want_glove:
                             continue
                         m = np.asarray(det.mask[j], dtype=bool)
-                        if m.shape != (h, w):
-                            m = cv2.resize(m.astype(np.uint8), (w, h), interpolation=cv2.INTER_NEAREST) > 0
+                        if m.shape != (out_h, out_w):
+                            m = cv2.resize(m.astype(np.uint8), (out_w, out_h), interpolation=cv2.INTER_NEAREST) > 0
                         if want_always:
                             always_np[fidx] |= m
                         if want_glove:
@@ -226,7 +228,10 @@ def run_rfdetr_accessory_masks(
             if glove_keep[fidx] and glove_raw[fidx] is not None:
                 always_np[fidx] |= glove_raw[fidx]
 
-    out[:eff_b] = torch.from_numpy(always_np.astype(np.float32)).to(idev)
+    # Chunked bool -> float32 copy avoids allocating a full temporary [eff_b, H, W] float32 array.
+    for s in range(0, eff_b, 16):
+        e = min(s + 16, eff_b)
+        out[s:e] = torch.from_numpy(always_np[s:e]).to(device=idev, dtype=torch.float32)
     if 0 < eff_b < b:
         out[eff_b:] = out[eff_b - 1]
     return out
@@ -279,6 +284,12 @@ class RFDetrAccessoryFast(io.ComfyNode):
                     optional=True,
                     tooltip="Only detect first N frames; tail frames copy last active mask (0 = all frames)",
                 ),
+                io.Boolean.Input(
+                    "output_native_res",
+                    default=False,
+                    optional=True,
+                    tooltip="Emit masks at 384x384 (model native res, ~7x less RAM at 768x1344; MaskPrepFast upsamples per chunk)",
+                ),
             ],
             outputs=[
                 io.Mask.Output(display_name="mask"),
@@ -311,6 +322,7 @@ class RFDetrAccessoryFast(io.ComfyNode):
         collar: bool = False,
         sleeve: bool = False,
         active_frames: int = 0,
+        output_native_res: bool = False,
     ) -> io.NodeOutput:
         always_ids, glove_enabled = resolve_rfdetr_class_ids(
             glasses=glasses,
@@ -333,8 +345,9 @@ class RFDetrAccessoryFast(io.ComfyNode):
         )
         if not always_ids and not glove_enabled:
             b, h, w = int(image.shape[0]), int(image.shape[1]), int(image.shape[2])
+            oh, ow = (min(h, 384), min(w, 384)) if output_native_res else (h, w)
             return io.NodeOutput(
-                torch.zeros((b, h, w), dtype=torch.float32, device=comfy.model_management.intermediate_device())
+                torch.zeros((b, oh, ow), dtype=torch.float32, device=comfy.model_management.intermediate_device())
             )
         run_device = comfy.model_management.get_torch_device()
         if run_device.type == "cuda":
@@ -353,5 +366,6 @@ class RFDetrAccessoryFast(io.ComfyNode):
             glove_min_consec_frames=glove_min_consec_frames,
             active_frames=active_frames,
             device=run_device,
+            output_native_res=output_native_res,
         )
         return io.NodeOutput(masks)

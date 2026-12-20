@@ -120,3 +120,23 @@ def test_rfdetr_node_schema_and_all_off():
     out = RFDetrAccessoryFast.execute(image=images, **all_off)[0]
     assert out.shape == (2, 16, 16)
     assert float(out.sum()) == 0.0
+    assert any(i.id == "output_native_res" and i.default is False for i in schema.inputs)
+
+
+def test_run_rfdetr_output_native_res_and_chunked_copy():
+    m_hat = np.zeros((420, 420), dtype=bool)
+    m_hat[100:250, 100:250] = True
+    preds = [SimpleNamespace(detections=_FakeDet(np.array([14], dtype=np.int32), m_hat[None])) for _ in range(18)]
+    images = torch.zeros((18, 420, 420, 3), dtype=torch.float32)
+    out = run_rfdetr_accessory_masks(
+        _FakePredictor(preds),
+        images,
+        always_ids={14},
+        glove_enabled=False,
+        batch_size=8,
+        device=torch.device("cpu"),
+        output_native_res=True,
+    )
+    assert out.shape == (18, 384, 384)
+    assert out[0, 160, 160].item() == 1.0
+    assert out[17, 160, 160].item() == 1.0

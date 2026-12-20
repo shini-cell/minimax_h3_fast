@@ -136,12 +136,14 @@ def run_segformer_masks(
     batch_size: int = 8,
     active_frames: int = 0,
     device: torch.device | None = None,
+    output_native_res: bool = False,
 ) -> torch.Tensor:
     """Run batched SegFormer inference and return [B, H, W] float32 masks."""
     b, h, w = int(image.shape[0]), int(image.shape[1]), int(image.shape[2])
+    out_h, out_w = (infer_size, infer_size) if output_native_res else (h, w)
     idev = comfy.model_management.intermediate_device()
     eff_b = b if not active_frames or active_frames <= 0 else min(active_frames, b)
-    out = torch.zeros((b, h, w), dtype=torch.float32, device=idev)
+    out = torch.zeros((b, out_h, out_w), dtype=torch.float32, device=idev)
     if eff_b == 0 or not class_ids:
         return out
 
@@ -173,14 +175,15 @@ def run_segformer_masks(
 
                 logits = model(pixel_values=chunk).logits
                 del chunk
-                up_logits = F.interpolate(logits.float(), size=(h, w), mode="bilinear", align_corners=False)
+                if (int(logits.shape[2]), int(logits.shape[3])) != (out_h, out_w):
+                    logits = F.interpolate(logits.float(), size=(out_h, out_w), mode="bilinear", align_corners=False)
+                preds = logits.argmax(dim=1)
                 del logits
-                preds = up_logits.argmax(dim=1)
-                del up_logits
                 out[start:end] = lut[preds].float().to(idev)
                 pbar.update(end - start)
     finally:
-        model.to(device="cpu", dtype=torch.float32)
+        # Keep cached weights in run_dtype on CPU (~2x less RAM vs fp32).
+        model.to(device="cpu")
         if run_device.type == "cuda":
             comfy.model_management.soft_empty_cache()
 
@@ -238,6 +241,12 @@ class SegFormerClothesFast(io.ComfyNode):
                     optional=True,
                     tooltip="Only segment first N frames; tail frames copy last active mask (0 = all frames)",
                 ),
+                io.Boolean.Input(
+                    "output_native_res",
+                    default=False,
+                    optional=True,
+                    tooltip="Emit masks at infer_size x infer_size instead of input HxW (~2.5x less RAM at 640; MaskPrepFast upsamples per chunk)",
+                ),
             ],
             outputs=[io.Mask.Output(display_name="mask")],
         )
@@ -259,6 +268,7 @@ class SegFormerClothesFast(io.ComfyNode):
         arms: bool = False,
         legs: bool = False,
         active_frames: int = 0,
+        output_native_res: bool = False,
     ) -> io.NodeOutput:
         class_ids = resolve_selected_class_ids(
             model,
@@ -272,18 +282,21 @@ class SegFormerClothesFast(io.ComfyNode):
             arms=arms,
             legs=legs,
         )
+        sz = int(infer_size)
         if not class_ids:
             b, h, w = int(image.shape[0]), int(image.shape[1]), int(image.shape[2])
+            oh, ow = (sz, sz) if output_native_res else (h, w)
             return io.NodeOutput(
-                torch.zeros((b, h, w), dtype=torch.float32, device=comfy.model_management.intermediate_device())
+                torch.zeros((b, oh, ow), dtype=torch.float32, device=comfy.model_management.intermediate_device())
             )
         seg_model = _load_segformer_model(model)
         masks = run_segformer_masks(
             seg_model,
             image,
             class_ids,
-            infer_size=int(infer_size),
+            infer_size=sz,
             batch_size=batch_size,
             active_frames=active_frames,
+            output_native_res=output_native_res,
         )
         return io.NodeOutput(masks)

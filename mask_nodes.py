@@ -229,43 +229,49 @@ def _prep_mask_cuda(
                 pbar.update_absolute(e, total=copy_n)
 
 
-def _apply_temporal_max(src: torch.Tensor, window: int) -> torch.Tensor:
+def _apply_temporal_max(src: torch.Tensor, window: int, *, inplace: bool = False) -> torch.Tensor:
     """Sliding temporal maximum across frames to fill brief mask dropouts."""
     n = int(src.shape[0])
     r = int(window) // 2
     if r <= 0 or n <= 1:
         return src
-    res = src.clone()
-    for offset in range(1, min(r + 1, n)):
-        res[offset:] = torch.maximum(res[offset:], src[:-offset])
-        res[:-offset] = torch.maximum(res[:-offset], src[offset:])
-    return res
+    if not inplace:
+        res = src.clone()
+        for offset in range(1, min(r + 1, n)):
+            res[offset:] = torch.maximum(res[offset:], src[:-offset])
+            res[:-offset] = torch.maximum(res[:-offset], src[offset:])
+        return res
+
+    # Rolling ring buffer of the previous r original frames (avoids full [N, H, W] clone).
+    h, w = int(src.shape[1]), int(src.shape[2])
+    eff_r = min(r, n - 1)
+    hist = torch.empty((eff_r, h, w), dtype=src.dtype, device=src.device)
+    cur = torch.empty((h, w), dtype=src.dtype, device=src.device)
+    for t in range(n):
+        cur.copy_(src[t])
+        dst = src[t]
+        for k in range(1, min(eff_r, t) + 1):
+            torch.maximum(dst, hist[(t - k) % eff_r], out=dst)
+        for k in range(1, min(eff_r, n - 1 - t) + 1):
+            torch.maximum(dst, src[t + k], out=dst)
+        hist[t % eff_r].copy_(cur)
+    return src
 
 
-def _align_mask_chunked(
-    mask: torch.Tensor,
-    copy_n: int,
+def _align_chunk_float(
+    ext: torch.Tensor,
+    idx: torch.Tensor,
     out_h: int,
     out_w: int,
-    device: torch.device | None = None,
+    device: torch.device,
 ) -> torch.Tensor:
-    """Align a 2D/3D/4D mask to [copy_n, out_h, out_w] float32, tail-clamping frame index."""
-    ext = _to_3d_mask(mask)
-    ext_n, ext_h, ext_w = int(ext.shape[0]), int(ext.shape[1]), int(ext.shape[2])
-    target_dev = device if device is not None else torch.device("cpu")
-    out = torch.zeros((copy_n, out_h, out_w), dtype=torch.float32, device=target_dev)
-    if ext_n == 0 or copy_n == 0:
-        return out
-    for s in range(0, copy_n, 16):
-        e = min(s + 16, copy_n)
-        idx = torch.arange(s, e, dtype=torch.long).clamp_(max=ext_n - 1)
-        chunk = ext[idx].to(device=target_dev, dtype=torch.float32)
-        if (ext_h, ext_w) != (out_h, out_w):
-            chunk = F.interpolate(
-                chunk.unsqueeze(1), size=(out_h, out_w), mode="bilinear", align_corners=False
-            ).squeeze(1)
-        out[s:e] = chunk
-    return out
+    ext_h, ext_w = int(ext.shape[1]), int(ext.shape[2])
+    chunk = ext[idx].to(device=device, dtype=torch.float32)
+    if (ext_h, ext_w) != (out_h, out_w):
+        chunk = F.interpolate(
+            chunk.unsqueeze(1), size=(out_h, out_w), mode="bilinear", align_corners=False
+        ).squeeze(1)
+    return chunk
 
 
 def _align_mask_bool(
@@ -277,19 +283,14 @@ def _align_mask_bool(
 ) -> torch.Tensor:
     """Align a mask to [copy_n, out_h, out_w] bool."""
     ext = _to_3d_mask(mask)
-    ext_n, ext_h, ext_w = int(ext.shape[0]), int(ext.shape[1]), int(ext.shape[2])
+    ext_n = int(ext.shape[0])
     out = torch.zeros((copy_n, out_h, out_w), dtype=torch.bool)
     if ext_n == 0 or copy_n == 0:
         return out
     for s in range(0, copy_n, 16):
         e = min(s + 16, copy_n)
         idx = torch.arange(s, e, dtype=torch.long).clamp_(max=ext_n - 1)
-        chunk = ext[idx].to(dtype=torch.float32)
-        if (ext_h, ext_w) != (out_h, out_w):
-            chunk = F.interpolate(
-                chunk.unsqueeze(1), size=(out_h, out_w), mode="bilinear", align_corners=False
-            ).squeeze(1)
-        out[s:e] = chunk > threshold
+        out[s:e] = _align_chunk_float(ext, idx, out_h, out_w, torch.device("cpu")) > threshold
     return out
 
 
@@ -319,15 +320,65 @@ def _dilate_ellipse_frames(buf: torch.Tensor, copy_n: int, radius: int) -> None:
 
 
 def _union_extra_mask(src: torch.Tensor, extra_mask: torch.Tensor, copy_n: int) -> torch.Tensor:
-    """Union extra_mask onto src[:copy_n] via element-wise maximum, resizing if needed."""
+    """Union extra_mask onto src[:copy_n] in 16-frame chunks via element-wise maximum."""
     ext = _to_3d_mask(extra_mask)
-    if int(ext.shape[0]) == 0:
+    ext_n = int(ext.shape[0])
+    if ext_n == 0:
         return src[:copy_n]
     src_h, src_w = int(src.shape[1]), int(src.shape[2])
     out = src[:copy_n].clone()
-    aligned = _align_mask_chunked(extra_mask, copy_n, src_h, src_w, device=out.device)
-    torch.maximum(out, aligned, out=out)
+    for s in range(0, copy_n, 16):
+        e = min(s + 16, copy_n)
+        idx = torch.arange(s, e, dtype=torch.long).clamp_(max=ext_n - 1)
+        chunk = _align_chunk_float(ext, idx, src_h, src_w, out.device)
+        torch.maximum(out[s:e], chunk, out=out[s:e])
     return out
+
+
+def _build_protect_mask(
+    copy_n: int,
+    out_h: int,
+    out_w: int,
+    threshold: float,
+    *,
+    skin_mask: torch.Tensor | None = None,
+    protect_mask: torch.Tensor | None = None,
+    apparel_moved_mask: torch.Tensor | None = None,
+    extra_mask: torch.Tensor | None = None,
+    extra_overrides_skin: bool = False,
+) -> torch.Tensor:
+    """Build combined [copy_n, out_h, out_w] bool protect mask in 16-frame chunks."""
+    prot = torch.zeros((copy_n, out_h, out_w), dtype=torch.bool)
+    cpu = torch.device("cpu")
+    skin_ext = _to_3d_mask(skin_mask) if skin_mask is not None else None
+    prot_ext = _to_3d_mask(protect_mask) if protect_mask is not None else None
+    moved_ext = _to_3d_mask(apparel_moved_mask) if apparel_moved_mask is not None else None
+    extra_ext = _to_3d_mask(extra_mask) if (extra_overrides_skin and extra_mask is not None) else None
+
+    for s in range(0, copy_n, 16):
+        e = min(s + 16, copy_n)
+        p_chunk = prot[s:e]
+        moved_bin = None
+        if moved_ext is not None and int(moved_ext.shape[0]) > 0:
+            idx = torch.arange(s, e, dtype=torch.long).clamp_(max=int(moved_ext.shape[0]) - 1)
+            moved_bin = _align_chunk_float(moved_ext, idx, out_h, out_w, cpu) > threshold
+        if skin_ext is not None and int(skin_ext.shape[0]) > 0:
+            idx = torch.arange(s, e, dtype=torch.long).clamp_(max=int(skin_ext.shape[0]) - 1)
+            skin_bin = _align_chunk_float(skin_ext, idx, out_h, out_w, cpu) > threshold
+            if extra_ext is not None and int(extra_ext.shape[0]) > 0:
+                eidx = torch.arange(s, e, dtype=torch.long).clamp_(max=int(extra_ext.shape[0]) - 1)
+                extra_bin = _align_chunk_float(extra_ext, eidx, out_h, out_w, cpu) > threshold
+                if moved_bin is not None:
+                    skin_bin &= ~(extra_bin & ~moved_bin)
+                else:
+                    skin_bin &= ~extra_bin
+            p_chunk |= skin_bin
+        if moved_bin is not None:
+            p_chunk |= moved_bin
+        if prot_ext is not None and int(prot_ext.shape[0]) > 0:
+            idx = torch.arange(s, e, dtype=torch.long).clamp_(max=int(prot_ext.shape[0]) - 1)
+            p_chunk |= _align_chunk_float(prot_ext, idx, out_h, out_w, cpu) > threshold
+    return prot
 
 
 def prep_mask_single_channel(
@@ -356,6 +407,29 @@ def prep_mask_single_channel(
     out_w = target_width if target_width > 0 else src_w
     out_n = target_frames if target_frames > 0 else src_n
 
+    need_prot = (
+        (skin_mask is not None or protect_mask is not None or apparel_moved_mask is not None)
+        and (subtract_before or subtract_after)
+    )
+
+    # Zero-copy pass-through when node is a pure no-op (e.g. downstream v24 node 9806 on matching res).
+    if (
+        src_n > 0
+        and src.dtype == torch.float32
+        and src.device.type == "cpu"
+        and out_h == src_h
+        and out_w == src_w
+        and out_n == src_n
+        and grow == 0
+        and blur == 0
+        and not invert
+        and temporal_max <= 1
+        and post_subtract_grow <= 0
+        and extra_mask is None
+        and not need_prot
+    ):
+        return src
+
     out = torch.empty((out_n, out_h, out_w), dtype=torch.float32)
     if src_n == 0 or out_n == 0:
         out.zero_()
@@ -364,31 +438,19 @@ def prep_mask_single_channel(
     copy_n = min(src_n, out_n)
     cloned = False
 
-    need_prot = (
-        (skin_mask is not None or protect_mask is not None or apparel_moved_mask is not None)
-        and (subtract_before or subtract_after)
-    )
     prot: torch.Tensor | None = None
     if need_prot:
-        prot = torch.zeros((copy_n, src_h, src_w), dtype=torch.bool)
-        moved_bin = (
-            _align_mask_bool(apparel_moved_mask, copy_n, src_h, src_w, threshold)
-            if apparel_moved_mask is not None
-            else None
+        prot = _build_protect_mask(
+            copy_n,
+            src_h,
+            src_w,
+            threshold,
+            skin_mask=skin_mask,
+            protect_mask=protect_mask,
+            apparel_moved_mask=apparel_moved_mask,
+            extra_mask=extra_mask,
+            extra_overrides_skin=extra_overrides_skin,
         )
-        if skin_mask is not None:
-            skin_bin = _align_mask_bool(skin_mask, copy_n, src_h, src_w, threshold)
-            if extra_overrides_skin and extra_mask is not None:
-                extra_bin = _align_mask_bool(extra_mask, copy_n, src_h, src_w, threshold)
-                if moved_bin is not None:
-                    skin_bin &= ~(extra_bin & ~moved_bin)
-                else:
-                    skin_bin &= ~extra_bin
-            prot |= skin_bin
-        if moved_bin is not None:
-            prot |= moved_bin
-        if protect_mask is not None:
-            prot |= _align_mask_bool(protect_mask, copy_n, src_h, src_w, threshold)
 
     if extra_mask is not None:
         src = _union_extra_mask(src, extra_mask, copy_n)
@@ -396,9 +458,13 @@ def prep_mask_single_channel(
     if prot is not None and subtract_before:
         if not cloned:
             src = src[:copy_n].clone()
+            cloned = True
         src.masked_fill_(prot.to(device=src.device), 0.0)
     if temporal_max > 1 and copy_n > 1:
-        src = _apply_temporal_max(src[:copy_n], temporal_max)
+        if not cloned:
+            src = src[:copy_n].clone()
+            cloned = True
+        src = _apply_temporal_max(src, temporal_max, inplace=True)
     pbar = comfy.utils.ProgressBar(copy_n)
     use_cuda = torch.cuda.is_available() and blur < min(out_h, out_w)
     if use_cuda:

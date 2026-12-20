@@ -109,3 +109,35 @@ def test_sapiens2_default_infer_size_and_apparel_moved_output():
     infer_inp = next(i for i in schema.inputs if i.id == "infer_size")
     assert infer_inp.default == "768x576"
     assert [o.display_name for o in schema.outputs] == ["mask", "skin_mask", "apparel_moved_mask"]
+    assert any(i.id == "output_native_res" and i.default is False for i in schema.inputs)
+
+
+def test_sapiens2_output_native_res():
+    cfg = {
+        "embed_dims": 64,
+        "num_layers": 2,
+        "num_heads": 4,
+        "feedforward_channels": 128,
+        "deconv_out_channels": (32, 16, 8, 8),
+        "conv_out_channels": (8, 8),
+        "num_classes": 29,
+    }
+    model = Sapiens2SegModel(cfg).eval()
+    images = torch.rand((2, 64, 48, 3), dtype=torch.float32)
+    out, skin, moved = run_sapiens2_masks(
+        model,
+        images,
+        class_ids=[1, 13, 23],
+        infer_h=32,
+        infer_w=32,
+        batch_size=2,
+        device=torch.device("cpu"),
+        return_skin_mask=True,
+        apparel_cc_filter=True,
+        return_apparel_moved=True,
+        output_native_res=True,
+    )
+    assert out.shape == (2, 32, 32)
+    assert skin.shape == (2, 32, 32)
+    assert moved.shape == (2, 32, 32)
+    assert float((out * skin).sum()) == 0.0
