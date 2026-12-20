@@ -58,6 +58,28 @@ def test_resolve_selected_class_ids_clothes_and_fashion():
     assert 42 in fashion_ids  # ribbon
     assert 11 not in fashion_ids  # dress disabled
 
+    fashn_ids = resolve_selected_class_ids(
+        "fashn-ai/fashn-human-parser",
+        upper_clothes=True,
+        dress=True,
+        skirt=True,
+        pants=True,
+        belt=True,
+        scarf=True,
+        trim_details=True,
+        arms=False,
+        legs=False,
+    )
+    assert fashn_ids == [3, 4, 5, 6, 7, 10]
+    fashn_limbs = resolve_selected_class_ids(
+        "fashn-ai/fashn-human-parser",
+        upper_clothes=False,
+        dress=False,
+        arms=True,
+        legs=True,
+    )
+    assert fashn_limbs == [12, 14]
+
 
 def test_run_segformer_masks_batching_and_active_frames():
     model = _FakeSegFormerModel(num_labels=47, pred_class_left=1, pred_class_right=0)

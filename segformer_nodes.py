@@ -14,6 +14,7 @@ SEGFORMER_MODELS = [
     "sayeed99/segformer-b3-fashion",
     "sayeed99/segformer_b3_clothes",
     "mattmdjaga/segformer_b2_clothes",
+    "fashn-ai/fashn-human-parser",
 ]
 
 _CLOTHES_MAP: dict[str, tuple[int, ...]] = {
@@ -40,6 +41,21 @@ _FASHION_MAP: dict[str, tuple[int, ...]] = {
     "legs": (),
 }
 
+# fashn-ai/fashn-human-parser: 0=bg, 1=face, 2=hair, 3=top, 4=dress, 5=skirt,
+# 6=pants, 7=belt, 8=bag, 9=hat, 10=scarf, 11=glasses, 12=arms, 13=hands,
+# 14=legs, 15=feet, 16=torso, 17=jewelry
+_FASHN_MAP: dict[str, tuple[int, ...]] = {
+    "upper_clothes": (3,),
+    "skirt": (5,),
+    "pants": (6,),
+    "dress": (4,),
+    "belt": (7,),
+    "scarf": (10,),
+    "trim_details": (),
+    "arms": (12,),
+    "legs": (14,),
+}
+
 _IMAGENET_MEAN = (0.485, 0.456, 0.406)
 _IMAGENET_STD = (0.229, 0.224, 0.225)
 
@@ -60,7 +76,13 @@ def resolve_selected_class_ids(
     legs: bool = False,
 ) -> list[int]:
     """Return sorted semantic class IDs for the chosen SegFormer checkpoint."""
-    cmap = _FASHION_MAP if "fashion" in model_name.lower() else _CLOTHES_MAP
+    low = model_name.lower()
+    if "fashn" in low:
+        cmap = _FASHN_MAP
+    elif "fashion" in low:
+        cmap = _FASHION_MAP
+    else:
+        cmap = _CLOTHES_MAP
     flags = {
         "upper_clothes": upper_clothes,
         "dress": dress,
