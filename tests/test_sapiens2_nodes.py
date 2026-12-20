@@ -141,3 +141,39 @@ def test_sapiens2_output_native_res():
     assert skin.shape == (2, 32, 32)
     assert moved.shape == (2, 32, 32)
     assert float((out * skin).sum()) == 0.0
+
+
+def test_sapiens2_protect_toggles_filter_skin_and_exp1a_anchors():
+    from sapiens2_nodes import _SKIN_PROTECT_IDS, resolve_sapiens2_skin_ids
+
+    all_skin, all_anchors = resolve_sapiens2_skin_ids()
+    assert all_skin == sorted(_SKIN_PROTECT_IDS)
+    assert set(all_anchors.tolist()) == {3, 4, 6, 7, 15, 16, 24, 25, 26, 27, 28}
+
+    no_head_skin, no_head_anchors = resolve_sapiens2_skin_ids(protect_head=False)
+    for cid in (3, 24, 25, 26, 27, 28):
+        assert cid not in no_head_skin
+        assert cid not in no_head_anchors.tolist()
+    assert 4 in no_head_skin and 4 in no_head_anchors.tolist()
+
+    # Floating Apparel(1) touching Face_Neck(3) moves when protect_head=True, stays when False.
+    cls_map = np.zeros((32, 32), dtype=np.uint8)
+    cls_map[4:8, 4:8] = 3
+    cls_map[8:12, 4:8] = 1
+    assert bool(filter_apparel_components(cls_map, touch_px=3, anatomy_anchor_ids=all_anchors)[9, 5]) is True
+    assert bool(filter_apparel_components(cls_map, touch_px=3, anatomy_anchor_ids=no_head_anchors)[9, 5]) is False
+
+    # Empty anchors returns all False immediately.
+    _empty_skin, empty_anchors = resolve_sapiens2_skin_ids(
+        protect_head=False, protect_hair=False, protect_arms=False, protect_hands=False, protect_legs=False, protect_feet=False
+    )
+    assert _empty_skin == [] and empty_anchors.size == 0
+    assert not filter_apparel_components(cls_map, touch_px=3, anatomy_anchor_ids=empty_anchors).any()
+
+    # Verify schema exposes all 6 optional default=True toggles.
+    schema = Sapiens2SegFast.define_schema()
+    inputs = {i.id: i for i in schema.inputs}
+    for name in ("protect_head", "protect_hair", "protect_arms", "protect_hands", "protect_legs", "protect_feet"):
+        assert name in inputs
+        assert inputs[name].default is True
+        assert inputs[name].optional is True

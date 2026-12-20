@@ -44,22 +44,69 @@ _IMAGENET_STD = (0.229, 0.224, 0.225)
 # Disjoint head/hair/arms/hands/legs/feet skin-protection IDs (never includes clothing/apparel).
 _SKIN_PROTECT_IDS = (3, 4, 5, 6, 7, 8, 11, 12, 14, 15, 16, 17, 20, 21, 24, 25, 26, 27, 28)
 
+_SKIN_PROTECT_GROUPS: dict[str, tuple[int, ...]] = {
+    "protect_head": (3, 24, 25, 26, 27, 28),  # Face_Neck, lips, teeth, tongue
+    "protect_hair": (4,),
+    "protect_arms": (7, 11, 16, 20),
+    "protect_hands": (6, 15),
+    "protect_legs": (8, 12, 17, 21),
+    "protect_feet": (5, 14),
+}
+
 # Exp 1a connected-component filter taxonomy (Apparel class 1 only).
 _CLOTHING_ANCHOR_IDS = np.array([13, 23], dtype=np.int32)
 _ANATOMY_ANCHOR_IDS = np.array([3, 4, 6, 7, 15, 16, 24, 25, 26, 27, 28], dtype=np.int32)
+_ANATOMY_ANCHOR_GROUPS: dict[str, tuple[int, ...]] = {
+    "protect_head": (3, 24, 25, 26, 27, 28),
+    "protect_hair": (4,),
+    "protect_arms": (7, 16),  # lower arms (matches original Exp 1a anchors)
+    "protect_hands": (6, 15),
+}
+
+
+def resolve_sapiens2_skin_ids(
+    *,
+    protect_head: bool = True,
+    protect_hair: bool = True,
+    protect_arms: bool = True,
+    protect_hands: bool = True,
+    protect_legs: bool = True,
+    protect_feet: bool = True,
+) -> tuple[list[int], np.ndarray]:
+    """Return (skin_protect_ids, exp1a_anatomy_anchor_ids) from per-region protect toggles."""
+    flags = {
+        "protect_head": protect_head,
+        "protect_hair": protect_hair,
+        "protect_arms": protect_arms,
+        "protect_hands": protect_hands,
+        "protect_legs": protect_legs,
+        "protect_feet": protect_feet,
+    }
+    skin_ids: list[int] = []
+    anchor_ids: list[int] = []
+    for key, enabled in flags.items():
+        if enabled:
+            skin_ids.extend(_SKIN_PROTECT_GROUPS[key])
+            if key in _ANATOMY_ANCHOR_GROUPS:
+                anchor_ids.extend(_ANATOMY_ANCHOR_GROUPS[key])
+    return sorted(set(skin_ids)), np.array(sorted(set(anchor_ids)), dtype=np.int32)
 
 
 def filter_apparel_components(
     cls_map: np.ndarray,
     touch_px: int = 3,
     min_area: int = 4,
+    anatomy_anchor_ids: np.ndarray | None = None,
 ) -> np.ndarray:
-    """Return bool mask of floating Apparel(1) CCs touching head/hair/hands/lower-arms but not clothing."""
+    """Return bool mask of floating Apparel(1) CCs touching enabled anatomy anchors but not clothing."""
+    anchors = _ANATOMY_ANCHOR_IDS if anatomy_anchor_ids is None else anatomy_anchor_ids
+    if anchors.size == 0:
+        return np.zeros(cls_map.shape, dtype=bool)
     apparel = (cls_map == 1).astype(np.uint8)
     if not apparel.any():
         return np.zeros(cls_map.shape, dtype=bool)
     clothing = np.isin(cls_map, _CLOTHING_ANCHOR_IDS).astype(np.uint8)
-    anatomy = np.isin(cls_map, _ANATOMY_ANCHOR_IDS).astype(np.uint8)
+    anatomy = np.isin(cls_map, anchors).astype(np.uint8)
     r = max(1, int(touch_px))
     k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (r * 2 + 1, r * 2 + 1))
     cloth_dil = cv2.dilate(clothing, k) > 0
@@ -340,6 +387,8 @@ def run_sapiens2_masks(
     cc_touch_px: int = 3,
     return_apparel_moved: bool = False,
     output_native_res: bool = False,
+    skin_protect_ids: list[int] | None = None,
+    anatomy_anchor_ids: np.ndarray | None = None,
 ) -> torch.Tensor | tuple[torch.Tensor, ...]:
     b, h, w = int(image.shape[0]), int(image.shape[1]), int(image.shape[2])
     out_h, out_w = (infer_h, infer_w) if output_native_res else (h, w)
@@ -365,12 +414,14 @@ def run_sapiens2_masks(
     lut[torch.tensor(class_ids, dtype=torch.long, device=run_device)] = True
     skin_lut = None
     if return_skin_mask:
-        skin_ids = [i for i in _SKIN_PROTECT_IDS if i not in class_ids]
+        base_skin = _SKIN_PROTECT_IDS if skin_protect_ids is None else skin_protect_ids
+        skin_ids = [i for i in base_skin if i not in class_ids]
         skin_lut = torch.zeros(29, dtype=torch.bool, device=run_device)
         if skin_ids:
             skin_lut[torch.tensor(skin_ids, dtype=torch.long, device=run_device)] = True
 
-    do_cc = bool(apparel_cc_filter) and (1 in class_ids)
+    anchors = _ANATOMY_ANCHOR_IDS if anatomy_anchor_ids is None else anatomy_anchor_ids
+    do_cc = bool(apparel_cc_filter) and (1 in class_ids) and (anchors.size > 0)
     mean = torch.tensor(_IMAGENET_MEAN, device=run_device, dtype=torch.float32).view(1, 3, 1, 1)
     std = torch.tensor(_IMAGENET_STD, device=run_device, dtype=torch.float32).view(1, 3, 1, 1)
 
@@ -401,7 +452,9 @@ def run_sapiens2_masks(
                     )
                     preds_np = preds.to(torch.uint8).cpu().numpy()
                     for bi in range(preds_np.shape[0]):
-                        moved = filter_apparel_components(preds_np[bi], touch_px=eff_touch)
+                        moved = filter_apparel_components(
+                            preds_np[bi], touch_px=eff_touch, anatomy_anchor_ids=anchors
+                        )
                         if moved.any():
                             mt = torch.from_numpy(moved).to(idev)
                             m_chunk[bi].masked_fill_(mt, 0.0)
@@ -486,12 +539,18 @@ class Sapiens2SegFast(io.ComfyNode):
                     optional=True,
                     tooltip="Emit masks at infer_size instead of input HxW (~2.3x less RAM at 768x576; MaskPrepFast upsamples per chunk)",
                 ),
+                io.Boolean.Input("protect_head", default=True, optional=True, tooltip="Include face/neck/lips/teeth/tongue in skin_mask (and Exp 1a anchors)"),
+                io.Boolean.Input("protect_hair", default=True, optional=True, tooltip="Include hair in skin_mask (and Exp 1a anchors)"),
+                io.Boolean.Input("protect_arms", default=True, optional=True, tooltip="Include upper/lower arms in skin_mask (and lower arms in Exp 1a anchors)"),
+                io.Boolean.Input("protect_hands", default=True, optional=True, tooltip="Include hands in skin_mask (and Exp 1a anchors)"),
+                io.Boolean.Input("protect_legs", default=True, optional=True, tooltip="Include upper/lower legs in skin_mask"),
+                io.Boolean.Input("protect_feet", default=True, optional=True, tooltip="Include feet in skin_mask"),
             ],
             outputs=[
                 io.Mask.Output(display_name="mask"),
                 io.Mask.Output(
                     display_name="skin_mask",
-                    tooltip="Head/hair/arms/hands/legs/feet (+ moved Apparel CCs) disjoint from mask",
+                    tooltip="Selected protected regions (+ moved Apparel CCs) disjoint from mask",
                 ),
                 io.Mask.Output(
                     display_name="apparel_moved_mask",
@@ -519,6 +578,12 @@ class Sapiens2SegFast(io.ComfyNode):
         cc_touch_px: int = 3,
         active_frames: int = 0,
         output_native_res: bool = False,
+        protect_head: bool = True,
+        protect_hair: bool = True,
+        protect_arms: bool = True,
+        protect_hands: bool = True,
+        protect_legs: bool = True,
+        protect_feet: bool = True,
     ) -> io.NodeOutput:
         class_ids = resolve_sapiens2_class_ids(
             upper_clothing=upper_clothing,
@@ -529,6 +594,14 @@ class Sapiens2SegFast(io.ComfyNode):
             hands=hands,
             legs=legs,
             feet_shoes=feet_shoes,
+        )
+        skin_protect_ids, anchor_ids = resolve_sapiens2_skin_ids(
+            protect_head=protect_head,
+            protect_hair=protect_hair,
+            protect_arms=protect_arms,
+            protect_hands=protect_hands,
+            protect_legs=protect_legs,
+            protect_feet=protect_feet,
         )
         ih, iw = (int(x) for x in infer_size.split("x"))
         if not class_ids:
@@ -550,5 +623,7 @@ class Sapiens2SegFast(io.ComfyNode):
             cc_touch_px=cc_touch_px,
             return_apparel_moved=True,
             output_native_res=output_native_res,
+            skin_protect_ids=skin_protect_ids,
+            anatomy_anchor_ids=anchor_ids,
         )
         return io.NodeOutput(masks, skin_masks, moved_masks)
