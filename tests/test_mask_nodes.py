@@ -387,6 +387,28 @@ def test_prep_mask_subtract_twice_and_post_grow():
     assert out_post[0, 24, 25].item() == 1.0
     assert out_post[0, 24, 30].item() == 0.0
 
+    # post_subtract_grow=3 + post_subtract_blur=2 -> feathers edge beyond hard dilate
+    out_post_blur = prep_mask_single_channel(
+        cloth,
+        grow=8,
+        blur=0,
+        skin_mask=skin,
+        subtract_before=True,
+        subtract_after=True,
+        post_subtract_grow=3,
+        post_subtract_blur=2,
+    )
+    assert 0.0 < out_post_blur[0, 24, 27].item() < 1.0
+
+    # post_subtract_blur only (grow=0) must still run (not zero-copy no-op)
+    src_hard = torch.zeros((2, 32, 32), dtype=torch.float32)
+    src_hard[:, 12:20, 12:20] = 1.0
+    out_blur_only = prep_mask_single_channel(
+        src_hard, grow=0, blur=0, post_subtract_grow=0, post_subtract_blur=2
+    )
+    assert out_blur_only is not src_hard
+    assert 0.0 < out_blur_only[0, 16, 11].item() < 1.0
+
 
 def test_prep_mask_extra_overrides_skin_respects_moved_and_protect():
     cloth = torch.zeros((1, 32, 32), dtype=torch.float32)
@@ -457,6 +479,7 @@ def test_prep_mask_noop_passthrough_zero_copy():
         invert=False,
         temporal_max=0,
         post_subtract_grow=0,
+        post_subtract_blur=0,
     )
     assert out is src
 

@@ -360,19 +360,24 @@ def _align_chunk_float(
     return chunk
 
 
-def _dilate_ellipse_frames(buf: torch.Tensor, copy_n: int, radius: int) -> None:
-    """In-place elliptical grayscale dilation + [0, 1] clamp across buf[:copy_n]."""
+def _post_dilate_blur_frames(buf: torch.Tensor, copy_n: int, radius: int, blur: int = 0) -> None:
+    """In-place elliptical grayscale dilation + optional Gaussian blur across buf[:copy_n]."""
     r = int(radius)
-    if r <= 0 or copy_n <= 0:
+    b = int(blur)
+    if (r <= 0 and b <= 0) or copy_n <= 0:
         return
-    k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (r * 2 + 1, r * 2 + 1))
+    k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (r * 2 + 1, r * 2 + 1)) if r > 0 else None
+    blur_k = b * 2 + 1 if b > 0 else 0
 
     def _one(i: int) -> None:
         arr = np.ascontiguousarray(buf[i].detach().cpu().float().numpy(), dtype=np.float32)
-        dil = np.clip(cv2.dilate(arr, k), 0.0, 1.0)
+        if k is not None:
+            arr = np.clip(cv2.dilate(arr, k), 0.0, 1.0)
+        if blur_k > 0:
+            arr = cv2.GaussianBlur(arr, (blur_k, blur_k), 0)
         # Worker threads do not inherit the caller's torch.inference_mode() TLS state.
         with torch.inference_mode():
-            buf[i].copy_(torch.from_numpy(dil))
+            buf[i].copy_(torch.from_numpy(np.ascontiguousarray(arr)))
 
     if copy_n <= 1:
         _one(0)
@@ -449,8 +454,9 @@ def prep_mask_single_channel(
     subtract_before: bool = True,
     subtract_after: bool = True,
     post_subtract_grow: int = 0,
+    post_subtract_blur: int = 0,
 ) -> torch.Tensor:
-    """Resize, union, protect-subtract (before/after), temporal-max, morph, blur, post-grow, and tail-pad."""
+    """Resize, union, protect-subtract (before/after), temporal-max, morph, blur, post-grow/blur, and tail-pad."""
     src = _to_3d_mask(mask_or_image)
     src_n, src_h, src_w = int(src.shape[0]), int(src.shape[1]), int(src.shape[2])
     out_h = target_height if target_height > 0 else src_h
@@ -475,6 +481,7 @@ def prep_mask_single_channel(
         and not invert
         and temporal_max <= 1
         and post_subtract_grow <= 0
+        and post_subtract_blur <= 0
         and extra_mask is None
         and not need_prot
     ):
@@ -542,8 +549,8 @@ def prep_mask_single_channel(
                 )
                 out[s:e].masked_fill_(p_up, 0.0)
 
-    if post_subtract_grow > 0:
-        _dilate_ellipse_frames(out, copy_n, post_subtract_grow)
+    if post_subtract_grow > 0 or post_subtract_blur > 0:
+        _post_dilate_blur_frames(out, copy_n, post_subtract_grow, post_subtract_blur)
 
     if out_n > src_n and src_n > 0:
         out[src_n:out_n] = out[src_n - 1]
@@ -744,7 +751,9 @@ class MaskPrepFast(io.ComfyNode):
                 io.Boolean.Input("subtract_after", default=True, optional=True,
                                  tooltip="Pass 2: re-subtract protected pixels after grow/blur"),
                 io.Int.Input("post_subtract_grow", default=0, min=0, max=64, optional=True,
-                             tooltip="Elliptical dilate radius (px) after Pass 2 subtraction (recommended 5 for zero-prompt pipeline; 0=off)"),
+                             tooltip="Elliptical dilate radius (px) after Pass 2 subtraction (0=off)"),
+                io.Int.Input("post_subtract_blur", default=0, min=0, max=64, optional=True,
+                             tooltip="Gaussian blur radius (px) after post_subtract_grow (0=off)"),
             ],
             outputs=[io.Mask.Output(display_name="mask")],
         )
@@ -769,6 +778,7 @@ class MaskPrepFast(io.ComfyNode):
         subtract_before: bool = True,
         subtract_after: bool = True,
         post_subtract_grow: int = 0,
+        post_subtract_blur: int = 0,
     ) -> io.NodeOutput:
         return io.NodeOutput(
             prep_mask_single_channel(
@@ -789,6 +799,7 @@ class MaskPrepFast(io.ComfyNode):
                 subtract_before=subtract_before,
                 subtract_after=subtract_after,
                 post_subtract_grow=post_subtract_grow,
+                post_subtract_blur=post_subtract_blur,
             )
         )
 
