@@ -650,3 +650,37 @@ def test_fast_ref_cancels_before_vae_load(monkeypatch):
     assert vae.encode_calls == []
     assert clip.quant_layer._full_precision_mm is True
     assert clip.quant_layer.comfy_force_cast_weights is True
+
+
+def test_fast_process_tokens_chunks_vit_blocks(monkeypatch):
+    seen_equal_blocks = []
+
+    def _fake_process_video_block(frames):
+        return torch.ones((4, 8), dtype=torch.float32), torch.tensor([[1, 2, 2]], dtype=torch.long)
+
+    def _fake_vision_forward(visual, x, grid_thw, equal_blocks, use_prefetch=False, progress_fn=None):
+        seen_equal_blocks.append(equal_blocks)
+        merged = torch.arange(equal_blocks * 4, dtype=x.dtype).view(equal_blocks * 4, 1).expand(-1, 8).clone()
+        return merged, []
+
+    monkeypatch.setattr(minimax_fast_ref, "_fast_process_video_block", _fake_process_video_block)
+    monkeypatch.setattr(minimax_fast_ref, "_fast_vision_forward", _fake_vision_forward)
+
+    class _FakeVisual:
+        def fast_pos_embed_interpolate(self, grid):
+            return grid
+
+    class _FakeEmbed(nn.Module):
+        def forward(self, ids, out_dtype=None):
+            return torch.zeros((ids.shape[0], ids.shape[1], 8), dtype=out_dtype or torch.float32)
+
+    class _FakeSDClip:
+        special_tokens = {"pad": 0, "end": 1}
+        transformer = SimpleNamespace(visual=_FakeVisual(), get_input_embeddings=lambda: _FakeEmbed())
+
+    tokens = [[{"type": "image", "minimax_video_block": True, "data": None} for _ in range(18)]]
+    fn = minimax_fast_ref._make_fast_process_tokens(torch.float32, False, {"vit": 0.0, "vit_pct": 0})
+    embeds, _masks, _nums, info = fn(_FakeSDClip(), tokens, torch.device("cpu"))
+    assert seen_equal_blocks == [8, 8, 2]
+    assert len(info) == 18
+    assert embeds.shape == (1, 18 * 4, 8)

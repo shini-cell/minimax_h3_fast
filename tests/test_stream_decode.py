@@ -716,3 +716,62 @@ def test_match_color_unmasked_fixes_drift_without_tinting_masked_garment():
     full_mask = torch.ones_like(mask)
     safe = match_color_unmasked(gen, src, full_mask, strength=1.0)
     assert torch.equal(safe, gen)
+
+
+def test_stream_decode_source_video_path_and_skip_when_mask_none(
+    sample_mp4: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    import stream_decode as sd
+
+    decoded_rgb = (0.85, 0.15, 0.15)
+    vae, _ = _make_fake_sol_vae(decoded_rgb, block_frames=(6,))
+    z_vid = torch.zeros((1, 24, 2, 4, 4), dtype=torch.float32)  # 64x64, 6 frames
+
+    # With mask=None, FfmpegFrameReader must never be spawned.
+    spawned = []
+    real_reader = sd.FfmpegFrameReader
+
+    def _spy_reader(*args, **kwargs):
+        r = real_reader(*args, **kwargs)
+        spawned.append(r)
+        return r
+
+    monkeypatch.setattr(sd, "FfmpegFrameReader", _spy_reader)
+    out_bypass = tmp_path / "bypass_path.mp4"
+    stream_decode_composite_save(
+        vae=vae,
+        samples={"samples": z_vid},
+        out_path=str(out_bypass),
+        fps=24.0,
+        codec="h264-8bit",
+        crf=12,
+        mask=None,
+        source_video_path=str(sample_mp4),
+        save_metadata=False,
+    )
+    assert spawned == []
+
+    # With mask set, source_video_path streams from disk and composites cleanly.
+    mask = torch.zeros((6, 64, 64), dtype=torch.float32)
+    mask[:, :, :32] = 1.0  # left = decoded red, right = sample_mp4
+    out_comp = tmp_path / "comp_path.mp4"
+    _, written = stream_decode_composite_save(
+        vae=vae,
+        samples={"samples": z_vid},
+        out_path=str(out_comp),
+        fps=24.0,
+        codec="h264-8bit",
+        crf=12,
+        orig_frames=6,
+        mask=mask,
+        source_video_path=str(sample_mp4),
+        color_match=True,
+        color_match_strength=1.0,
+        save_metadata=False,
+    )
+    assert written == 6
+    assert len(spawned) == 1
+    assert probe_video(str(out_comp))["nb_frames"] == 6
+    frames = _decode_mp4_rgb24(str(out_comp), 64, 64)
+    left_mean = frames[:, 8:56, 4:24, :].mean(axis=(0, 1, 2))
+    assert left_mean[0] > 0.5 and left_mean[0] > left_mean[2]

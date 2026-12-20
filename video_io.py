@@ -17,6 +17,7 @@ try:
     from ._ffmpeg import (
         bt709_input_args,
         bt709_output_vf_args,
+        build_decode_video_cmd,
         check_interrupted,
         compute_target_size,
         expand_filename_prefix,
@@ -24,6 +25,7 @@ try:
         mux_audio_and_metadata,
         pad_17k5,
         probe_video,
+        read_exact_into,
         run_cancellable_subprocess,
         video_encoder_args,
         wait_process_cancellable,
@@ -33,6 +35,7 @@ except ImportError:
     from _ffmpeg import (
         bt709_input_args,
         bt709_output_vf_args,
+        build_decode_video_cmd,
         check_interrupted,
         compute_target_size,
         expand_filename_prefix,
@@ -40,6 +43,7 @@ except ImportError:
         mux_audio_and_metadata,
         pad_17k5,
         probe_video,
+        read_exact_into,
         run_cancellable_subprocess,
         video_encoder_args,
         wait_process_cancellable,
@@ -51,19 +55,6 @@ _VIDEO_EXTENSIONS = {".mp4", ".mov", ".mkv", ".webm", ".avi", ".m4v", ".gif"}
 # Per-node (last_fingerprint_key, epoch) so toggling & reverting params (e.g. cap 0 -> 50 -> 0)
 # invalidates stale ComfyUI RAMPressureCache entries without breaking caching on unchanged runs.
 _LOAD_VIDEO_FAST_EPOCHS: dict[str, tuple[tuple, int]] = {}
-
-
-def _read_exact(stream, size: int) -> bytes:
-    chunk = stream.read(size)
-    if not chunk or len(chunk) == size:
-        return chunk
-    buf = bytearray(chunk)
-    while len(buf) < size:
-        more = stream.read(size - len(buf))
-        if not more:
-            break
-        buf.extend(more)
-    return bytes(buf)
 
 
 def _estimate_frame_count(
@@ -154,18 +145,21 @@ def load_video_frames_padded(
     frame_bytes = th * tw * (1 if as_mask else 3)
     buf = torch.empty((est_pad, *frame_shape), dtype=torch.float32)
 
-    vf_parts: list[str] = []
-    if force_rate and force_rate > 0:
-        vf_parts.append(f"fps={force_rate}")
-    if skip_first_frames > 0:
-        vf_parts.append(f"trim=start_frame={skip_first_frames},setpts=PTS-STARTPTS")
-    vf_parts.append(f"scale={tw}:{th}:flags=bicubic")
-
     pix_fmt = "gray" if as_mask else "rgb24"
-    cmd = [find_ffmpeg(), "-v", "error", "-i", str(video_path), "-vf", ",".join(vf_parts)]
-    if frame_load_cap > 0:
-        cmd.extend(["-frames:v", str(frame_load_cap)])
-    cmd.extend(["-f", "rawvideo", "-pix_fmt", pix_fmt, "pipe:1"])
+    cmd = build_decode_video_cmd(
+        video_path,
+        tw,
+        th,
+        force_rate=force_rate,
+        skip_first_frames=skip_first_frames,
+        frame_load_cap=frame_load_cap,
+        pix_fmt=pix_fmt,
+    )
+
+    raw_buf = bytearray(frame_bytes)
+    mv = memoryview(raw_buf)
+    u8_view = np.frombuffer(raw_buf, dtype=np.uint8).reshape(frame_shape)
+    frame_t = torch.from_numpy(u8_view)
 
     overflow: list[torch.Tensor] = []
     actual = 0
@@ -175,18 +169,16 @@ def load_video_frames_padded(
         assert proc.stdout is not None and proc.stderr is not None
         while True:
             check_interrupted()
-            raw = _read_exact(proc.stdout, frame_bytes)
-            if not raw:
+            got = read_exact_into(proc.stdout, mv)
+            if got == 0:
                 break
-            if len(raw) != frame_bytes:
-                truncated_len = len(raw)
+            if got != frame_bytes:
+                truncated_len = got
                 break
-            arr = np.frombuffer(bytearray(raw), dtype=np.uint8).reshape(frame_shape)
-            frame_u8 = torch.from_numpy(arr)
             if actual < est_pad:
-                buf[actual].copy_(frame_u8).div_(255.0)
+                buf[actual].copy_(frame_t).div_(255.0)
             else:
-                overflow.append(frame_u8)
+                overflow.append(frame_t.clone())
             actual += 1
             pbar.update_absolute(actual, total=max(est_frames, actual))
         proc.stdout.close()
@@ -202,6 +194,8 @@ def load_video_frames_padded(
             proc.stderr.close()
         proc.wait()
         raise
+    finally:
+        mv.release()
 
     if returncode != 0:
         raise RuntimeError(
@@ -216,13 +210,18 @@ def load_video_frames_padded(
         pbar.update_absolute(actual, total=actual)
 
     padded_frames = pad_17k5(actual) if pad_to_17k5 else actual
-    if overflow or padded_frames != est_pad:
+    if overflow or padded_frames > est_pad:
         out = torch.empty((padded_frames, *frame_shape), dtype=torch.float32)
         keep = min(actual, est_pad)
         out[:keep].copy_(buf[:keep])
         for i, ov in enumerate(overflow):
             out[est_pad + i].copy_(ov).div_(255.0)
         del buf, overflow
+    elif padded_frames < est_pad:
+        # Shrink unshared buffer storage in-place (avoids 2x RAM spike on over-estimated duration).
+        buf.untyped_storage().resize_(padded_frames * frame_bytes * 4)
+        out = buf[:padded_frames]
+        del overflow
     else:
         out = buf
         del overflow
@@ -553,12 +552,12 @@ def save_video_fast(
             if save_metadata and first_frame_u8 is None and (prompt or extra_pnginfo):
                 first_frame_u8 = (chunk[0] * 255.0).round().to(torch.uint8).cpu().numpy()
             if codec == "h265-10bit":
-                arr = (chunk * 65535.0).round().to(torch.uint16).cpu().numpy().astype("<u2", copy=False)
+                arr = chunk.mul_(65535.0).round_().to(torch.uint16).cpu().numpy().astype("<u2", copy=False)
             else:
-                arr = (chunk * 255.0).round().to(torch.uint8).cpu().numpy()
+                arr = chunk.mul_(255.0).round_().to(torch.uint8).cpu().numpy()
             try:
                 assert proc.stdin is not None
-                proc.stdin.write(np.ascontiguousarray(arr).tobytes())
+                proc.stdin.write(memoryview(np.ascontiguousarray(arr)))
             except BrokenPipeError:
                 broken_pipe = True
                 break

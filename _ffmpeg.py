@@ -13,6 +13,7 @@ from datetime import datetime
 from typing import Any
 
 import numpy as np
+import torch
 from PIL import Image
 from PIL.PngImagePlugin import PngInfo
 
@@ -542,3 +543,137 @@ def video_encoder_args(
             "fast",
         ]
     raise ValueError(f"Unsupported codec: {codec!r}")
+
+
+def build_decode_video_cmd(
+    video_path: str,
+    width: int,
+    height: int,
+    *,
+    force_rate: float = 0.0,
+    skip_first_frames: int = 0,
+    frame_load_cap: int = 0,
+    pix_fmt: str = "rgb24",
+) -> list[str]:
+    """Build ffmpeg rawvideo decode command matching LoadVideoFast's exact filterchain."""
+    vf_parts: list[str] = []
+    if force_rate and force_rate > 0:
+        vf_parts.append(f"fps={force_rate}")
+    if skip_first_frames and skip_first_frames > 0:
+        vf_parts.append(f"trim=start_frame={int(skip_first_frames)},setpts=PTS-STARTPTS")
+    vf_parts.append(f"scale={int(width)}:{int(height)}:flags=bicubic")
+    cmd = [find_ffmpeg(), "-v", "error", "-i", str(video_path), "-vf", ",".join(vf_parts)]
+    if frame_load_cap and frame_load_cap > 0:
+        cmd.extend(["-frames:v", str(int(frame_load_cap))])
+    cmd.extend(["-f", "rawvideo", "-pix_fmt", pix_fmt, "pipe:1"])
+    return cmd
+
+
+def read_exact_into(stream: Any, mv: memoryview) -> int:
+    """Read up to len(mv) bytes from stream into mv, returning total bytes read."""
+    got = 0
+    total = len(mv)
+    while got < total:
+        n = stream.readinto(mv[got:])
+        if not n:
+            break
+        got += n
+    return got
+
+
+class FfmpegFrameReader:
+    """Streaming ffmpeg RGB frame reader with reusable read buffer and tail-frame padding."""
+
+    def __init__(
+        self,
+        video_path: str,
+        width: int,
+        height: int,
+        *,
+        fps: float = 0.0,
+        skip_first_frames: int = 0,
+        frame_load_cap: int = 0,
+    ) -> None:
+        self.video_path = str(video_path)
+        self.width = int(width)
+        self.height = int(height)
+        self._frame_bytes = self.height * self.width * 3
+        self._raw_buf = bytearray(self._frame_bytes)
+        self._mv = memoryview(self._raw_buf)
+        self._u8_view = np.frombuffer(self._raw_buf, dtype=np.uint8).reshape(self.height, self.width, 3)
+        self._last_frame: torch.Tensor | None = None
+        self._eof = False
+        self._eof_checked = False
+        self._closed = False
+        self._stderr_file = tempfile.TemporaryFile()
+        cmd = build_decode_video_cmd(
+            self.video_path,
+            self.width,
+            self.height,
+            force_rate=fps,
+            skip_first_frames=skip_first_frames,
+            frame_load_cap=frame_load_cap,
+            pix_fmt="rgb24",
+        )
+        self._proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=self._stderr_file)
+
+    def read_chunk(self, count: int) -> torch.Tensor:
+        """Read exactly `count` float32 RGB frames [count, H, W, 3] in [0, 1], padding last frame at EOF."""
+        out = torch.empty((count, self.height, self.width, 3), dtype=torch.float32)
+        filled = 0
+        assert self._proc.stdout is not None
+        while filled < count and not self._eof:
+            check_interrupted()
+            got = read_exact_into(self._proc.stdout, self._mv)
+            if got == 0:
+                self._eof = True
+                break
+            if got != self._frame_bytes:
+                raise RuntimeError(f"ffmpeg emitted truncated frame ({got} != {self._frame_bytes} bytes)")
+            out[filled].copy_(torch.from_numpy(self._u8_view)).div_(255.0)
+            filled += 1
+        if filled > 0:
+            self._last_frame = out[filled - 1].clone()
+        elif self._last_frame is None:
+            raise ValueError(f"No video frames decoded from {self.video_path}")
+        if filled < count:
+            assert self._last_frame is not None
+            out[filled:] = self._last_frame
+        if self._eof:
+            self._check_eof_status()
+        return out
+
+    def _check_eof_status(self) -> None:
+        if self._eof_checked:
+            return
+        self._eof_checked = True
+        if self._proc.stdout is not None and not self._proc.stdout.closed:
+            self._proc.stdout.close()
+        rc = self._proc.wait()
+        if rc != 0:
+            self._stderr_file.seek(0)
+            err = self._stderr_file.read().decode(errors="replace").strip()
+            raise RuntimeError(f"ffmpeg stream decode failed ({rc}): {err}")
+
+    def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        try:
+            if self._proc.stdout is not None and not self._proc.stdout.closed:
+                try:
+                    self._proc.stdout.close()
+                except OSError:
+                    pass
+            if self._proc.poll() is None:
+                self._proc.kill()
+                self._proc.wait()
+        finally:
+            self._mv.release()
+            self._stderr_file.close()
+
+    def __enter__(self) -> FfmpegFrameReader:
+        return self
+
+    def __exit__(self, *exc_info: object) -> None:
+        self.close()

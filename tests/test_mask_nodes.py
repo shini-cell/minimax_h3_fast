@@ -493,3 +493,91 @@ def test_prep_mask_chunked_union_and_protect_crosses_chunk_boundary():
         assert out[fi, 6, 2].item() == 0.0
         assert out[fi, 2, 6].item() == 0.0
         assert out[fi, 6, 6].item() == 1.0
+
+
+def test_prep_mask_chunked_tmax_matches_ref_and_avoids_full_clone(monkeypatch: pytest.MonkeyPatch):
+    from mask_nodes import _apply_temporal_max
+
+    torch.manual_seed(11)
+    n = 72  # exceeds max CUDA chunk (64) and CPU chunk (16)
+    src = (torch.rand((n, 16, 20), dtype=torch.float32) > 0.85).float()
+    extra = (torch.rand((n, 16, 20), dtype=torch.float32) > 0.90).float()
+    skin = (torch.rand((n, 16, 20), dtype=torch.float32) > 0.88).float()
+
+    ref = torch.maximum(src, extra)
+    ref.masked_fill_(skin > 0.5, 0.0)
+    ref = _apply_temporal_max(ref, 5, inplace=False)
+    ref_out = prep_mask_single_channel(ref, target_width=40, target_height=32, grow=0, blur=0, temporal_max=0)
+    p_up = (
+        torch.nn.functional.interpolate(
+            (skin > 0.5).float().unsqueeze(1), size=(32, 40), mode="bilinear", align_corners=False
+        ).squeeze(1)
+        > 0.5
+    )
+    ref_out.masked_fill_(p_up, 0.0)
+
+    clone_sizes: list[tuple[int, ...]] = []
+    real_clone = torch.Tensor.clone
+
+    def _spy_clone(self, *args, **kwargs):
+        clone_sizes.append(tuple(self.shape))
+        return real_clone(self, *args, **kwargs)
+
+    monkeypatch.setattr(torch.Tensor, "clone", _spy_clone)
+    got = prep_mask_single_channel(
+        src,
+        target_width=40,
+        target_height=32,
+        grow=0,
+        blur=0,
+        extra_mask=extra,
+        skin_mask=skin,
+        temporal_max=5,
+        subtract_before=True,
+        subtract_after=True,
+    )
+    assert torch.equal(got, ref_out)
+    assert not any(s[0] == n for s in clone_sizes if len(s) == 3), f"Unexpected full clone: {clone_sizes}"
+
+    # Verify CPU 16-frame chunk path too.
+    clone_sizes.clear()
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    got_cpu = prep_mask_single_channel(
+        src,
+        target_width=40,
+        target_height=32,
+        grow=0,
+        blur=0,
+        extra_mask=extra,
+        skin_mask=skin,
+        temporal_max=5,
+        subtract_before=True,
+        subtract_after=True,
+    )
+    assert torch.equal(got_cpu, ref_out)
+    assert not any(s[0] > 20 for s in clone_sizes if len(s) == 3), f"Unexpected large CPU clone: {clone_sizes}"
+
+
+def test_render_mask_preview_source_video_path_and_no_input_mutation(sample_mp4: Path, tmp_path: Path):
+    msk = torch.zeros((8, 48, 64), dtype=torch.float32)
+    msk[:, 12:36, 16:48] = 0.5
+    msk_before = msk.clone()
+
+    p_raw = tmp_path / "raw_nomut.mp4"
+    render_mask_preview_video(msk, str(p_raw), 24.0, video=None, save_metadata=False)
+    assert torch.equal(msk, msk_before)
+
+    p_path = tmp_path / "overlay_from_path.mp4"
+    res = MaskVideoPreviewFast.execute(
+        mask=msk,
+        fps=24.0,
+        filename_prefix="path_prev",
+        save_output=True,
+        active_frames=8,
+        save_metadata=False,
+        source_video_path=str(sample_mp4),
+        skip_first_frames=0,
+    )
+    probed = probe_video(res[0])
+    assert (probed["width"], probed["height"]) == (64, 48)
+    assert probed["nb_frames"] == 8

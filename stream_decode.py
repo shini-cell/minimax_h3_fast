@@ -19,6 +19,7 @@ from comfy_api.latest import io, ui
 
 if __package__:
     from ._ffmpeg import (
+        FfmpegFrameReader,
         bt709_input_args,
         bt709_output_vf_args,
         check_interrupted,
@@ -31,6 +32,7 @@ if __package__:
     )
 else:
     from _ffmpeg import (
+        FfmpegFrameReader,
         bt709_input_args,
         bt709_output_vf_args,
         check_interrupted,
@@ -366,13 +368,16 @@ def stream_decode_composite_save(
     use_gpu_codec: bool = True,
     decode_tiling: str = "default",
     decode_fp16_accum: bool = True,
+    source_video_path: str | None = None,
+    skip_first_frames: int = 0,
 ) -> tuple[str, int]:
-    """Stream VAE decode blocks, optionally composite over source_video, and encode/mux MP4."""
+    """Stream VAE decode blocks, optionally composite over source_video/source_video_path, and encode/mux MP4."""
     if codec not in ("h265-10bit", "h264-8bit"):
         raise ValueError(f"Unsupported codec: {codec!r}")
     _validate_decode_tiling(decode_tiling)
 
     latent = _unwrap_video_latent(samples)
+    use_src_path = bool(source_video_path and str(source_video_path).strip())
 
     if mask is not None:
         if mask.ndim == 4:
@@ -382,7 +387,7 @@ def stream_decode_composite_save(
         elif mask.ndim != 3:
             raise ValueError(f"Expected 2D, 3D, or 4D mask tensor, got {mask.ndim}D")
 
-    if source_video is not None:
+    if not use_src_path and source_video is not None:
         if source_video.ndim == 3:
             source_video = source_video.unsqueeze(0)
         elif source_video.ndim != 4:
@@ -396,10 +401,12 @@ def stream_decode_composite_save(
     pbar = comfy.utils.ProgressBar(est_frames)
 
     proc: subprocess.Popen[bytes] | None = None
+    src_reader: FfmpegFrameReader | None = None
     stderr_file = tempfile.TemporaryFile()
     written = 0
     first_frame_u8: np.ndarray | None = None
     broken_pipe = False
+    sub_chunk = 4
 
     try:
         with torch.no_grad():
@@ -415,30 +422,17 @@ def stream_decode_composite_save(
                     continue
 
                 n_blk, h, w = int(block.shape[0]), int(block.shape[1]), int(block.shape[2])
-                f0, f1 = written, written + n_blk
+                do_composite = mask is not None and (use_src_path or source_video is not None)
 
-                if mask is not None and source_video is not None:
-                    src = _slice_pad_frames(source_video, f0, f1, n_blk)[..., :3].to(
-                        device=block.device, dtype=torch.float32
+                if do_composite and use_src_path and src_reader is None:
+                    src_reader = FfmpegFrameReader(
+                        str(source_video_path),
+                        w,
+                        h,
+                        fps=fps,
+                        skip_first_frames=skip_first_frames,
+                        frame_load_cap=orig_frames if orig_frames > 0 else 0,
                     )
-                    if src.shape[-1] == 1:
-                        src = src.expand(-1, -1, -1, 3)
-                    m = _slice_pad_frames(mask, f0, f1, n_blk).to(device=block.device, dtype=torch.float32)
-
-                    if (int(src.shape[1]), int(src.shape[2])) != (h, w):
-                        src = F.interpolate(
-                            src.movedim(-1, 1), size=(h, w), mode="bilinear", align_corners=False
-                        ).movedim(1, -1)
-                    if (int(m.shape[1]), int(m.shape[2])) != (h, w):
-                        m = F.interpolate(
-                            m.unsqueeze(1), size=(h, w), mode="bilinear", align_corners=False
-                        ).squeeze(1)
-
-                    m_clamped = m.clamp(0.0, 1.0)
-                    blk_f = block.float()
-                    if color_match and color_match_strength > 0.0:
-                        blk_f = match_color_unmasked(blk_f, src, m_clamped, strength=color_match_strength)
-                    block = src + m_clamped.unsqueeze(-1) * (blk_f - src)
 
                 if proc is None:
                     pix_fmt, codec_args = video_encoder_args(codec, crf, w, h, use_gpu=use_gpu_codec)
@@ -454,23 +448,62 @@ def stream_decode_composite_save(
                     ]
                     proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stderr=stderr_file)
 
-                clamped = block.clamp(0.0, 1.0)
-                if save_metadata and first_frame_u8 is None:
-                    first_frame_u8 = (clamped[0] * 255.0).round().to(torch.uint8).cpu().numpy()
+                # Sub-chunk 4 frames at a time to bound color_match/composite VRAM and CPU staging peak.
+                for s in range(0, n_blk, sub_chunk):
+                    check_interrupted()
+                    e = min(s + sub_chunk, n_blk)
+                    cnt = e - s
+                    f0, f1 = written + s, written + e
+                    blk_sub = block[s:e]
 
-                if codec == "h265-10bit":
-                    arr = (clamped * 65535.0).round().to(torch.uint16).cpu().numpy().astype("<u2", copy=False)
-                else:
-                    arr = (clamped * 255.0).round().to(torch.uint8).cpu().numpy()
-                raw_bytes = np.ascontiguousarray(arr).tobytes()
+                    if do_composite:
+                        assert mask is not None
+                        if src_reader is not None:
+                            src = src_reader.read_chunk(cnt).to(device=blk_sub.device, dtype=torch.float32)
+                        else:
+                            assert source_video is not None
+                            src = _slice_pad_frames(source_video, f0, f1, cnt)[..., :3].to(
+                                device=blk_sub.device, dtype=torch.float32
+                            )
+                            if src.shape[-1] == 1:
+                                src = src.expand(-1, -1, -1, 3)
+                            if (int(src.shape[1]), int(src.shape[2])) != (h, w):
+                                src = F.interpolate(
+                                    src.movedim(-1, 1), size=(h, w), mode="bilinear", align_corners=False
+                                ).movedim(1, -1)
 
-                try:
-                    assert proc.stdin is not None
-                    proc.stdin.write(raw_bytes)
-                except BrokenPipeError:
-                    broken_pipe = True
+                        m = _slice_pad_frames(mask, f0, f1, cnt).to(device=blk_sub.device, dtype=torch.float32)
+                        if (int(m.shape[1]), int(m.shape[2])) != (h, w):
+                            m = F.interpolate(
+                                m.unsqueeze(1), size=(h, w), mode="bilinear", align_corners=False
+                            ).squeeze(1)
+
+                        m_clamped = m.clamp_(0.0, 1.0)
+                        blk_f = blk_sub.float()
+                        if color_match and color_match_strength > 0.0:
+                            blk_f = match_color_unmasked(blk_f, src, m_clamped, strength=color_match_strength)
+                        blk_sub = src + m_clamped.unsqueeze(-1) * (blk_f - src)
+
+                    clamped = blk_sub.clamp(0.0, 1.0)
+                    if save_metadata and first_frame_u8 is None:
+                        first_frame_u8 = (clamped[0] * 255.0).round().to(torch.uint8).cpu().numpy()
+
+                    if codec == "h265-10bit":
+                        arr = np.ascontiguousarray(
+                            clamped.mul_(65535.0).round_().to(torch.uint16).cpu().numpy().astype("<u2", copy=False)
+                        )
+                    else:
+                        arr = np.ascontiguousarray(clamped.mul_(255.0).round_().to(torch.uint8).cpu().numpy())
+
+                    try:
+                        assert proc.stdin is not None
+                        proc.stdin.write(memoryview(arr))
+                    except BrokenPipeError:
+                        broken_pipe = True
+                        break
+
+                if broken_pipe:
                     break
-
                 written += n_blk
                 pbar.update_absolute(written, total=max(est_frames, written))
 
@@ -500,6 +533,8 @@ def stream_decode_composite_save(
         pbar.update_absolute(written, total=written)
         return str(out_path), written
     finally:
+        if src_reader is not None:
+            src_reader.close()
         if proc is not None and proc.poll() is None:
             if proc.stdin is not None and not proc.stdin.closed:
                 try:
@@ -570,6 +605,20 @@ class MiniMaxH3StreamDecodeSave(io.ComfyNode):
                     optional=True,
                     tooltip="Enable fp16 matmul accumulation during VAE decode only (restored after); off leaves global flag unchanged",
                 ),
+                io.String.Input(
+                    "source_video_path",
+                    force_input=True,
+                    optional=True,
+                    tooltip="Stream source frames from disk via ffmpeg during compositing instead of pinning LoadVideoFast.images in RAM",
+                ),
+                io.Int.Input(
+                    "skip_first_frames",
+                    default=0,
+                    min=0,
+                    max=100000,
+                    optional=True,
+                    tooltip="Matches LoadVideoFast skip_first_frames when streaming from source_video_path",
+                ),
             ],
             hidden=[io.Hidden.prompt, io.Hidden.extra_pnginfo],
             outputs=[io.String.Output(display_name="video_path")],
@@ -595,6 +644,8 @@ class MiniMaxH3StreamDecodeSave(io.ComfyNode):
         use_gpu_codec: bool = True,
         decode_tiling: str = "default",
         decode_fp16_accum: bool = True,
+        source_video_path: str | None = None,
+        skip_first_frames: int = 0,
     ) -> io.NodeOutput:
         latent = _unwrap_video_latent(samples)
         upscale = getattr(vae, "upscale_ratio", 16)
@@ -640,5 +691,7 @@ class MiniMaxH3StreamDecodeSave(io.ComfyNode):
             use_gpu_codec=use_gpu_codec,
             decode_tiling=decode_tiling,
             decode_fp16_accum=decode_fp16_accum,
+            source_video_path=source_video_path,
+            skip_first_frames=skip_first_frames,
         )
         return io.NodeOutput(out_path, ui=ui.PreviewVideo([ui.SavedResult(file, subfolder, folder_type)]))

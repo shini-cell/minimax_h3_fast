@@ -18,6 +18,7 @@ from comfy_api.latest import io, ui
 
 if __package__:
     from ._ffmpeg import (
+        FfmpegFrameReader,
         bt709_input_args,
         bt709_output_vf_args,
         check_interrupted,
@@ -30,6 +31,7 @@ if __package__:
     )
 else:
     from _ffmpeg import (
+        FfmpegFrameReader,
         bt709_input_args,
         bt709_output_vf_args,
         check_interrupted,
@@ -110,6 +112,66 @@ def _prep_frame_cpu(
         out_dst.copy_(torch.from_numpy(np.ascontiguousarray(f)))
 
 
+def _slice_pre_chunk(
+    src: torch.Tensor,
+    s: int,
+    e: int,
+    src_h: int,
+    src_w: int,
+    extra_ext: torch.Tensor | None,
+    prot: torch.Tensor | None,
+    subtract_before: bool,
+    device: torch.device,
+) -> torch.Tensor:
+    """Read src[s:e] on `device` with fused optional extra_mask union and Pass 1 protect subtract."""
+    has_extra = extra_ext is not None and int(extra_ext.shape[0]) > 0
+    has_sub = prot is not None and subtract_before
+    chunk = src[s:e].to(device=device, dtype=torch.float32)
+    if (has_extra or has_sub) and chunk.data_ptr() == src[s:e].data_ptr():
+        chunk = chunk.clone()
+    if has_extra:
+        assert extra_ext is not None
+        idx = torch.arange(s, e, dtype=torch.long).clamp_(max=int(extra_ext.shape[0]) - 1)
+        torch.maximum(chunk, _align_chunk_float(extra_ext, idx, src_h, src_w, device), out=chunk)
+    if has_sub:
+        assert prot is not None
+        chunk.masked_fill_(prot[s:e].to(device=device), 0.0)
+    return chunk
+
+
+def _read_pre_chunk_with_tmax(
+    src: torch.Tensor,
+    s: int,
+    e: int,
+    copy_n: int,
+    src_h: int,
+    src_w: int,
+    extra_ext: torch.Tensor | None,
+    prot: torch.Tensor | None,
+    subtract_before: bool,
+    tmax_r: int,
+    device: torch.device,
+) -> torch.Tensor:
+    """Read src[s:e] with fused union/subtract and optional sliding temporal max (no full clone)."""
+    if tmax_r <= 0 or copy_n <= 1:
+        return _slice_pre_chunk(src, s, e, src_h, src_w, extra_ext, prot, subtract_before, device)
+    ws = max(0, s - tmax_r)
+    we = min(copy_n, e + tmax_r)
+    win = _slice_pre_chunk(src, ws, we, src_h, src_w, extra_ext, prot, subtract_before, device)
+    chunk_len = e - s
+    res = win[s - ws : e - ws].clone()
+    for d in range(-tmax_r, tmax_r + 1):
+        if d == 0:
+            continue
+        dst_s = max(0, ws - s - d)
+        dst_e = min(chunk_len, we - s - d)
+        if dst_s < dst_e:
+            src_s = (s - ws) + dst_s + d
+            src_e = (s - ws) + dst_e + d
+            torch.maximum(res[dst_s:dst_e], win[src_s:src_e], out=res[dst_s:dst_e])
+    return res
+
+
 def _prep_mask_cpu(
     src: torch.Tensor,
     out: torch.Tensor,
@@ -123,41 +185,58 @@ def _prep_mask_cpu(
     blur: int,
     invert: bool,
     pbar: comfy.utils.ProgressBar | None = None,
+    *,
+    extra_ext: torch.Tensor | None = None,
+    prot: torch.Tensor | None = None,
+    subtract_before: bool = False,
+    tmax_r: int = 0,
 ) -> None:
     check_interrupted()
+    cpu = torch.device("cpu")
     if copy_n <= 1:
-        _prep_frame_cpu(src[0], src_h, src_w, out_h, out_w, threshold, grow, blur, invert, out[0])
+        chunk = _read_pre_chunk_with_tmax(
+            src, 0, 1, copy_n, src_h, src_w, extra_ext, prot, subtract_before, tmax_r, cpu
+        )
+        _prep_frame_cpu(chunk[0], src_h, src_w, out_h, out_w, threshold, grow, blur, invert, out[0])
         if pbar is not None:
             pbar.update_absolute(1, total=1)
         return
     workers = min(8, os.cpu_count() or 1, copy_n)
+    done = 0
     with ThreadPoolExecutor(max_workers=workers) as pool:
-        futures = [
-            pool.submit(
-                _prep_frame_cpu,
-                src[i],
-                src_h,
-                src_w,
-                out_h,
-                out_w,
-                threshold,
-                grow,
-                blur,
-                invert,
-                out[i],
+        for s in range(0, copy_n, 16):
+            check_interrupted()
+            e = min(s + 16, copy_n)
+            chunk = _read_pre_chunk_with_tmax(
+                src, s, e, copy_n, src_h, src_w, extra_ext, prot, subtract_before, tmax_r, cpu
             )
-            for i in range(copy_n)
-        ]
-        try:
-            for done, fut in enumerate(as_completed(futures), 1):
-                fut.result()
-                check_interrupted()
-                if pbar is not None:
-                    pbar.update_absolute(done, total=copy_n)
-        except BaseException:
-            for f in futures:
-                f.cancel()
-            raise
+            futures = [
+                pool.submit(
+                    _prep_frame_cpu,
+                    chunk[i],
+                    src_h,
+                    src_w,
+                    out_h,
+                    out_w,
+                    threshold,
+                    grow,
+                    blur,
+                    invert,
+                    out[s + i],
+                )
+                for i in range(e - s)
+            ]
+            try:
+                for fut in as_completed(futures):
+                    fut.result()
+                    done += 1
+                    check_interrupted()
+                    if pbar is not None:
+                        pbar.update_absolute(done, total=copy_n)
+            except BaseException:
+                for f in futures:
+                    f.cancel()
+                raise
 
 
 def _prep_mask_cuda(
@@ -173,6 +252,11 @@ def _prep_mask_cuda(
     blur: int,
     invert: bool,
     pbar: comfy.utils.ProgressBar | None = None,
+    *,
+    extra_ext: torch.Tensor | None = None,
+    prot: torch.Tensor | None = None,
+    subtract_before: bool = False,
+    tmax_r: int = 0,
 ) -> None:
     device = torch.device("cuda")
     frame_px = max(1, out_h * out_w)
@@ -190,7 +274,9 @@ def _prep_mask_cuda(
             check_interrupted()
             e = min(s + chunk, copy_n)
             m = e - s
-            t = src[s:e].to(device=device, dtype=torch.float32).unsqueeze(0)
+            t = _read_pre_chunk_with_tmax(
+                src, s, e, copy_n, src_h, src_w, extra_ext, prot, subtract_before, tmax_r, device
+            ).unsqueeze(0)
             if (src_h, src_w) != (out_h, out_w):
                 t = F.interpolate(t, size=(out_h, out_w), mode="bilinear", align_corners=False)
             b = t > threshold
@@ -274,26 +360,6 @@ def _align_chunk_float(
     return chunk
 
 
-def _align_mask_bool(
-    mask: torch.Tensor,
-    copy_n: int,
-    out_h: int,
-    out_w: int,
-    threshold: float,
-) -> torch.Tensor:
-    """Align a mask to [copy_n, out_h, out_w] bool."""
-    ext = _to_3d_mask(mask)
-    ext_n = int(ext.shape[0])
-    out = torch.zeros((copy_n, out_h, out_w), dtype=torch.bool)
-    if ext_n == 0 or copy_n == 0:
-        return out
-    for s in range(0, copy_n, 16):
-        e = min(s + 16, copy_n)
-        idx = torch.arange(s, e, dtype=torch.long).clamp_(max=ext_n - 1)
-        out[s:e] = _align_chunk_float(ext, idx, out_h, out_w, torch.device("cpu")) > threshold
-    return out
-
-
 def _dilate_ellipse_frames(buf: torch.Tensor, copy_n: int, radius: int) -> None:
     """In-place elliptical grayscale dilation + [0, 1] clamp across buf[:copy_n]."""
     r = int(radius)
@@ -317,22 +383,6 @@ def _dilate_ellipse_frames(buf: torch.Tensor, copy_n: int, radius: int) -> None:
         for fut in as_completed(futures):
             fut.result()
             check_interrupted()
-
-
-def _union_extra_mask(src: torch.Tensor, extra_mask: torch.Tensor, copy_n: int) -> torch.Tensor:
-    """Union extra_mask onto src[:copy_n] in 16-frame chunks via element-wise maximum."""
-    ext = _to_3d_mask(extra_mask)
-    ext_n = int(ext.shape[0])
-    if ext_n == 0:
-        return src[:copy_n]
-    src_h, src_w = int(src.shape[1]), int(src.shape[2])
-    out = src[:copy_n].clone()
-    for s in range(0, copy_n, 16):
-        e = min(s + 16, copy_n)
-        idx = torch.arange(s, e, dtype=torch.long).clamp_(max=ext_n - 1)
-        chunk = _align_chunk_float(ext, idx, src_h, src_w, out.device)
-        torch.maximum(out[s:e], chunk, out=out[s:e])
-    return out
 
 
 def _build_protect_mask(
@@ -436,7 +486,8 @@ def prep_mask_single_channel(
         return out
 
     copy_n = min(src_n, out_n)
-    cloned = False
+    extra_ext = _to_3d_mask(extra_mask) if extra_mask is not None else None
+    tmax_r = int(temporal_max) // 2 if temporal_max > 1 and copy_n > 1 else 0
 
     prot: torch.Tensor | None = None
     if need_prot:
@@ -452,41 +503,44 @@ def prep_mask_single_channel(
             extra_overrides_skin=extra_overrides_skin,
         )
 
-    if extra_mask is not None:
-        src = _union_extra_mask(src, extra_mask, copy_n)
-        cloned = True
-    if prot is not None and subtract_before:
-        if not cloned:
-            src = src[:copy_n].clone()
-            cloned = True
-        src.masked_fill_(prot.to(device=src.device), 0.0)
-    if temporal_max > 1 and copy_n > 1:
-        if not cloned:
-            src = src[:copy_n].clone()
-            cloned = True
-        src = _apply_temporal_max(src, temporal_max, inplace=True)
     pbar = comfy.utils.ProgressBar(copy_n)
+    pre_kw = {
+        "extra_ext": extra_ext,
+        "prot": prot,
+        "subtract_before": bool(subtract_before),
+        "tmax_r": tmax_r,
+    }
     use_cuda = torch.cuda.is_available() and blur < min(out_h, out_w)
     if use_cuda:
         try:
             _prep_mask_cuda(
-                src, out, copy_n, src_h, src_w, out_h, out_w, threshold, grow, blur, invert, pbar=pbar
+                src, out, copy_n, src_h, src_w, out_h, out_w, threshold, grow, blur, invert, pbar=pbar, **pre_kw
             )
         except RuntimeError as exc:
             if "out of memory" not in str(exc).lower():
                 raise
             torch.cuda.empty_cache()
             _prep_mask_cpu(
-                src, out, copy_n, src_h, src_w, out_h, out_w, threshold, grow, blur, invert, pbar=pbar
+                src, out, copy_n, src_h, src_w, out_h, out_w, threshold, grow, blur, invert, pbar=pbar, **pre_kw
             )
     else:
         _prep_mask_cpu(
-            src, out, copy_n, src_h, src_w, out_h, out_w, threshold, grow, blur, invert, pbar=pbar
+            src, out, copy_n, src_h, src_w, out_h, out_w, threshold, grow, blur, invert, pbar=pbar, **pre_kw
         )
 
     if prot is not None and subtract_after:
-        prot_out = prot if (src_h, src_w) == (out_h, out_w) else _align_mask_bool(prot, copy_n, out_h, out_w, 0.5)
-        out[:copy_n].masked_fill_(prot_out, 0.0)
+        for s in range(0, copy_n, 16):
+            e = min(s + 16, copy_n)
+            if (src_h, src_w) == (out_h, out_w):
+                out[s:e].masked_fill_(prot[s:e], 0.0)
+            else:
+                p_up = (
+                    F.interpolate(
+                        prot[s:e].float().unsqueeze(1), size=(out_h, out_w), mode="bilinear", align_corners=False
+                    ).squeeze(1)
+                    > 0.5
+                )
+                out[s:e].masked_fill_(p_up, 0.0)
 
     if post_subtract_grow > 0:
         _dilate_ellipse_frames(out, copy_n, post_subtract_grow)
@@ -509,12 +563,17 @@ def render_mask_preview_video(
     extra_pnginfo: dict | None = None,
     save_metadata: bool = True,
     use_gpu_codec: bool = True,
+    source_video_path: str | None = None,
+    skip_first_frames: int = 0,
 ) -> str:
-    """Stream mask overlay (with video) or raw B&W mask (without video) to an H.264 MP4."""
+    """Stream mask overlay (with video or source_video_path) or raw B&W mask to an H.264 MP4."""
     mask3 = _to_3d_mask(mask)
     n = min(int(mask3.shape[0]), active_frames) if active_frames > 0 else int(mask3.shape[0])
+    use_path = bool(source_video_path and str(source_video_path).strip())
 
-    if video is not None:
+    if use_path:
+        w, h = int(mask3.shape[2]), int(mask3.shape[1])
+    elif video is not None:
         video = _normalize_video(video)
         n = min(n, int(video.shape[0]))
         w, h = int(video.shape[2]), int(video.shape[1])
@@ -524,6 +583,7 @@ def render_mask_preview_video(
     if n <= 0:
         raise ValueError("render_mask_preview_video requires at least 1 frame")
 
+    has_overlay = use_path or video is not None
     chunk_size = max(1, int(chunk_size))
     parent = os.path.dirname(os.path.abspath(out_path))
     if parent:
@@ -534,7 +594,7 @@ def render_mask_preview_video(
         if save_metadata and (prompt or extra_pnginfo)
         else None
     )
-    pix_fmt = "rgb24" if video is not None else "gray"
+    pix_fmt = "rgb24" if has_overlay else "gray"
     _, enc_args = video_encoder_args("h264-8bit", crf, w, h, use_gpu=use_gpu_codec)
     cmd = [
         find_ffmpeg(),
@@ -554,12 +614,24 @@ def render_mask_preview_video(
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     color_t = (
         torch.tensor(_parse_rgb_color(color), dtype=torch.float32, device=device).view(1, 1, 1, 3)
-        if video is not None
+        if has_overlay
         else None
     )
 
     pbar = comfy.utils.ProgressBar(n)
     check_interrupted()
+    src_reader = (
+        FfmpegFrameReader(
+            str(source_video_path),
+            w,
+            h,
+            fps=fps,
+            skip_first_frames=skip_first_frames,
+            frame_load_cap=n,
+        )
+        if use_path
+        else None
+    )
     stderr_file = tempfile.TemporaryFile()
     proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stderr=stderr_file)
     broken_pipe = False
@@ -569,22 +641,27 @@ def render_mask_preview_video(
             for start in range(0, n, chunk_size):
                 check_interrupted()
                 end = min(start + chunk_size, n)
-                if video is not None:
-                    vid_c = video[start:end, :, :, :3].to(device=device, dtype=torch.float32)
-                    if vid_c.shape[-1] == 1:
-                        vid_c = vid_c.expand(-1, -1, -1, 3)
+                if has_overlay:
+                    if src_reader is not None:
+                        vid_c = src_reader.read_chunk(end - start).to(device=device, dtype=torch.float32)
+                    else:
+                        assert video is not None
+                        vid_c = video[start:end, :, :, :3].to(device=device, dtype=torch.float32)
+                        if vid_c.shape[-1] == 1:
+                            vid_c = vid_c.expand(-1, -1, -1, 3)
                     m_c = mask3[start:end].to(device=device, dtype=torch.float32)
                     if (int(m_c.shape[1]), int(m_c.shape[2])) != (h, w):
                         m_c = F.interpolate(
                             m_c.unsqueeze(1), size=(h, w), mode="bilinear", align_corners=False
                         ).squeeze(1)
-                    alpha = m_c.clamp(0.0, 1.0).unsqueeze(-1)
+                    alpha = m_c.clamp_(0.0, 1.0).unsqueeze(-1)
                     chunk_t = vid_c * (1.0 - alpha) + color_t * alpha
                 else:
                     chunk_t = mask3[start:end].float()
-                u8_arr = (
-                    (chunk_t.clamp(0.0, 1.0) * 255.0)
-                    .round()
+                u8_arr = np.ascontiguousarray(
+                    chunk_t.clamp(0.0, 1.0)
+                    .mul_(255.0)
+                    .round_()
                     .to(torch.uint8)
                     .cpu()
                     .contiguous()
@@ -592,10 +669,9 @@ def render_mask_preview_video(
                 )
                 if save_metadata and first_frame_u8 is None and (prompt or extra_pnginfo):
                     first_frame_u8 = u8_arr[0].copy()
-                raw_bytes = u8_arr.tobytes()
                 try:
                     assert proc.stdin is not None
-                    proc.stdin.write(raw_bytes)
+                    proc.stdin.write(memoryview(u8_arr))
                 except BrokenPipeError:
                     broken_pipe = True
                     break
@@ -625,6 +701,8 @@ def render_mask_preview_video(
             os.unlink(out_path)
         raise
     finally:
+        if src_reader is not None:
+            src_reader.close()
         stderr_file.close()
         if meta_path is not None and os.path.exists(meta_path):
             os.unlink(meta_path)
@@ -737,6 +815,10 @@ class MaskVideoPreviewFast(io.ComfyNode):
                 io.Boolean.Input("save_metadata", default=True, optional=True),
                 io.Boolean.Input("use_gpu_codec", default=True, optional=True,
                                  tooltip="Use NVIDIA NVENC (h264_nvenc) when available; auto-falls back to libx264"),
+                io.String.Input("source_video_path", force_input=True, optional=True,
+                                tooltip="Stream overlay frames from disk via ffmpeg instead of pinning LoadVideoFast.images in RAM"),
+                io.Int.Input("skip_first_frames", default=0, min=0, max=100000, optional=True,
+                             tooltip="Matches LoadVideoFast skip_first_frames when streaming from source_video_path"),
             ],
             hidden=[io.Hidden.prompt, io.Hidden.extra_pnginfo],
             outputs=[io.String.Output(display_name="video_path")],
@@ -755,9 +837,14 @@ class MaskVideoPreviewFast(io.ComfyNode):
         active_frames: int = 0,
         save_metadata: bool = True,
         use_gpu_codec: bool = True,
+        source_video_path: str | None = None,
+        skip_first_frames: int = 0,
     ) -> io.NodeOutput:
         mask3 = _to_3d_mask(mask)
-        if video is not None:
+        use_path = bool(source_video_path and str(source_video_path).strip())
+        if use_path:
+            w, h = int(mask3.shape[2]), int(mask3.shape[1])
+        elif video is not None:
             video = _normalize_video(video)
             w, h = int(video.shape[2]), int(video.shape[1])
         else:
@@ -788,5 +875,7 @@ class MaskVideoPreviewFast(io.ComfyNode):
             extra_pnginfo=extra_pnginfo,
             save_metadata=save_metadata,
             use_gpu_codec=use_gpu_codec,
+            source_video_path=source_video_path,
+            skip_first_frames=skip_first_frames,
         )
         return io.NodeOutput(out_path, ui=ui.PreviewVideo([ui.SavedResult(file, subfolder, folder_type)]))

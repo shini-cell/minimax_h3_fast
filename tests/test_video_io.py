@@ -150,7 +150,16 @@ def test_load_video_vfr_extra_frames_no_overflow(sample_mp4: Path, monkeypatch: 
         info["duration"] = real_probe["duration"] * 3.0
         return info
 
+    alloc_shapes: list[tuple[int, ...]] = []
+    real_empty = torch.empty
+
+    def _spy_empty(size, *args, **kwargs):
+        if isinstance(size, (tuple, list)) and len(size) == 4:
+            alloc_shapes.append(tuple(size))
+        return real_empty(size, *args, **kwargs)
+
     monkeypatch.setattr(video_io, "probe_video", _over_duration_probe)
+    monkeypatch.setattr(video_io.torch, "empty", _spy_empty)
     trimmed, orig2, pad2, w2, h2, _, _ = load_video_frames_padded(
         str(sample_mp4),
         megapixels=0.02,
@@ -162,6 +171,7 @@ def test_load_video_vfr_extra_frames_no_overflow(sample_mp4: Path, monkeypatch: 
     assert orig2 == orig_frames and pad2 == padded_frames
     assert trimmed.shape == (pad2, h2, w2, 3)
     assert trimmed.untyped_storage().nbytes() == trimmed.numel() * 4
+    assert len(alloc_shapes) == 1
 
 
 def test_load_video_skip_and_cap(sample_mp4: Path, monkeypatch: pytest.MonkeyPatch):

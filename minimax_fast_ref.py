@@ -52,6 +52,8 @@ from comfy.text_encoders.qwen_vl import smart_resize
 
 logger = logging.getLogger("MiniMaxH3FastRef")
 
+_MAX_VIT_BLOCKS = 8
+
 
 def _cuda_sync(device=None):
     if torch.cuda.is_available() and (device is None or torch.device(device).type == "cuda"):
@@ -263,7 +265,9 @@ def _make_fast_process_tokens(target_dtype, use_prefetch, stats):
                             shape_groups.setdefault(key, []).append((pos_i, flatten, grid))
                         else:
                             ungrouped_imgs += 1
-                vit_calls = len(shape_groups) + ungrouped_imgs
+                vit_calls = (
+                    sum(math.ceil(len(g) / _MAX_VIT_BLOCKS) for g in shape_groups.values()) + ungrouped_imgs
+                )
 
                 def _vit_progress(step, total):
                     if vit_calls <= 0 or vit_pct <= 0:
@@ -272,20 +276,22 @@ def _make_fast_process_tokens(target_dtype, use_prefetch, stats):
                     _progress_tick(stats, vit_pct * frac)
 
                 for (_, gh, gw), group in shape_groups.items():
-                    _check_interrupted()
-                    n_blocks = len(group)
-                    cat_flatten = torch.cat([g[1] for g in group], dim=0).to(device=device, dtype=target_dtype)
-                    cat_grid = torch.cat([g[2] for g in group], dim=0)
-                    merged, deepstack = _fast_vision_forward(
-                        visual, cat_flatten, cat_grid, equal_blocks=n_blocks, use_prefetch=use_prefetch,
-                        progress_fn=_vit_progress if vit_pct > 0 else None,
-                    )
-                    vit_done += 1
-                    merged_chunks = merged.chunk(n_blocks, dim=0)
-                    ds_chunks = [ds.chunk(n_blocks, dim=0) for ds in deepstack] if deepstack else []
-                    for idx_in_group, (pos_i, _, single_grid) in enumerate(group):
-                        ds_i = [c[idx_in_group] for c in ds_chunks]
-                        precomputed[pos_i] = (merged_chunks[idx_in_group], {"grid": single_grid, "deepstack": ds_i})
+                    for g_start in range(0, len(group), _MAX_VIT_BLOCKS):
+                        _check_interrupted()
+                        sub = group[g_start : g_start + _MAX_VIT_BLOCKS]
+                        n_blocks = len(sub)
+                        cat_flatten = torch.cat([g[1] for g in sub], dim=0).to(device=device, dtype=target_dtype)
+                        cat_grid = torch.cat([g[2] for g in sub], dim=0)
+                        merged, deepstack = _fast_vision_forward(
+                            visual, cat_flatten, cat_grid, equal_blocks=n_blocks, use_prefetch=use_prefetch,
+                            progress_fn=_vit_progress if vit_pct > 0 else None,
+                        )
+                        vit_done += 1
+                        merged_chunks = merged.chunk(n_blocks, dim=0)
+                        ds_chunks = [ds.chunk(n_blocks, dim=0) for ds in deepstack] if deepstack else []
+                        for idx_in_group, (pos_i, _, single_grid) in enumerate(sub):
+                            ds_i = [c[idx_in_group] for c in ds_chunks]
+                            precomputed[pos_i] = (merged_chunks[idx_in_group], {"grid": single_grid, "deepstack": ds_i})
 
             # Assemble tokens_embed in a single torch.cat (bit-exact indices with stock SDClipModel).
             embed_parts = []
