@@ -44,7 +44,7 @@ def test_sapiens2_tiny_forward_and_batching():
     }
     model = Sapiens2SegModel(cfg).eval()
     images = torch.rand((3, 32, 32, 3), dtype=torch.float32)
-    out = run_sapiens2_masks(
+    out, skin = run_sapiens2_masks(
         model,
         images,
         class_ids=[1, 13, 23],
@@ -53,9 +53,13 @@ def test_sapiens2_tiny_forward_and_batching():
         batch_size=2,
         active_frames=2,
         device=torch.device("cpu"),
+        return_skin_mask=True,
     )
     assert out.shape == (3, 32, 32)
+    assert skin.shape == (3, 32, 32)
+    assert float((out * skin).sum()) == 0.0  # strictly disjoint: never overlaps clothing
     assert torch.equal(out[2], out[1])
+    assert torch.equal(skin[2], skin[1])
 
 
 def test_sapiens2_node_schema_and_empty_selection():

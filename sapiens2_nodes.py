@@ -39,6 +39,9 @@ _SAPIENS2_ARCH = {
 _IMAGENET_MEAN = (0.485, 0.456, 0.406)
 _IMAGENET_STD = (0.229, 0.224, 0.225)
 
+# Disjoint head/hair/arms/hands/legs/feet skin-protection IDs (never includes clothing/apparel).
+_SKIN_PROTECT_IDS = (3, 4, 5, 6, 7, 8, 11, 12, 14, 15, 16, 17, 20, 21, 24, 25, 26, 27, 28)
+
 _MODEL_CACHE: tuple[str, nn.Module] | None = None
 
 
@@ -300,13 +303,15 @@ def run_sapiens2_masks(
     batch_size: int = 4,
     active_frames: int = 0,
     device: torch.device | None = None,
-) -> torch.Tensor:
+    return_skin_mask: bool = False,
+) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
     b, h, w = int(image.shape[0]), int(image.shape[1]), int(image.shape[2])
     idev = comfy.model_management.intermediate_device()
     eff_b = b if not active_frames or active_frames <= 0 else min(active_frames, b)
     out = torch.zeros((b, h, w), dtype=torch.float32, device=idev)
+    skin_out = torch.zeros((b, h, w), dtype=torch.float32, device=idev) if return_skin_mask else None
     if eff_b == 0 or not class_ids:
-        return out
+        return (out, skin_out) if return_skin_mask else out
 
     run_device = device if device is not None else comfy.model_management.get_torch_device()
     if run_device.type == "cuda":
@@ -318,6 +323,12 @@ def run_sapiens2_masks(
 
     lut = torch.zeros(29, dtype=torch.bool, device=run_device)
     lut[torch.tensor(class_ids, dtype=torch.long, device=run_device)] = True
+    skin_lut = None
+    if return_skin_mask:
+        skin_ids = [i for i in _SKIN_PROTECT_IDS if i not in class_ids]
+        skin_lut = torch.zeros(29, dtype=torch.bool, device=run_device)
+        if skin_ids:
+            skin_lut[torch.tensor(skin_ids, dtype=torch.long, device=run_device)] = True
 
     mean = torch.tensor(_IMAGENET_MEAN, device=run_device, dtype=torch.float32).view(1, 3, 1, 1)
     std = torch.tensor(_IMAGENET_STD, device=run_device, dtype=torch.float32).view(1, 3, 1, 1)
@@ -340,6 +351,8 @@ def run_sapiens2_masks(
                 preds = logits.argmax(dim=1)
                 del logits
                 out[start:end] = lut[preds].float().to(idev)
+                if skin_out is not None and skin_lut is not None:
+                    skin_out[start:end] = skin_lut[preds].float().to(idev)
                 pbar.update(end - start)
     finally:
         model.to(device="cpu", dtype=torch.float32)
@@ -348,7 +361,9 @@ def run_sapiens2_masks(
 
     if 0 < eff_b < b:
         out[eff_b:] = out[eff_b - 1]
-    return out
+        if skin_out is not None:
+            skin_out[eff_b:] = skin_out[eff_b - 1]
+    return (out, skin_out) if return_skin_mask else out
 
 
 class Sapiens2SegFast(io.ComfyNode):
@@ -388,7 +403,13 @@ class Sapiens2SegFast(io.ComfyNode):
                     tooltip="Only segment first N frames; tail frames copy last active mask (0 = all frames)",
                 ),
             ],
-            outputs=[io.Mask.Output(display_name="mask")],
+            outputs=[
+                io.Mask.Output(display_name="mask"),
+                io.Mask.Output(
+                    display_name="skin_mask",
+                    tooltip="Head/hair/arms/hands/legs/feet pixels disjoint from mask (safe to subtract after MaskPrepFast grow/blur)",
+                ),
+            ],
         )
 
     @classmethod
@@ -420,12 +441,11 @@ class Sapiens2SegFast(io.ComfyNode):
         )
         if not class_ids:
             b, h, w = int(image.shape[0]), int(image.shape[1]), int(image.shape[2])
-            return io.NodeOutput(
-                torch.zeros((b, h, w), dtype=torch.float32, device=comfy.model_management.intermediate_device())
-            )
+            z = torch.zeros((b, h, w), dtype=torch.float32, device=comfy.model_management.intermediate_device())
+            return io.NodeOutput(z, z.clone())
         ih, iw = (int(x) for x in infer_size.split("x"))
         seg_model = _load_sapiens2_model(model)
-        masks = run_sapiens2_masks(
+        masks, skin_masks = run_sapiens2_masks(
             seg_model,
             image,
             class_ids,
@@ -433,5 +453,6 @@ class Sapiens2SegFast(io.ComfyNode):
             infer_w=iw,
             batch_size=batch_size,
             active_frames=active_frames,
+            return_skin_mask=True,
         )
-        return io.NodeOutput(masks)
+        return io.NodeOutput(masks, skin_masks)
