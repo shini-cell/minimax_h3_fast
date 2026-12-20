@@ -241,23 +241,89 @@ def _apply_temporal_max(src: torch.Tensor, window: int) -> torch.Tensor:
     return res
 
 
-def _union_extra_mask(src: torch.Tensor, extra_mask: torch.Tensor, copy_n: int) -> torch.Tensor:
-    """Union extra_mask onto src[:copy_n] via element-wise maximum, resizing if needed."""
-    ext = _to_3d_mask(extra_mask)
+def _align_mask_chunked(
+    mask: torch.Tensor,
+    copy_n: int,
+    out_h: int,
+    out_w: int,
+    device: torch.device | None = None,
+) -> torch.Tensor:
+    """Align a 2D/3D/4D mask to [copy_n, out_h, out_w] float32, tail-clamping frame index."""
+    ext = _to_3d_mask(mask)
     ext_n, ext_h, ext_w = int(ext.shape[0]), int(ext.shape[1]), int(ext.shape[2])
-    if ext_n == 0:
-        return src[:copy_n]
-    src_h, src_w = int(src.shape[1]), int(src.shape[2])
-    out = src[:copy_n].clone()
+    target_dev = device if device is not None else torch.device("cpu")
+    out = torch.zeros((copy_n, out_h, out_w), dtype=torch.float32, device=target_dev)
+    if ext_n == 0 or copy_n == 0:
+        return out
     for s in range(0, copy_n, 16):
         e = min(s + 16, copy_n)
         idx = torch.arange(s, e, dtype=torch.long).clamp_(max=ext_n - 1)
-        chunk = ext[idx].to(device=out.device, dtype=torch.float32)
-        if (ext_h, ext_w) != (src_h, src_w):
+        chunk = ext[idx].to(device=target_dev, dtype=torch.float32)
+        if (ext_h, ext_w) != (out_h, out_w):
             chunk = F.interpolate(
-                chunk.unsqueeze(1), size=(src_h, src_w), mode="bilinear", align_corners=False
+                chunk.unsqueeze(1), size=(out_h, out_w), mode="bilinear", align_corners=False
             ).squeeze(1)
-        out[s:e] = torch.maximum(out[s:e], chunk)
+        out[s:e] = chunk
+    return out
+
+
+def _align_mask_bool(
+    mask: torch.Tensor,
+    copy_n: int,
+    out_h: int,
+    out_w: int,
+    threshold: float,
+) -> torch.Tensor:
+    """Align a mask to [copy_n, out_h, out_w] bool."""
+    ext = _to_3d_mask(mask)
+    ext_n, ext_h, ext_w = int(ext.shape[0]), int(ext.shape[1]), int(ext.shape[2])
+    out = torch.zeros((copy_n, out_h, out_w), dtype=torch.bool)
+    if ext_n == 0 or copy_n == 0:
+        return out
+    for s in range(0, copy_n, 16):
+        e = min(s + 16, copy_n)
+        idx = torch.arange(s, e, dtype=torch.long).clamp_(max=ext_n - 1)
+        chunk = ext[idx].to(dtype=torch.float32)
+        if (ext_h, ext_w) != (out_h, out_w):
+            chunk = F.interpolate(
+                chunk.unsqueeze(1), size=(out_h, out_w), mode="bilinear", align_corners=False
+            ).squeeze(1)
+        out[s:e] = chunk > threshold
+    return out
+
+
+def _dilate_ellipse_frames(buf: torch.Tensor, copy_n: int, radius: int) -> None:
+    """In-place elliptical grayscale dilation + [0, 1] clamp across buf[:copy_n]."""
+    r = int(radius)
+    if r <= 0 or copy_n <= 0:
+        return
+    k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (r * 2 + 1, r * 2 + 1))
+
+    def _one(i: int) -> None:
+        arr = np.ascontiguousarray(buf[i].detach().cpu().float().numpy(), dtype=np.float32)
+        dil = np.clip(cv2.dilate(arr, k), 0.0, 1.0)
+        buf[i].copy_(torch.from_numpy(dil))
+
+    if copy_n <= 1:
+        _one(0)
+        return
+    workers = min(8, os.cpu_count() or 1, copy_n)
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        futures = [pool.submit(_one, i) for i in range(copy_n)]
+        for fut in as_completed(futures):
+            fut.result()
+            check_interrupted()
+
+
+def _union_extra_mask(src: torch.Tensor, extra_mask: torch.Tensor, copy_n: int) -> torch.Tensor:
+    """Union extra_mask onto src[:copy_n] via element-wise maximum, resizing if needed."""
+    ext = _to_3d_mask(extra_mask)
+    if int(ext.shape[0]) == 0:
+        return src[:copy_n]
+    src_h, src_w = int(src.shape[1]), int(src.shape[2])
+    out = src[:copy_n].clone()
+    aligned = _align_mask_chunked(extra_mask, copy_n, src_h, src_w, device=out.device)
+    torch.maximum(out, aligned, out=out)
     return out
 
 
@@ -272,8 +338,15 @@ def prep_mask_single_channel(
     invert: bool = False,
     extra_mask: torch.Tensor | None = None,
     temporal_max: int = 0,
+    skin_mask: torch.Tensor | None = None,
+    protect_mask: torch.Tensor | None = None,
+    apparel_moved_mask: torch.Tensor | None = None,
+    extra_overrides_skin: bool = False,
+    subtract_before: bool = True,
+    subtract_after: bool = True,
+    post_subtract_grow: int = 0,
 ) -> torch.Tensor:
-    """Resize, union, temporal-max, threshold, morph, blur, and tail-pad a mask into [N, H, W]."""
+    """Resize, union, protect-subtract (before/after), temporal-max, morph, blur, post-grow, and tail-pad."""
     src = _to_3d_mask(mask_or_image)
     src_n, src_h, src_w = int(src.shape[0]), int(src.shape[1]), int(src.shape[2])
     out_h = target_height if target_height > 0 else src_h
@@ -286,8 +359,41 @@ def prep_mask_single_channel(
         return out
 
     copy_n = min(src_n, out_n)
+    cloned = False
+
+    need_prot = (
+        (skin_mask is not None or protect_mask is not None or apparel_moved_mask is not None)
+        and (subtract_before or subtract_after)
+    )
+    prot: torch.Tensor | None = None
+    if need_prot:
+        prot = torch.zeros((copy_n, src_h, src_w), dtype=torch.bool)
+        moved_bin = (
+            _align_mask_bool(apparel_moved_mask, copy_n, src_h, src_w, threshold)
+            if apparel_moved_mask is not None
+            else None
+        )
+        if skin_mask is not None:
+            skin_bin = _align_mask_bool(skin_mask, copy_n, src_h, src_w, threshold)
+            if extra_overrides_skin and extra_mask is not None:
+                extra_bin = _align_mask_bool(extra_mask, copy_n, src_h, src_w, threshold)
+                if moved_bin is not None:
+                    skin_bin &= ~(extra_bin & ~moved_bin)
+                else:
+                    skin_bin &= ~extra_bin
+            prot |= skin_bin
+        if moved_bin is not None:
+            prot |= moved_bin
+        if protect_mask is not None:
+            prot |= _align_mask_bool(protect_mask, copy_n, src_h, src_w, threshold)
+
     if extra_mask is not None:
         src = _union_extra_mask(src, extra_mask, copy_n)
+        cloned = True
+    if prot is not None and subtract_before:
+        if not cloned:
+            src = src[:copy_n].clone()
+        src.masked_fill_(prot.to(device=src.device), 0.0)
     if temporal_max > 1 and copy_n > 1:
         src = _apply_temporal_max(src[:copy_n], temporal_max)
     pbar = comfy.utils.ProgressBar(copy_n)
@@ -308,6 +414,13 @@ def prep_mask_single_channel(
         _prep_mask_cpu(
             src, out, copy_n, src_h, src_w, out_h, out_w, threshold, grow, blur, invert, pbar=pbar
         )
+
+    if prot is not None and subtract_after:
+        prot_out = prot if (src_h, src_w) == (out_h, out_w) else _align_mask_bool(prot, copy_n, out_h, out_w, 0.5)
+        out[:copy_n].masked_fill_(prot_out, 0.0)
+
+    if post_subtract_grow > 0:
+        _dilate_ellipse_frames(out, copy_n, post_subtract_grow)
 
     if out_n > src_n and src_n > 0:
         out[src_n:out_n] = out[src_n - 1]
@@ -471,6 +584,20 @@ class MaskPrepFast(io.ComfyNode):
                 io.Mask.Input("extra_mask", optional=True),
                 io.Int.Input("temporal_max", default=0, min=0, max=7, optional=True,
                              tooltip="Sliding temporal max window (0=off, 3=max of t-1..t+1 to fill 1-frame flicker)"),
+                io.Mask.Input("skin_mask", optional=True,
+                              tooltip="Base skin/hair/limbs mask subtracted before/after grow (cleared where extra_mask is active if extra_overrides_skin=True)"),
+                io.Mask.Input("protect_mask", optional=True,
+                              tooltip="Hard protection mask (e.g. RFDetrAccessoryFast) subtracted unconditionally"),
+                io.Mask.Input("apparel_moved_mask", optional=True,
+                              tooltip="Exp 1a moved Apparel CCs from Sapiens2SegFast; stays protected even when extra_overrides_skin=True"),
+                io.Boolean.Input("extra_overrides_skin", default=False, optional=True,
+                                 tooltip="When True with extra_mask (e.g. FASHN clothing union), clears skin_mask at extra_mask pixels while keeping apparel_moved_mask & protect_mask locked"),
+                io.Boolean.Input("subtract_before", default=True, optional=True,
+                                 tooltip="Pass 1: subtract protected pixels before temporal_max/grow/blur"),
+                io.Boolean.Input("subtract_after", default=True, optional=True,
+                                 tooltip="Pass 2: re-subtract protected pixels after grow/blur"),
+                io.Int.Input("post_subtract_grow", default=0, min=0, max=64, optional=True,
+                             tooltip="Elliptical dilate radius (px) after Pass 2 subtraction (recommended 5 for zero-prompt pipeline; 0=off)"),
             ],
             outputs=[io.Mask.Output(display_name="mask")],
         )
@@ -488,6 +615,13 @@ class MaskPrepFast(io.ComfyNode):
         target_frames: int = 0,
         extra_mask: torch.Tensor | None = None,
         temporal_max: int = 0,
+        skin_mask: torch.Tensor | None = None,
+        protect_mask: torch.Tensor | None = None,
+        apparel_moved_mask: torch.Tensor | None = None,
+        extra_overrides_skin: bool = False,
+        subtract_before: bool = True,
+        subtract_after: bool = True,
+        post_subtract_grow: int = 0,
     ) -> io.NodeOutput:
         return io.NodeOutput(
             prep_mask_single_channel(
@@ -501,6 +635,13 @@ class MaskPrepFast(io.ComfyNode):
                 invert=invert,
                 extra_mask=extra_mask,
                 temporal_max=temporal_max,
+                skin_mask=skin_mask,
+                protect_mask=protect_mask,
+                apparel_moved_mask=apparel_moved_mask,
+                extra_overrides_skin=extra_overrides_skin,
+                subtract_before=subtract_before,
+                subtract_after=subtract_after,
+                post_subtract_grow=post_subtract_grow,
             )
         )
 

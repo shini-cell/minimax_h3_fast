@@ -357,3 +357,66 @@ def test_render_mask_preview_saves_mp4_and_png_metadata(tmp_path: Path):
         save_metadata=False,
     )
     assert not (tmp_path / "no_meta.png").exists()
+
+
+def test_prep_mask_subtract_twice_and_post_grow():
+    # Clothing block on left; protected skin block right next to it (within grow=8).
+    cloth = torch.zeros((1, 48, 48), dtype=torch.float32)
+    cloth[:, 16:32, 8:24] = 1.0
+    skin = torch.zeros((1, 48, 48), dtype=torch.float32)
+    skin[:, 16:32, 24:36] = 1.0
+
+    # subtract_before=True, subtract_after=True, post_subtract_grow=0 -> skin strictly 0
+    out_clean = prep_mask_single_channel(
+        cloth, grow=8, blur=0, skin_mask=skin, subtract_before=True, subtract_after=True, post_subtract_grow=0
+    )
+    assert out_clean[0, 24, 16].item() == 1.0
+    assert out_clean[0, 24, 24].item() == 0.0
+    assert out_clean[0, 24, 28].item() == 0.0
+
+    # subtract_after=False -> grow spills into skin edge at x=24
+    out_no_after = prep_mask_single_channel(
+        cloth, grow=8, blur=0, skin_mask=skin, subtract_before=True, subtract_after=False, post_subtract_grow=0
+    )
+    assert out_no_after[0, 24, 24].item() == 1.0
+
+    # post_subtract_grow=3 -> expands 3 px into subtracted skin seam, not 8 px
+    out_post = prep_mask_single_channel(
+        cloth, grow=8, blur=0, skin_mask=skin, subtract_before=True, subtract_after=True, post_subtract_grow=3
+    )
+    assert out_post[0, 24, 25].item() == 1.0
+    assert out_post[0, 24, 30].item() == 0.0
+
+
+def test_prep_mask_extra_overrides_skin_respects_moved_and_protect():
+    cloth = torch.zeros((1, 32, 32), dtype=torch.float32)
+    fashn = torch.zeros((1, 32, 32), dtype=torch.float32)
+    fashn[:, 4:20, 4:20] = 1.0  # covers 3 sub-regions below
+
+    raw_skin = torch.zeros((1, 32, 32), dtype=torch.float32)
+    raw_skin[:, 4:10, 4:10] = 1.0  # hair-loop sliver: overridden by fashn -> INPAINT
+
+    moved = torch.zeros((1, 32, 32), dtype=torch.float32)
+    moved[:, 12:18, 4:10] = 1.0  # Exp 1a floating earring: stays PROTECTED even if fashn overlaps
+
+    rf_acc = torch.zeros((1, 32, 32), dtype=torch.float32)
+    rf_acc[:, 12:18, 12:18] = 1.0  # RF-DETR accessory: stays PROTECTED
+
+    skin_combined = torch.maximum(raw_skin, moved)
+    out = prep_mask_single_channel(
+        cloth,
+        grow=0,
+        blur=0,
+        extra_mask=fashn,
+        skin_mask=skin_combined,
+        apparel_moved_mask=moved,
+        protect_mask=rf_acc,
+        extra_overrides_skin=True,
+        subtract_before=True,
+        subtract_after=True,
+        post_subtract_grow=0,
+    )
+    assert out[0, 6, 6].item() == 1.0    # raw_skin overridden by fashn
+    assert out[0, 14, 6].item() == 0.0   # moved stays locked
+    assert out[0, 14, 14].item() == 0.0  # rf_acc stays locked
+    assert out[0, 6, 14].item() == 1.0   # pure fashn cloth kept

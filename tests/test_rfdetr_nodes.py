@@ -1,0 +1,122 @@
+"""Unit tests for rfdetr_nodes.py (RFDetrAccessoryFast)."""
+
+from __future__ import annotations
+
+from types import SimpleNamespace
+
+import numpy as np
+import torch
+
+from rfdetr_nodes import (
+    DEFAULT_ENABLED_CLASSES,
+    RFDETR_CLASS_IDS,
+    RFDetrAccessoryFast,
+    filter_consecutive_runs,
+    resolve_rfdetr_class_ids,
+    run_rfdetr_accessory_masks,
+)
+
+
+def test_resolve_rfdetr_defaults_and_toggles():
+    always, glove = resolve_rfdetr_class_ids()
+    assert glove is True
+    assert always == {13, 14, 15, 18, 20}
+    assert DEFAULT_ENABLED_CLASSES == {"glasses", "hat", "headband", "glove", "watch", "leg_warmer"}
+
+    always2, glove2 = resolve_rfdetr_class_ids(glasses=False, glove=False, shoe=True, bag_wallet=True)
+    assert glove2 is False
+    assert 13 not in always2
+    assert 23 in always2 and 24 in always2
+
+    all_off = {k: False for k in RFDETR_CLASS_IDS}
+    assert resolve_rfdetr_class_ids(**all_off) == (set(), False)
+
+
+def test_filter_consecutive_runs():
+    assert filter_consecutive_runs([True, False, True, True, False, True, True, True, False], min_run=3) == [
+        False, False, False, False, False, True, True, True, False
+    ]
+    assert filter_consecutive_runs([True, False, True], min_run=1) == [True, False, True]
+    assert filter_consecutive_runs([], min_run=3) == []
+
+
+class _FakePredictor:
+    def __init__(self, per_frame: list[SimpleNamespace]):
+        self._per_frame = per_frame
+        self._idx = 0
+
+    def predict(self, frames, threshold=0.30, include_source_image=False):
+        n = len(frames)
+        out = self._per_frame[self._idx : self._idx + n]
+        self._idx += n
+        return out
+
+
+class _FakeDet:
+    def __init__(self, class_id, mask):
+        self.class_id = class_id
+        self.mask = mask
+
+    def __len__(self) -> int:
+        return len(self.class_id)
+
+
+def test_run_rfdetr_accessory_masks_temporal_glove_and_active_frames():
+    def _det(items: list[tuple[int, np.ndarray]]):
+        if not items:
+            return SimpleNamespace(detections=_FakeDet([], None))
+        cids = np.array([c for c, _ in items], dtype=np.int32)
+        masks = np.stack([m for _, m in items], axis=0)
+        return SimpleNamespace(detections=_FakeDet(cids, masks))
+
+    m_hat = np.zeros((16, 16), dtype=bool)
+    m_hat[0:4, 0:4] = True
+    m_glove = np.zeros((16, 16), dtype=bool)
+    m_glove[8:12, 8:12] = True
+    m_bag = np.zeros((16, 16), dtype=bool)
+    m_bag[12:16, 0:4] = True
+
+    # f0: 1-frame glove blip (dropped) + hat (kept) + bag (disabled)
+    # f1: empty
+    # f2..f4: 3-frame real glove run (kept)
+    # f5: padded tail (copies f4)
+    preds = [
+        _det([(14, m_hat), (17, m_glove), (24, m_bag)]),
+        _det([]),
+        _det([(17, m_glove)]),
+        _det([(17, m_glove)]),
+        _det([(17, m_glove)]),
+    ]
+    images = torch.zeros((6, 16, 16, 3), dtype=torch.float32)
+    out = run_rfdetr_accessory_masks(
+        _FakePredictor(preds),
+        images,
+        always_ids={14},
+        glove_enabled=True,
+        threshold=0.30,
+        batch_size=2,
+        glove_min_consec_frames=3,
+        active_frames=5,
+        device=torch.device("cpu"),
+    )
+    assert out.shape == (6, 16, 16)
+    assert out[0, 1, 1].item() == 1.0  # hat kept
+    assert out[0, 10, 10].item() == 0.0  # 1-frame glove dropped
+    assert out[0, 14, 1].item() == 0.0  # bag disabled
+    assert out[1].sum().item() == 0.0
+    for fi in (2, 3, 4, 5):
+        assert out[fi, 10, 10].item() == 1.0  # 3-frame glove kept + f5 tail copied
+
+
+def test_rfdetr_node_schema_and_all_off():
+    schema = RFDetrAccessoryFast.define_schema()
+    assert schema.node_id == "RFDetrAccessoryFast"
+    ids = {inp.id for inp in schema.inputs}
+    assert {"threshold", "batch_size", "glove_min_consec_frames", "active_frames"}.issubset(ids)
+    assert set(RFDETR_CLASS_IDS.keys()).issubset(ids)
+
+    images = torch.zeros((2, 16, 16, 3), dtype=torch.float32)
+    all_off = {k: False for k in RFDETR_CLASS_IDS}
+    out = RFDetrAccessoryFast.execute(image=images, **all_off)[0]
+    assert out.shape == (2, 16, 16)
+    assert float(out.sum()) == 0.0

@@ -5,6 +5,8 @@ from __future__ import annotations
 import os
 from typing import Literal
 
+import cv2
+import numpy as np
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -41,6 +43,36 @@ _IMAGENET_STD = (0.229, 0.224, 0.225)
 
 # Disjoint head/hair/arms/hands/legs/feet skin-protection IDs (never includes clothing/apparel).
 _SKIN_PROTECT_IDS = (3, 4, 5, 6, 7, 8, 11, 12, 14, 15, 16, 17, 20, 21, 24, 25, 26, 27, 28)
+
+# Exp 1a connected-component filter taxonomy (Apparel class 1 only).
+_CLOTHING_ANCHOR_IDS = np.array([13, 23], dtype=np.int32)
+_ANATOMY_ANCHOR_IDS = np.array([3, 4, 6, 7, 15, 16, 24, 25, 26, 27, 28], dtype=np.int32)
+
+
+def filter_apparel_components(
+    cls_map: np.ndarray,
+    touch_px: int = 3,
+    min_area: int = 4,
+) -> np.ndarray:
+    """Return bool mask of floating Apparel(1) CCs touching head/hair/hands/lower-arms but not clothing."""
+    apparel = (cls_map == 1).astype(np.uint8)
+    if not apparel.any():
+        return np.zeros(cls_map.shape, dtype=bool)
+    clothing = np.isin(cls_map, _CLOTHING_ANCHOR_IDS).astype(np.uint8)
+    anatomy = np.isin(cls_map, _ANATOMY_ANCHOR_IDS).astype(np.uint8)
+    r = max(1, int(touch_px))
+    k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (r * 2 + 1, r * 2 + 1))
+    cloth_dil = cv2.dilate(clothing, k) > 0
+    anat_dil = cv2.dilate(anatomy, k) > 0
+    num_labels, labels, stats, _ = cv2.connectedComponentsWithStats(apparel, connectivity=8)
+    moved = np.zeros(cls_map.shape, dtype=bool)
+    for cid in range(1, num_labels):
+        if int(stats[cid, cv2.CC_STAT_AREA]) < min_area:
+            continue
+        comp = labels == cid
+        if (not (comp & cloth_dil).any()) and (comp & anat_dil).any():
+            moved |= comp
+    return moved
 
 _MODEL_CACHE: tuple[str, nn.Module] | None = None
 
@@ -298,19 +330,25 @@ def run_sapiens2_masks(
     image: torch.Tensor,
     class_ids: list[int],
     *,
-    infer_h: int = 1024,
-    infer_w: int = 768,
+    infer_h: int = 768,
+    infer_w: int = 576,
     batch_size: int = 4,
     active_frames: int = 0,
     device: torch.device | None = None,
     return_skin_mask: bool = False,
-) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+    apparel_cc_filter: bool = False,
+    cc_touch_px: int = 3,
+    return_apparel_moved: bool = False,
+) -> torch.Tensor | tuple[torch.Tensor, ...]:
     b, h, w = int(image.shape[0]), int(image.shape[1]), int(image.shape[2])
     idev = comfy.model_management.intermediate_device()
     eff_b = b if not active_frames or active_frames <= 0 else min(active_frames, b)
     out = torch.zeros((b, h, w), dtype=torch.float32, device=idev)
     skin_out = torch.zeros((b, h, w), dtype=torch.float32, device=idev) if return_skin_mask else None
+    moved_out = torch.zeros((b, h, w), dtype=torch.float32, device=idev) if return_apparel_moved else None
     if eff_b == 0 or not class_ids:
+        if return_apparel_moved:
+            return (out, skin_out, moved_out)
         return (out, skin_out) if return_skin_mask else out
 
     run_device = device if device is not None else comfy.model_management.get_torch_device()
@@ -330,6 +368,7 @@ def run_sapiens2_masks(
         if skin_ids:
             skin_lut[torch.tensor(skin_ids, dtype=torch.long, device=run_device)] = True
 
+    do_cc = bool(apparel_cc_filter) and (1 in class_ids)
     mean = torch.tensor(_IMAGENET_MEAN, device=run_device, dtype=torch.float32).view(1, 3, 1, 1)
     std = torch.tensor(_IMAGENET_STD, device=run_device, dtype=torch.float32).view(1, 3, 1, 1)
 
@@ -350,9 +389,22 @@ def run_sapiens2_masks(
                     logits = F.interpolate(logits.float(), size=(h, w), mode="bilinear", align_corners=False)
                 preds = logits.argmax(dim=1)
                 del logits
-                out[start:end] = lut[preds].float().to(idev)
-                if skin_out is not None and skin_lut is not None:
-                    skin_out[start:end] = skin_lut[preds].float().to(idev)
+                m_chunk = lut[preds].float().to(idev)
+                s_chunk = skin_lut[preds].float().to(idev) if (skin_out is not None and skin_lut is not None) else None
+                if do_cc:
+                    preds_np = preds.to(torch.uint8).cpu().numpy()
+                    for bi in range(preds_np.shape[0]):
+                        moved = filter_apparel_components(preds_np[bi], touch_px=cc_touch_px)
+                        if moved.any():
+                            mt = torch.from_numpy(moved).to(idev)
+                            m_chunk[bi].masked_fill_(mt, 0.0)
+                            if s_chunk is not None:
+                                s_chunk[bi].masked_fill_(mt, 1.0)
+                            if moved_out is not None:
+                                moved_out[start + bi].masked_fill_(mt, 1.0)
+                out[start:end] = m_chunk
+                if skin_out is not None and s_chunk is not None:
+                    skin_out[start:end] = s_chunk
                 pbar.update(end - start)
     finally:
         model.to(device="cpu", dtype=torch.float32)
@@ -363,11 +415,15 @@ def run_sapiens2_masks(
         out[eff_b:] = out[eff_b - 1]
         if skin_out is not None:
             skin_out[eff_b:] = skin_out[eff_b - 1]
+        if moved_out is not None:
+            moved_out[eff_b:] = moved_out[eff_b - 1]
+    if return_apparel_moved:
+        return (out, skin_out, moved_out)
     return (out, skin_out) if return_skin_mask else out
 
 
 class Sapiens2SegFast(io.ComfyNode):
-    """Fast batched GPU Sapiens2 29-class body-part segmentation node (1024x768 native)."""
+    """Fast batched GPU Sapiens2 29-class body-part segmentation node (768x576 default, 1024x768 native)."""
 
     @classmethod
     def define_schema(cls) -> io.Schema:
@@ -382,8 +438,8 @@ class Sapiens2SegFast(io.ComfyNode):
                 io.Combo.Input(
                     "infer_size",
                     options=["1024x768", "768x576", "512x384", "1344x768"],
-                    default="1024x768",
-                    tooltip="Inference HxW (1024x768 native/sharpest; lower is much faster)",
+                    default="768x576",
+                    tooltip="Inference HxW (768x576 recommended fast default; 1024x768 native/sharpest)",
                 ),
                 io.Int.Input("batch_size", default=4, min=1, max=16),
                 io.Boolean.Input("upper_clothing", default=True),
@@ -394,6 +450,20 @@ class Sapiens2SegFast(io.ComfyNode):
                 io.Boolean.Input("hands", default=False),
                 io.Boolean.Input("legs", default=False),
                 io.Boolean.Input("feet_shoes", default=False),
+                io.Boolean.Input(
+                    "apparel_cc_filter",
+                    default=True,
+                    optional=True,
+                    tooltip="Exp 1a: move floating Apparel(1) CCs touching face/hair/hands/lower arms (not clothing) into skin_mask",
+                ),
+                io.Int.Input(
+                    "cc_touch_px",
+                    default=3,
+                    min=1,
+                    max=32,
+                    optional=True,
+                    tooltip="Elliptical dilation radius (px) for Exp 1a adjacency check",
+                ),
                 io.Int.Input(
                     "active_frames",
                     default=0,
@@ -407,7 +477,11 @@ class Sapiens2SegFast(io.ComfyNode):
                 io.Mask.Output(display_name="mask"),
                 io.Mask.Output(
                     display_name="skin_mask",
-                    tooltip="Head/hair/arms/hands/legs/feet pixels disjoint from mask (safe to subtract after MaskPrepFast grow/blur)",
+                    tooltip="Head/hair/arms/hands/legs/feet (+ moved Apparel CCs) disjoint from mask",
+                ),
+                io.Mask.Output(
+                    display_name="apparel_moved_mask",
+                    tooltip="Floating Apparel(1) CCs moved into skin_mask by Exp 1a (wire to MaskPrepFast for FASHN union)",
                 ),
             ],
         )
@@ -417,7 +491,7 @@ class Sapiens2SegFast(io.ComfyNode):
         cls,
         image: torch.Tensor,
         model: str = "sapiens2_0.4b_seg.safetensors",
-        infer_size: str = "1024x768",
+        infer_size: str = "768x576",
         batch_size: int = 4,
         upper_clothing: bool = True,
         lower_clothing: bool = True,
@@ -427,6 +501,8 @@ class Sapiens2SegFast(io.ComfyNode):
         hands: bool = False,
         legs: bool = False,
         feet_shoes: bool = False,
+        apparel_cc_filter: bool = True,
+        cc_touch_px: int = 3,
         active_frames: int = 0,
     ) -> io.NodeOutput:
         class_ids = resolve_sapiens2_class_ids(
@@ -442,10 +518,10 @@ class Sapiens2SegFast(io.ComfyNode):
         if not class_ids:
             b, h, w = int(image.shape[0]), int(image.shape[1]), int(image.shape[2])
             z = torch.zeros((b, h, w), dtype=torch.float32, device=comfy.model_management.intermediate_device())
-            return io.NodeOutput(z, z.clone())
+            return io.NodeOutput(z, z.clone(), z.clone())
         ih, iw = (int(x) for x in infer_size.split("x"))
         seg_model = _load_sapiens2_model(model)
-        masks, skin_masks = run_sapiens2_masks(
+        masks, skin_masks, moved_masks = run_sapiens2_masks(
             seg_model,
             image,
             class_ids,
@@ -454,5 +530,8 @@ class Sapiens2SegFast(io.ComfyNode):
             batch_size=batch_size,
             active_frames=active_frames,
             return_skin_mask=True,
+            apparel_cc_filter=apparel_cc_filter,
+            cc_touch_px=cc_touch_px,
+            return_apparel_moved=True,
         )
-        return io.NodeOutput(masks, skin_masks)
+        return io.NodeOutput(masks, skin_masks, moved_masks)

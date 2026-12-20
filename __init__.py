@@ -316,6 +316,7 @@ from .video_io import LoadVideoFast, VideoCompareFilesFast, VideoSaveFast
 from .mask_nodes import MaskPrepFast, MaskVideoPreviewFast
 from .segformer_nodes import SegFormerClothesFast
 from .sapiens2_nodes import Sapiens2SegFast
+from .rfdetr_nodes import RFDetrAccessoryFast
 from .stream_decode import MiniMaxH3StreamDecodeSave
 
 
@@ -334,6 +335,7 @@ class MiniMaxH3FastExtension(ComfyExtension):
             MaskVideoPreviewFast,
             SegFormerClothesFast,
             Sapiens2SegFast,
+            RFDetrAccessoryFast,
             MiniMaxH3StreamDecodeSave,
         ]
 

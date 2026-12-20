@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import numpy as np
 import torch
 
 from sapiens2_nodes import (
     Sapiens2SegFast,
     Sapiens2SegModel,
     _SAPIENS2_ARCH,
+    filter_apparel_components,
     resolve_sapiens2_class_ids,
     run_sapiens2_masks,
 )
@@ -77,6 +79,33 @@ def test_sapiens2_node_schema_and_empty_selection():
         hands=False,
         legs=False,
         feet_shoes=False,
-    )[0]
-    assert out.shape == (2, 16, 16)
-    assert float(out.sum()) == 0.0
+    )
+    assert out[0].shape == (2, 16, 16)
+    assert out[1].shape == (2, 16, 16)
+    assert out[2].shape == (2, 16, 16)
+    assert float(out[0].sum()) == 0.0
+    assert float(out[2].sum()) == 0.0
+
+
+def test_filter_apparel_components_exp1a():
+    cls_map = np.zeros((40, 40), dtype=np.uint8)
+    # Floating earring/clip (Apparel=1) touching Hair(4) only -> MOVED
+    cls_map[2:6, 2:8] = 4
+    cls_map[6:10, 4:7] = 1
+    # Belt/strap (Apparel=1) touching Upper_Clothing(23) -> KEPT
+    cls_map[20:30, 20:30] = 23
+    cls_map[25:34, 22:26] = 1
+    # Floating 2px noise speck touching Hair(4) -> ignored (< min_area=4)
+    cls_map[6:7, 0:2] = 1
+
+    moved = filter_apparel_components(cls_map, touch_px=3)
+    assert bool(moved[7, 5]) is True
+    assert bool(moved[32, 24]) is False
+    assert bool(moved[6, 0]) is False
+
+
+def test_sapiens2_default_infer_size_and_apparel_moved_output():
+    schema = Sapiens2SegFast.define_schema()
+    infer_inp = next(i for i in schema.inputs if i.id == "infer_size")
+    assert infer_inp.default == "768x576"
+    assert [o.display_name for o in schema.outputs] == ["mask", "skin_mask", "apparel_moved_mask"]

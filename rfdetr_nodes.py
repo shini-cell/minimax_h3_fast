@@ -1,0 +1,357 @@
+"""Fast batched GPU RF-DETR-Seg-Small accessory protection mask node."""
+
+from __future__ import annotations
+
+import os
+from typing import Any
+
+import comfy.model_management
+import comfy.utils
+import cv2
+import folder_paths
+import numpy as np
+import torch
+from comfy_api.latest import io
+
+DEFAULT_RFDETR_MODEL = "garment-detector-seg/checkpoint_best_ema.pth"
+
+# resoa/garment-detector-seg (Fashionpedia 46-class) accessory / sub-part IDs.
+RFDETR_CLASS_IDS: dict[str, int] = {
+    "glasses": 13,
+    "hat": 14,
+    "headband": 15,
+    "tie": 16,
+    "glove": 17,
+    "watch": 18,
+    "belt": 19,
+    "leg_warmer": 20,
+    "tights_stockings": 21,
+    "sock": 22,
+    "shoe": 23,
+    "bag_wallet": 24,
+    "scarf": 25,
+    "umbrella": 26,
+    "hood": 27,
+    "collar": 28,
+    "sleeve": 31,
+}
+
+# Verified zero-prompt defaults: 6 keepers ON, noisy/bleeding classes OFF.
+DEFAULT_ENABLED_CLASSES: frozenset[str] = frozenset({
+    "glasses",
+    "hat",
+    "headband",
+    "glove",
+    "watch",
+    "leg_warmer",
+})
+
+_GLOVE_CLASS_ID = RFDETR_CLASS_IDS["glove"]
+_PREDICTOR_CACHE: tuple[tuple[str, int, torch.dtype], Any] | None = None
+
+
+def resolve_rfdetr_class_ids(**flags: bool) -> tuple[set[int], bool]:
+    """Return (always_on_class_ids, glove_enabled) from per-class boolean toggles."""
+    always_ids: set[int] = set()
+    glove_enabled = False
+    for name, cid in RFDETR_CLASS_IDS.items():
+        enabled = flags.get(name, name in DEFAULT_ENABLED_CLASSES)
+        if not enabled:
+            continue
+        if name == "glove":
+            glove_enabled = True
+        else:
+            always_ids.add(cid)
+    return always_ids, glove_enabled
+
+
+def filter_consecutive_runs(flags: list[bool], min_run: int = 3) -> list[bool]:
+    """Keep only contiguous True runs of length >= min_run (suppresses 1-2 frame false positives)."""
+    n = len(flags)
+    if min_run <= 1 or n == 0:
+        return list(flags)
+    keep = [False] * n
+    i = 0
+    while i < n:
+        if not flags[i]:
+            i += 1
+            continue
+        j = i
+        while j < n and flags[j]:
+            j += 1
+        if (j - i) >= min_run:
+            for k in range(i, j):
+                keep[k] = True
+        i = j
+    return keep
+
+
+def _rfdetr_dir() -> str:
+    return os.path.join(folder_paths.models_dir, "rfdetr")
+
+
+def _list_rfdetr_models() -> list[str]:
+    base = _rfdetr_dir()
+    found: list[str] = []
+    if os.path.isdir(base):
+        for root, _, files in os.walk(base):
+            for fname in files:
+                if fname.lower().endswith(".pth"):
+                    rel = os.path.relpath(os.path.join(root, fname), base).replace("\\", "/")
+                    found.append(rel)
+    found.sort()
+    if DEFAULT_RFDETR_MODEL in found:
+        found.remove(DEFAULT_RFDETR_MODEL)
+        found.insert(0, DEFAULT_RFDETR_MODEL)
+    elif not found:
+        found.append(DEFAULT_RFDETR_MODEL)
+    return found
+
+
+def _get_predictor_model(predictor: Any) -> Any:
+    native = getattr(predictor, "_native_model", None)
+    wrapper = getattr(native, "model", None) if native is not None else None
+    return getattr(wrapper, "inference_model", None)
+
+
+def _set_predictor_device(predictor: Any, device: torch.device | str) -> None:
+    dev = torch.device(device)
+    inf_model = _get_predictor_model(predictor)
+    if inf_model is not None:
+        inf_model.to(device=dev)
+    native = getattr(predictor, "_native_model", None)
+    wrapper = getattr(native, "model", None) if native is not None else None
+    if wrapper is not None and hasattr(wrapper, "device"):
+        wrapper.device = dev
+
+
+def _load_rfdetr_predictor(model_name: str, batch_size: int, run_dtype: torch.dtype) -> Any:
+    global _PREDICTOR_CACHE
+    path = os.path.join(_rfdetr_dir(), model_name.replace("/", os.sep))
+    key = (path, int(batch_size), run_dtype)
+    if _PREDICTOR_CACHE is not None and _PREDICTOR_CACHE[0] == key:
+        return _PREDICTOR_CACHE[1]
+
+    if not os.path.isfile(path):
+        raise FileNotFoundError(f"RF-DETR checkpoint not found: {path}")
+
+    try:
+        from rfdetr import RFDETR
+    except ImportError as exc:
+        raise ImportError(
+            "rfdetr package is required for RFDetrAccessoryFast. Install it with: pip install rfdetr"
+        ) from exc
+
+    model = RFDETR.from_checkpoint(path)
+    predictor = model.inference(compile=False, batch_size=int(batch_size), dtype=run_dtype)
+    _PREDICTOR_CACHE = (key, predictor)
+    return predictor
+
+
+def run_rfdetr_accessory_masks(
+    predictor: Any,
+    image: torch.Tensor,
+    always_ids: set[int],
+    *,
+    glove_enabled: bool = True,
+    threshold: float = 0.30,
+    batch_size: int = 8,
+    glove_min_consec_frames: int = 3,
+    active_frames: int = 0,
+    device: torch.device | None = None,
+) -> torch.Tensor:
+    """Run batched RF-DETR-Seg inference and return [B, H, W] float32 accessory protection mask."""
+    b, h, w = int(image.shape[0]), int(image.shape[1]), int(image.shape[2])
+    idev = comfy.model_management.intermediate_device()
+    eff_b = b if not active_frames or active_frames <= 0 else min(active_frames, b)
+    out = torch.zeros((b, h, w), dtype=torch.float32, device=idev)
+    if eff_b == 0 or (not always_ids and not glove_enabled):
+        return out
+
+    run_device = device if device is not None else comfy.model_management.get_torch_device()
+    bs = max(1, int(batch_size))
+    glove_raw: list[np.ndarray | None] = [None] * eff_b
+    glove_flags = [False] * eff_b
+    always_np = np.zeros((eff_b, h, w), dtype=bool)
+
+    pbar = comfy.utils.ProgressBar(eff_b)
+    _set_predictor_device(predictor, run_device)
+    try:
+        with torch.inference_mode():
+            for start in range(0, eff_b, bs):
+                comfy.model_management.throw_exception_if_processing_interrupted()
+                end = min(start + bs, eff_b)
+                chunk_u8 = (
+                    (image[start:end, :, :, :3].detach().cpu().float().clamp_(0.0, 1.0) * 255.0)
+                    .round()
+                    .to(torch.uint8)
+                    .numpy()
+                )
+                frames = [chunk_u8[k] for k in range(chunk_u8.shape[0])]
+                batch_out = predictor.predict(frames, threshold=float(threshold), include_source_image=False)
+                if not isinstance(batch_out, list):
+                    batch_out = [batch_out]
+
+                for bi, pred in enumerate(batch_out):
+                    fidx = start + bi
+                    det = getattr(pred, "detections", pred)
+                    if det is None or len(det) == 0 or getattr(det, "mask", None) is None:
+                        continue
+                    gm: np.ndarray | None = None
+                    for j in range(len(det)):
+                        cid = int(det.class_id[j])
+                        want_always = cid in always_ids
+                        want_glove = glove_enabled and cid == _GLOVE_CLASS_ID
+                        if not want_always and not want_glove:
+                            continue
+                        m = np.asarray(det.mask[j], dtype=bool)
+                        if m.shape != (h, w):
+                            m = cv2.resize(m.astype(np.uint8), (w, h), interpolation=cv2.INTER_NEAREST) > 0
+                        if want_always:
+                            always_np[fidx] |= m
+                        if want_glove:
+                            gm = m if gm is None else (gm | m)
+                    if gm is not None:
+                        glove_raw[fidx] = gm
+                        glove_flags[fidx] = True
+                pbar.update(end - start)
+    finally:
+        _set_predictor_device(predictor, "cpu")
+        if run_device.type == "cuda":
+            comfy.model_management.soft_empty_cache()
+
+    if glove_enabled:
+        glove_keep = filter_consecutive_runs(glove_flags, min_run=max(1, int(glove_min_consec_frames)))
+        for fidx in range(eff_b):
+            if glove_keep[fidx] and glove_raw[fidx] is not None:
+                always_np[fidx] |= glove_raw[fidx]
+
+    out[:eff_b] = torch.from_numpy(always_np.astype(np.float32)).to(idev)
+    if 0 < eff_b < b:
+        out[eff_b:] = out[eff_b - 1]
+    return out
+
+
+class RFDetrAccessoryFast(io.ComfyNode):
+    """Fast batched GPU RF-DETR-Seg-Small accessory protection mask node (Fashionpedia 46-class)."""
+
+    @classmethod
+    def define_schema(cls) -> io.Schema:
+        return io.Schema(
+            node_id="RFDetrAccessoryFast",
+            display_name="RF-DETR Accessory Protect (Fast)",
+            category="mask/minimax",
+            search_aliases=["rfdetr", "rf-detr", "accessory", "glasses", "hat", "glove", "protect"],
+            inputs=[
+                io.Image.Input("image"),
+                io.Combo.Input("model", options=_list_rfdetr_models(), default=DEFAULT_RFDETR_MODEL),
+                io.Float.Input("threshold", default=0.30, min=0.05, max=0.95, step=0.01),
+                io.Int.Input("batch_size", default=8, min=1, max=32),
+                io.Int.Input(
+                    "glove_min_consec_frames",
+                    default=3,
+                    min=1,
+                    max=30,
+                    tooltip="Require >= N consecutive frames for glove detections (1 = disable filter)",
+                ),
+                io.Boolean.Input("glasses", default=True),
+                io.Boolean.Input("hat", default=True),
+                io.Boolean.Input("headband", default=True, tooltip="headband, head covering, hair accessory"),
+                io.Boolean.Input("glove", default=True, tooltip="Filtered by glove_min_consec_frames"),
+                io.Boolean.Input("watch", default=True),
+                io.Boolean.Input("leg_warmer", default=True),
+                io.Boolean.Input("tie", default=False),
+                io.Boolean.Input("belt", default=False),
+                io.Boolean.Input("tights_stockings", default=False),
+                io.Boolean.Input("sock", default=False, tooltip="Off by default (noisy on cropped shiny skirts)"),
+                io.Boolean.Input("shoe", default=False, tooltip="Off by default (enable per-clip for tall/fur boots)"),
+                io.Boolean.Input("bag_wallet", default=False, tooltip="Off by default (mislabels dangling ribbons)"),
+                io.Boolean.Input("scarf", default=False),
+                io.Boolean.Input("umbrella", default=False),
+                io.Boolean.Input("hood", default=False),
+                io.Boolean.Input("collar", default=False),
+                io.Boolean.Input("sleeve", default=False, tooltip="Off by default (bleeds into outfit sleeves)"),
+                io.Int.Input(
+                    "active_frames",
+                    default=0,
+                    min=0,
+                    max=100000,
+                    optional=True,
+                    tooltip="Only detect first N frames; tail frames copy last active mask (0 = all frames)",
+                ),
+            ],
+            outputs=[
+                io.Mask.Output(display_name="mask"),
+            ],
+        )
+
+    @classmethod
+    def execute(
+        cls,
+        image: torch.Tensor,
+        model: str = DEFAULT_RFDETR_MODEL,
+        threshold: float = 0.30,
+        batch_size: int = 8,
+        glove_min_consec_frames: int = 3,
+        glasses: bool = True,
+        hat: bool = True,
+        headband: bool = True,
+        glove: bool = True,
+        watch: bool = True,
+        leg_warmer: bool = True,
+        tie: bool = False,
+        belt: bool = False,
+        tights_stockings: bool = False,
+        sock: bool = False,
+        shoe: bool = False,
+        bag_wallet: bool = False,
+        scarf: bool = False,
+        umbrella: bool = False,
+        hood: bool = False,
+        collar: bool = False,
+        sleeve: bool = False,
+        active_frames: int = 0,
+    ) -> io.NodeOutput:
+        always_ids, glove_enabled = resolve_rfdetr_class_ids(
+            glasses=glasses,
+            hat=hat,
+            headband=headband,
+            glove=glove,
+            watch=watch,
+            leg_warmer=leg_warmer,
+            tie=tie,
+            belt=belt,
+            tights_stockings=tights_stockings,
+            sock=sock,
+            shoe=shoe,
+            bag_wallet=bag_wallet,
+            scarf=scarf,
+            umbrella=umbrella,
+            hood=hood,
+            collar=collar,
+            sleeve=sleeve,
+        )
+        if not always_ids and not glove_enabled:
+            b, h, w = int(image.shape[0]), int(image.shape[1]), int(image.shape[2])
+            return io.NodeOutput(
+                torch.zeros((b, h, w), dtype=torch.float32, device=comfy.model_management.intermediate_device())
+            )
+        run_device = comfy.model_management.get_torch_device()
+        if run_device.type == "cuda":
+            major, _ = torch.cuda.get_device_capability(run_device)
+            run_dtype = torch.bfloat16 if major >= 8 else torch.float16
+        else:
+            run_dtype = torch.float32
+        predictor = _load_rfdetr_predictor(model, batch_size=batch_size, run_dtype=run_dtype)
+        masks = run_rfdetr_accessory_masks(
+            predictor,
+            image,
+            always_ids,
+            glove_enabled=glove_enabled,
+            threshold=threshold,
+            batch_size=batch_size,
+            glove_min_consec_frames=glove_min_consec_frames,
+            active_frames=active_frames,
+            device=run_device,
+        )
+        return io.NodeOutput(masks)
