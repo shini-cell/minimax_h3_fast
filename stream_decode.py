@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import contextlib
-import logging
 import os
 import subprocess
 import tempfile
@@ -45,85 +44,18 @@ else:
     )
 
 
-logger = logging.getLogger(__name__)
-
-_DECODE_TILING_MODES = ("default", "512", "768", "untiled")
-_DECODE_TILING_FALLBACK = {"untiled": "768", "768": "512", "512": "default"}
-
-
-def _is_oom_error(exc: BaseException) -> bool:
-    oom_cls = getattr(torch, "OutOfMemoryError", None)
-    if oom_cls is not None and isinstance(exc, oom_cls):
-        return True
-    return isinstance(exc, RuntimeError) and "out of memory" in str(exc).lower()
-
-
-def _apply_decode_tiling_mode(fsm, mode: str, saved: tuple[bool, int] | None) -> None:
-    if saved is None:
-        return
-    if mode == "default":
-        fsm.tiling, fsm.tile_size = saved
-    elif mode == "untiled":
-        fsm.tiling = False
-    else:
-        fsm.tiling = True
-        fsm.tile_size = int(mode)
-
-
-def _causal_fsm(fsm) -> bool:
-    return (
-        fsm is not None
-        and not getattr(fsm, "noncausal", False)
-        and hasattr(fsm, "tiling")
-        and hasattr(fsm, "tile_size")
-    )
-
-
-def _validate_decode_tiling(decode_tiling: str) -> None:
-    if decode_tiling not in _DECODE_TILING_MODES:
-        raise ValueError(f"Unsupported decode_tiling: {decode_tiling!r}")
-
-
-def _adaptive_decode_with_fallback(fsm, z, frames, state):
-    while True:
-        try:
-            return fsm._adaptive_decode(z, frames)
-        except Exception as exc:  # noqa: BLE001 - filtered by _is_oom_error
-            mode = state["mode"]
-            fallback = _DECODE_TILING_FALLBACK.get(mode)
-            if not _is_oom_error(exc) or fallback is None:
-                raise
-        # Leave the except block first so the traceback (and its GPU tensors) is freed.
-        logger.warning("VAE decode OOM with tile mode %s; falling back to %s", mode, fallback)
-        if hasattr(torch, "cuda"):
-            torch.cuda.empty_cache()
-        state["mode"] = fallback
-        _apply_decode_tiling_mode(fsm, fallback, state["saved"])
-
-
 @contextlib.contextmanager
-def _decode_context(fsm, decode_tiling: str, decode_fp16_accum: bool = True):
-    _validate_decode_tiling(decode_tiling)
-    causal = _causal_fsm(fsm)
-    saved = (fsm.tiling, fsm.tile_size) if causal else None
+def _decode_context(decode_fp16_accum: bool = True):
     matmul = torch.backends.cuda.matmul
     has_fp16_attr = hasattr(matmul, "allow_fp16_accumulation")
     prev_fp16 = getattr(matmul, "allow_fp16_accumulation", None)
     try:
         if decode_fp16_accum and has_fp16_attr:
             matmul.allow_fp16_accumulation = True
-        if causal:
-            if decode_tiling == "untiled":
-                fsm.tiling = False
-            elif decode_tiling in ("512", "768"):
-                fsm.tiling = True
-                fsm.tile_size = int(decode_tiling)
         yield
     finally:
         if has_fp16_attr:
             matmul.allow_fp16_accumulation = prev_fp16
-        if causal:
-            fsm.tiling, fsm.tile_size = saved
 
 
 def _unwrap_video_latent(samples: dict) -> torch.Tensor:
@@ -138,11 +70,9 @@ def iter_vae_decode_blocks(
     vae,
     latent: torch.Tensor,
     *,
-    decode_tiling: str = "default",
     decode_fp16_accum: bool = True,
 ) -> Iterator[torch.Tensor]:
     """Stream finalized float32 pixel blocks [F, H, W, 3] in [0, 1] without full-clip buffering."""
-    _validate_decode_tiling(decode_tiling)
     check_interrupted()
     if hasattr(vae, "throw_exception_if_invalid"):
         vae.throw_exception_if_invalid()
@@ -174,10 +104,7 @@ def iter_vae_decode_blocks(
             and (getattr(fsm, "noncausal", False) or hasattr(fsm, "decode_temporal"))
         )
 
-        saved_tiling = (fsm.tiling, fsm.tile_size) if _causal_fsm(fsm) else None
-        state = {"mode": decode_tiling, "saved": saved_tiling}
-
-        with _decode_context(fsm, decode_tiling, decode_fp16_accum):
+        with _decode_context(decode_fp16_accum):
             if not is_minimax:
                 decoded = vae.decode(latent)
                 if decoded.ndim == 5:
@@ -208,14 +135,10 @@ def iter_vae_decode_blocks(
 
                 if z.shape[2] == 1:
                     if getattr(fsm, "still_frame", None) is not None:
-                        dec = _adaptive_decode_with_fallback(
-                            fsm, z, slice(fsm.still_frame, fsm.still_frame + 1), state
-                        )
+                        dec = fsm._adaptive_decode(z, slice(fsm.still_frame, fsm.still_frame + 1))
                     else:
                         first = slice(fsm.frame_pre_padding, fsm.frame_pre_padding + 1)
-                        dec = _adaptive_decode_with_fallback(
-                            fsm, z.repeat(1, 1, fsm.tokens_chunk_size, 1, 1), first, state
-                        )
+                        dec = fsm._adaptive_decode(z.repeat(1, 1, fsm.tokens_chunk_size, 1, 1), first)
                     px = fsm._finalize_pixels(dec)
                     yield px[0].permute(1, 2, 3, 0).contiguous()
                     continue
@@ -246,7 +169,7 @@ def iter_vae_decode_blocks(
                     t_start_idx = i * fsm.tokens_chunk_size
                     t_end_idx = t_start_idx + fsm.tokens_chunk_size + fsm.token_overlap
                     clip_z = z[:, :, t_start_idx:t_end_idx, :, :]
-                    clip_dec = _adaptive_decode_with_fallback(fsm, clip_z, slice(None), state)
+                    clip_dec = fsm._adaptive_decode(clip_z, slice(None))
 
                     clip_dec_chunk = None
                     for j in range(split_count):
@@ -366,7 +289,6 @@ def stream_decode_composite_save(
     color_match: bool = False,
     color_match_strength: float = 1.0,
     use_gpu_codec: bool = True,
-    decode_tiling: str = "default",
     decode_fp16_accum: bool = True,
     source_video_path: str | None = None,
     skip_first_frames: int = 0,
@@ -374,7 +296,6 @@ def stream_decode_composite_save(
     """Stream VAE decode blocks, optionally composite over source_video/source_video_path, and encode/mux MP4."""
     if codec not in ("h265-10bit", "h264-8bit"):
         raise ValueError(f"Unsupported codec: {codec!r}")
-    _validate_decode_tiling(decode_tiling)
 
     latent = _unwrap_video_latent(samples)
     use_src_path = bool(source_video_path and str(source_video_path).strip())
@@ -410,9 +331,7 @@ def stream_decode_composite_save(
 
     try:
         with torch.no_grad():
-            for block in iter_vae_decode_blocks(
-                vae, latent, decode_tiling=decode_tiling, decode_fp16_accum=decode_fp16_accum
-            ):
+            for block in iter_vae_decode_blocks(vae, latent, decode_fp16_accum=decode_fp16_accum):
                 check_interrupted()
                 if orig_frames > 0 and written >= orig_frames:
                     break
@@ -592,13 +511,6 @@ class MiniMaxH3StreamDecodeSave(io.ComfyNode):
                     optional=True,
                     tooltip="Use NVIDIA NVENC (hevc_nvenc/h264_nvenc) when available; auto-falls back to CPU",
                 ),
-                io.Combo.Input(
-                    "decode_tiling",
-                    options=["default", "512", "768", "untiled"],
-                    default="default",
-                    optional=True,
-                    tooltip="Stock MiniMax VAE decode tile size (ignored for Sol VAE); larger = faster, higher VRAM. Auto-falls back untiled->768->512->default on OOM",
-                ),
                 io.Boolean.Input(
                     "decode_fp16_accum",
                     default=True,
@@ -642,7 +554,6 @@ class MiniMaxH3StreamDecodeSave(io.ComfyNode):
         color_match: bool = False,
         color_match_strength: float = 1.0,
         use_gpu_codec: bool = True,
-        decode_tiling: str = "default",
         decode_fp16_accum: bool = True,
         source_video_path: str | None = None,
         skip_first_frames: int = 0,
@@ -689,7 +600,6 @@ class MiniMaxH3StreamDecodeSave(io.ComfyNode):
             color_match=color_match,
             color_match_strength=color_match_strength,
             use_gpu_codec=use_gpu_codec,
-            decode_tiling=decode_tiling,
             decode_fp16_accum=decode_fp16_accum,
             source_video_path=source_video_path,
             skip_first_frames=skip_first_frames,

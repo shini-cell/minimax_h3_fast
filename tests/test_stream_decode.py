@@ -116,7 +116,6 @@ def _make_fake_sol_vae(decoded_rgb: tuple[float, float, float], block_frames: tu
 def _make_fake_stock_vae(
     decoded_rgb: tuple[float, float, float],
     still_frame: int | None = None,
-    oom_on: tuple[tuple[bool, int], ...] = (),
 ):
     r, g, b = decoded_rgb
     color = torch.tensor([r, g, b], dtype=torch.float32).view(1, 3, 1, 1, 1)
@@ -140,9 +139,7 @@ def _make_fake_stock_vae(
             self.adaptive_calls: list[tuple[tuple[int, ...], slice]] = []
             self.tiling = True
             self.tile_size = 256
-            self.tile_settings_calls: list[tuple[bool, int]] = []
             self.fp16_seen: list[bool] = []
-            self.oom_on = list(oom_on)
 
         def _decode_temporal_pad_frames(self, z_len: int, pad_tokens: int) -> int:
             if pad_tokens <= 0:
@@ -198,10 +195,7 @@ def _make_fake_stock_vae(
 
         def _adaptive_decode(self, z: torch.Tensor, frames: slice = slice(None)) -> torch.Tensor:
             self.adaptive_calls.append((tuple(z.shape), frames))
-            self.tile_settings_calls.append((self.tiling, self.tile_size))
             self.fp16_seen.append(getattr(torch.backends.cuda.matmul, "allow_fp16_accumulation", False))
-            if (self.tiling, self.tile_size) in self.oom_on:
-                raise RuntimeError("CUDA out of memory")
             b, _c, t, h_lat, w_lat = z.shape
             out = color.expand(b, 3, t * self.vae_ratio_t, h_lat * self.vae_ratio, w_lat * self.vae_ratio).clone()
             return out[:, :, frames]
@@ -240,63 +234,6 @@ def _make_fake_stock_vae(
         first_stage_model=fsm,
         memory_used_decode=lambda shape, dtype: 55_000_000,
     )
-
-
-@pytest.mark.parametrize(
-    ("mode", "expected"),
-    [("default", (True, 256)), ("512", (True, 512)), ("768", (True, 768)), ("untiled", (False, 256))],
-)
-def test_decode_tiling_modes_apply_and_restore(mode: str, expected: tuple[bool, int]):
-    vae = _make_fake_stock_vae((0.3, 0.6, 0.8))
-    fsm = vae.first_stage_model
-    z = torch.zeros((1, 24, 12, 2, 2), dtype=torch.float32)  # 2 chunks
-    blocks = list(iter_vae_decode_blocks(vae, z, decode_tiling=mode))
-    assert blocks
-    assert fsm.tile_settings_calls == [expected, expected]
-    assert (fsm.tiling, fsm.tile_size) == (True, 256)
-
-
-def test_decode_tiling_invalid_mode_raises():
-    vae = _make_fake_stock_vae((0.3, 0.6, 0.8))
-    with pytest.raises(ValueError, match="decode_tiling"):
-        list(iter_vae_decode_blocks(vae, torch.zeros((1, 24, 12, 2, 2)), decode_tiling="1024"))
-
-
-def test_decode_tiling_ignored_for_sol_vae():
-    vae, _ = _make_fake_sol_vae((0.85, 0.15, 0.15), block_frames=(17, 5))
-    z = torch.zeros((1, 24, 7, 4, 4), dtype=torch.float32)
-    blocks = list(iter_vae_decode_blocks(vae, z, decode_tiling="untiled"))
-    assert sum(b.shape[0] for b in blocks) == 22
-    assert (vae.first_stage_model.tiling, vae.first_stage_model.tile_size) == (True, 256)
-
-
-def test_decode_tiling_oom_falls_back_ladder():
-    vae = _make_fake_stock_vae((0.3, 0.6, 0.8), oom_on=((False, 256), (True, 768), (True, 512)))
-    fsm = vae.first_stage_model
-    z = torch.zeros((1, 24, 12, 2, 2), dtype=torch.float32)  # 2 chunks
-    blocks = list(iter_vae_decode_blocks(vae, z, decode_tiling="untiled"))
-    assert sum(b.shape[0] for b in blocks) == 39
-    assert fsm.tile_settings_calls == [(False, 256), (True, 768), (True, 512), (True, 256), (True, 256)]
-
-
-def test_decode_tiling_default_oom_propagates():
-    vae = _make_fake_stock_vae((0.3, 0.6, 0.8), oom_on=((True, 256),))
-    with pytest.raises(RuntimeError, match="out of memory"):
-        list(iter_vae_decode_blocks(vae, torch.zeros((1, 24, 12, 2, 2)), decode_tiling="default"))
-
-
-def test_decode_tiling_fallback_persists_for_remaining_chunks():
-    vae = _make_fake_stock_vae((0.3, 0.6, 0.8), oom_on=((False, 256),))
-    fsm = vae.first_stage_model
-    list(iter_vae_decode_blocks(vae, torch.zeros((1, 24, 12, 2, 2)), decode_tiling="untiled"))
-    assert fsm.tile_settings_calls == [(False, 256), (True, 768), (True, 768)]
-
-
-def test_decode_tiling_restored_after_oom_fallback():
-    vae = _make_fake_stock_vae((0.3, 0.6, 0.8), oom_on=((False, 256), (True, 768), (True, 512)))
-    fsm = vae.first_stage_model
-    list(iter_vae_decode_blocks(vae, torch.zeros((1, 24, 12, 2, 2)), decode_tiling="untiled"))
-    assert (fsm.tiling, fsm.tile_size) == (True, 256)
 
 
 _FP16_ACCUM_AVAILABLE = hasattr(torch.backends.cuda.matmul, "allow_fp16_accumulation")
@@ -338,9 +275,8 @@ def test_decode_options_restored_on_generator_close():
         matmul.allow_fp16_accumulation = False
         vae = _make_fake_stock_vae((0.3, 0.6, 0.8))
         fsm = vae.first_stage_model
-        gen = iter_vae_decode_blocks(vae, torch.zeros((1, 24, 12, 2, 2)), decode_tiling="512", decode_fp16_accum=True)
+        gen = iter_vae_decode_blocks(vae, torch.zeros((1, 24, 12, 2, 2)), decode_fp16_accum=True)
         next(gen)
-        assert fsm.tile_settings_calls == [(True, 512)]
         assert matmul.allow_fp16_accumulation is True
         gen.close()
         assert (fsm.tiling, fsm.tile_size) == (True, 256)
@@ -352,8 +288,7 @@ def test_decode_options_restored_on_generator_close():
 def test_stream_decode_schema_decode_options():
     schema = MiniMaxH3StreamDecodeSave.define_schema()
     inputs = {inp.id: inp for inp in schema.inputs}
-    assert inputs["decode_tiling"].options == ["default", "512", "768", "untiled"]
-    assert inputs["decode_tiling"].default == "default"
+    assert "decode_tiling" not in inputs
     assert inputs["decode_fp16_accum"].default is True
 
 
@@ -375,10 +310,9 @@ def test_stream_decode_node_forwards_decode_options(tmp_path: Path, monkeypatch:
         samples={"samples": torch.zeros((1, 24, 2, 2, 2))},
         vae=fake_vae,
         fps=24.0,
-        decode_tiling="512",
         decode_fp16_accum=False,
     )
-    assert captured["decode_tiling"] == "512"
+    assert "decode_tiling" not in captured
     assert captured["decode_fp16_accum"] is False
 
 
