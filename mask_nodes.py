@@ -106,7 +106,8 @@ def _prep_frame_cpu(
         f = cv2.GaussianBlur(f, (blur_k, blur_k), 0)
     if invert:
         f = 1.0 - f
-    out_dst.copy_(torch.from_numpy(np.ascontiguousarray(f)))
+    with torch.inference_mode():
+        out_dst.copy_(torch.from_numpy(np.ascontiguousarray(f)))
 
 
 def _prep_mask_cpu(
@@ -302,7 +303,9 @@ def _dilate_ellipse_frames(buf: torch.Tensor, copy_n: int, radius: int) -> None:
     def _one(i: int) -> None:
         arr = np.ascontiguousarray(buf[i].detach().cpu().float().numpy(), dtype=np.float32)
         dil = np.clip(cv2.dilate(arr, k), 0.0, 1.0)
-        buf[i].copy_(torch.from_numpy(dil))
+        # Worker threads do not inherit the caller's torch.inference_mode() TLS state.
+        with torch.inference_mode():
+            buf[i].copy_(torch.from_numpy(dil))
 
     if copy_n <= 1:
         _one(0)

@@ -420,3 +420,17 @@ def test_prep_mask_extra_overrides_skin_respects_moved_and_protect():
     assert out[0, 14, 6].item() == 0.0   # moved stays locked
     assert out[0, 14, 14].item() == 0.0  # rf_acc stays locked
     assert out[0, 6, 14].item() == 1.0   # pure fashn cloth kept
+
+
+def test_prep_mask_post_grow_inside_inference_mode_multiframe():
+    cloth = torch.zeros((4, 32, 32), dtype=torch.float32)
+    cloth[:, 12:20, 12:20] = 1.0
+    skin = torch.zeros((4, 32, 32), dtype=torch.float32)
+    skin[:, 12:20, 20:28] = 1.0
+    with torch.inference_mode():
+        out = prep_mask_single_channel(
+            cloth, grow=4, blur=2, skin_mask=skin, subtract_before=True, subtract_after=True, post_subtract_grow=3
+        )
+    assert out.shape == (4, 32, 32)
+    assert out[0, 16, 16].item() == 1.0
+    assert out[0, 16, 21].item() > 0.0
