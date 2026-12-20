@@ -1,0 +1,425 @@
+"""Fast batched GPU Sapiens2 body-part segmentation node (pure PyTorch, zero mmseg)."""
+
+from __future__ import annotations
+
+import os
+from typing import Literal
+
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+import comfy.model_management
+import comfy.utils
+import folder_paths
+from comfy_api.latest import io
+
+SAPIENS2_MODELS = [
+    "sapiens2_0.4b_seg.safetensors",
+]
+
+# Sapiens2 29-class taxonomy:
+# 0:Background 1:Apparel 2:Eyeglass 3:Face_Neck 4:Hair 5:Left_Foot 6:Left_Hand
+# 7:Left_Lower_Arm 8:Left_Lower_Leg 9:Left_Shoe 10:Left_Sock 11:Left_Upper_Arm
+# 12:Left_Upper_Leg 13:Lower_Clothing 14:Right_Foot 15:Right_Hand
+# 16:Right_Lower_Arm 17:Right_Lower_Leg 18:Right_Shoe 19:Right_Sock
+# 20:Right_Upper_Arm 21:Right_Upper_Leg 22:Torso 23:Upper_Clothing
+# 24:Lower_Lip 25:Upper_Lip 26:Lower_Teeth 27:Upper_Teeth 28:Tongue
+_SAPIENS2_ARCH = {
+    "sapiens2_0.4b_seg.safetensors": {
+        "embed_dims": 1024,
+        "num_layers": 24,
+        "num_heads": 16,
+        "feedforward_channels": 4096,
+        "deconv_out_channels": (512, 256, 128, 64),
+        "conv_out_channels": (64, 64),
+        "num_classes": 29,
+    },
+}
+
+_IMAGENET_MEAN = (0.485, 0.456, 0.406)
+_IMAGENET_STD = (0.229, 0.224, 0.225)
+
+_MODEL_CACHE: tuple[str, nn.Module] | None = None
+
+
+def resolve_sapiens2_class_ids(
+    *,
+    upper_clothing: bool = True,
+    lower_clothing: bool = True,
+    apparel: bool = True,
+    torso: bool = False,
+    arms: bool = False,
+    hands: bool = False,
+    legs: bool = False,
+    feet_shoes: bool = False,
+) -> list[int]:
+    ids: set[int] = set()
+    if upper_clothing:
+        ids.add(23)
+    if lower_clothing:
+        ids.add(13)
+    if apparel:
+        ids.add(1)
+    if torso:
+        ids.add(22)
+    if arms:
+        ids.update((7, 11, 16, 20))
+    if hands:
+        ids.update((6, 15))
+    if legs:
+        ids.update((8, 12, 17, 21))
+    if feet_shoes:
+        ids.update((5, 9, 10, 14, 18, 19))
+    return sorted(ids)
+
+
+class _LayerScale(nn.Module):
+    def __init__(self, dim: int, scale: float = 1e-4):
+        super().__init__()
+        self.weight = nn.Parameter(torch.ones(dim) * scale)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return x * self.weight
+
+
+class _RopePositionEmbedding(nn.Module):
+    def __init__(
+        self,
+        embed_dim: int,
+        num_heads: int,
+        base: float = 100.0,
+        normalize_coords: Literal["min", "max", "separate"] = "separate",
+        dtype: torch.dtype = torch.bfloat16,
+    ):
+        super().__init__()
+        d_head = embed_dim // num_heads
+        self.normalize_coords = normalize_coords
+        self.dtype = dtype
+        periods = base ** (2 * torch.arange(d_head // 4, dtype=dtype) / (d_head // 2))
+        self.register_buffer("periods", periods, persistent=True)
+
+    def forward(self, h: int, w: int) -> tuple[torch.Tensor, torch.Tensor]:
+        dd = {"device": self.periods.device, "dtype": self.dtype}
+        if self.normalize_coords == "max":
+            m = max(h, w)
+            ch = torch.arange(0.5, h, **dd) / m
+            cw = torch.arange(0.5, w, **dd) / m
+        elif self.normalize_coords == "min":
+            m = min(h, w)
+            ch = torch.arange(0.5, h, **dd) / m
+            cw = torch.arange(0.5, w, **dd) / m
+        else:
+            ch = torch.arange(0.5, h, **dd) / h
+            cw = torch.arange(0.5, w, **dd) / w
+        coords = torch.stack(torch.meshgrid(ch, cw, indexing="ij"), dim=-1).flatten(0, 1)
+        coords = 2.0 * coords - 1.0
+        angles = (2.0 * torch.pi * coords[:, :, None] / self.periods[None, None, :]).flatten(1, 2).tile(2)
+        return torch.sin(angles), torch.cos(angles)
+
+
+class _GroupedQueryAttention(nn.Module):
+    def __init__(self, embed_dims: int, num_heads: int, num_kv_heads: int | None):
+        super().__init__()
+        self.embed_dims = embed_dims
+        self.num_heads = num_heads
+        self.num_kv_heads = num_kv_heads or num_heads
+        self.head_dim = embed_dims // num_heads
+        self.wq = nn.Linear(embed_dims, embed_dims, bias=True)
+        self.wk = nn.Linear(embed_dims, self.num_kv_heads * self.head_dim, bias=True)
+        self.wv = nn.Linear(embed_dims, self.num_kv_heads * self.head_dim, bias=True)
+        self.q_norm = nn.RMSNorm(self.head_dim, eps=1e-6)
+        self.k_norm = nn.RMSNorm(self.head_dim, eps=1e-6)
+        self.proj = nn.Linear(embed_dims, embed_dims, bias=True)
+        self.gamma = _LayerScale(embed_dims, scale=1e-4)
+
+    @staticmethod
+    def _rope_apply(x: torch.Tensor, sin: torch.Tensor, cos: torch.Tensor) -> torch.Tensor:
+        x1, x2 = x.chunk(2, dim=-1)
+        return (x * cos) + (torch.cat([-x2, x1], dim=-1) * sin)
+
+    def forward(self, x: torch.Tensor, rope: tuple[torch.Tensor, torch.Tensor]) -> torch.Tensor:
+        b, n, _ = x.shape
+        q = self.wq(x).view(b, n, self.num_heads, self.head_dim).permute(0, 2, 1, 3)
+        k = self.wk(x).view(b, n, self.num_kv_heads, self.head_dim).permute(0, 2, 1, 3)
+        v = self.wv(x).view(b, n, self.num_kv_heads, self.head_dim).permute(0, 2, 1, 3)
+        q = self.q_norm(q)
+        k = self.k_norm(k)
+        if self.num_kv_heads != self.num_heads:
+            factor = self.num_heads // self.num_kv_heads
+            k = k.repeat_interleave(factor, dim=1)
+            v = v.repeat_interleave(factor, dim=1)
+        sin, cos = rope
+        prefix = n - sin.shape[-2]
+        q_dt, k_dt = q.dtype, k.dtype
+        q_f = q.to(sin.dtype)
+        k_f = k.to(sin.dtype)
+        q = torch.cat([q_f[:, :, :prefix, :], self._rope_apply(q_f[:, :, prefix:, :], sin, cos)], dim=-2).to(q_dt)
+        k = torch.cat([k_f[:, :, :prefix, :], self._rope_apply(k_f[:, :, prefix:, :], sin, cos)], dim=-2).to(k_dt)
+        out = F.scaled_dot_product_attention(q, k, v, dropout_p=0.0)
+        out = out.permute(0, 2, 1, 3).reshape(b, n, self.embed_dims)
+        return self.gamma(self.proj(out))
+
+
+class _SwiGLUFFN(nn.Module):
+    def __init__(self, embed_dims: int, hidden_dims: int):
+        super().__init__()
+        self.w12 = nn.Linear(embed_dims, 2 * hidden_dims, bias=True)
+        self.w3 = nn.Linear(hidden_dims, embed_dims, bias=True)
+
+    def forward(self, x: torch.Tensor, identity: torch.Tensor) -> torch.Tensor:
+        x1, x2 = self.w12(x).chunk(2, dim=-1)
+        return identity + self.w3(F.silu(x1) * x2)
+
+
+class _Block(nn.Module):
+    def __init__(self, embed_dims: int, num_heads: int, num_kv_heads: int | None, hidden_dims: int):
+        super().__init__()
+        self.ln1 = nn.RMSNorm(embed_dims, eps=1e-6)
+        self.attn = _GroupedQueryAttention(embed_dims, num_heads, num_kv_heads)
+        self.ln2 = nn.RMSNorm(embed_dims, eps=1e-6)
+        self.ffn = _SwiGLUFFN(embed_dims, hidden_dims)
+
+    def forward(self, x: torch.Tensor, rope: tuple[torch.Tensor, torch.Tensor]) -> torch.Tensor:
+        x = x + self.attn(self.ln1(x), rope)
+        return self.ffn(self.ln2(x), x)
+
+
+class _PatchEmbed(nn.Module):
+    def __init__(self, embed_dims: int, patch_size: int = 16):
+        super().__init__()
+        self.projection = nn.Conv2d(3, embed_dims, kernel_size=patch_size, stride=patch_size, bias=True)
+
+    def forward(self, x: torch.Tensor) -> tuple[torch.Tensor, tuple[int, int]]:
+        x = self.projection(x)
+        hw = (int(x.shape[2]), int(x.shape[3]))
+        return x.flatten(2).transpose(1, 2), hw
+
+
+class _Sapiens2Backbone(nn.Module):
+    def __init__(self, cfg: dict):
+        super().__init__()
+        d = cfg["embed_dims"]
+        n_layers = cfg["num_layers"]
+        n_heads = cfg["num_heads"]
+        hidden = cfg["feedforward_channels"]
+        self.patch_embed = _PatchEmbed(d, patch_size=16)
+        self.rope_embed = _RopePositionEmbedding(d, n_heads, dtype=torch.bfloat16)
+        self.cls_token = nn.Parameter(torch.zeros(1, 1, d))
+        self.storage_tokens = nn.Parameter(torch.zeros(1, 8, d))
+        self.num_extra_tokens = 9
+        self.blocks = nn.Sequential(
+            *[
+                _Block(
+                    d,
+                    n_heads,
+                    None if (i < 8 or i >= n_layers - 8) else n_heads // 2,
+                    hidden,
+                )
+                for i in range(n_layers)
+            ]
+        )
+        self.ln1 = nn.RMSNorm(d, eps=1e-6)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        b = x.shape[0]
+        x, (ph, pw) = self.patch_embed(x)
+        x = torch.cat([self.cls_token.expand(b, -1, -1), self.storage_tokens.expand(b, -1, -1), x], dim=1)
+        rope = self.rope_embed(ph, pw)
+        for blk in self.blocks:
+            x = blk(x, rope)
+        x = self.ln1(x)[:, self.num_extra_tokens :]
+        return x.reshape(b, ph, pw, -1).permute(0, 3, 1, 2)
+
+
+class _SegHead(nn.Module):
+    def __init__(self, cfg: dict):
+        super().__init__()
+        c = cfg["embed_dims"]
+        deconv: list[nn.Module] = []
+        for out_c in cfg["deconv_out_channels"]:
+            deconv.append(nn.ConvTranspose2d(c, out_c, kernel_size=4, stride=2, padding=1, bias=False))
+            deconv.append(nn.InstanceNorm2d(out_c))
+            deconv.append(nn.SiLU(inplace=True))
+            c = out_c
+        self.deconv_layers = nn.Sequential(*deconv)
+
+        conv: list[nn.Module] = []
+        for out_c in cfg["conv_out_channels"]:
+            conv.append(nn.Conv2d(c, out_c, kernel_size=1, stride=1, padding=0))
+            conv.append(nn.InstanceNorm2d(out_c))
+            conv.append(nn.SiLU(inplace=True))
+            c = out_c
+        self.conv_layers = nn.Sequential(*conv)
+        self.conv_seg = nn.Conv2d(c, cfg["num_classes"], kernel_size=1)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.conv_seg(self.conv_layers(self.deconv_layers(x)))
+
+
+class Sapiens2SegModel(nn.Module):
+    def __init__(self, cfg: dict):
+        super().__init__()
+        self.backbone = _Sapiens2Backbone(cfg)
+        self.decode_head = _SegHead(cfg)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.decode_head(self.backbone(x))
+
+
+def _model_path(model_name: str) -> str:
+    return os.path.join(folder_paths.models_dir, "sapiens2", model_name)
+
+
+def _load_sapiens2_model(model_name: str) -> nn.Module:
+    global _MODEL_CACHE
+    if _MODEL_CACHE is not None and _MODEL_CACHE[0] == model_name:
+        return _MODEL_CACHE[1]
+
+    path = _model_path(model_name)
+    if not os.path.isfile(path):
+        raise FileNotFoundError(f"Sapiens2 checkpoint not found: {path}")
+
+    cfg = _SAPIENS2_ARCH[model_name]
+    model = Sapiens2SegModel(cfg)
+    sd = comfy.utils.load_torch_file(path, safe_load=True)
+    missing, unexpected = model.load_state_dict(sd, strict=True)
+    if missing or unexpected:
+        raise RuntimeError(f"Sapiens2 state_dict mismatch: missing={missing}, unexpected={unexpected}")
+    model.eval()
+    _MODEL_CACHE = (model_name, model)
+    return model
+
+
+def run_sapiens2_masks(
+    model: nn.Module,
+    image: torch.Tensor,
+    class_ids: list[int],
+    *,
+    infer_h: int = 1024,
+    infer_w: int = 768,
+    batch_size: int = 4,
+    active_frames: int = 0,
+    device: torch.device | None = None,
+) -> torch.Tensor:
+    b, h, w = int(image.shape[0]), int(image.shape[1]), int(image.shape[2])
+    idev = comfy.model_management.intermediate_device()
+    eff_b = b if not active_frames or active_frames <= 0 else min(active_frames, b)
+    out = torch.zeros((b, h, w), dtype=torch.float32, device=idev)
+    if eff_b == 0 or not class_ids:
+        return out
+
+    run_device = device if device is not None else comfy.model_management.get_torch_device()
+    use_bf16 = run_device.type == "cuda"
+    run_dtype = torch.bfloat16 if use_bf16 else torch.float32
+
+    lut = torch.zeros(29, dtype=torch.bool, device=run_device)
+    lut[torch.tensor(class_ids, dtype=torch.long, device=run_device)] = True
+
+    mean = torch.tensor(_IMAGENET_MEAN, device=run_device, dtype=torch.float32).view(1, 3, 1, 1)
+    std = torch.tensor(_IMAGENET_STD, device=run_device, dtype=torch.float32).view(1, 3, 1, 1)
+
+    pbar = comfy.utils.ProgressBar(eff_b)
+    model.to(device=run_device, dtype=run_dtype)
+    try:
+        with torch.inference_mode():
+            for start in range(0, eff_b, max(1, int(batch_size))):
+                comfy.model_management.throw_exception_if_processing_interrupted()
+                end = min(start + max(1, int(batch_size)), eff_b)
+                chunk = image[start:end, :, :, :3].to(device=run_device, dtype=torch.float32).movedim(-1, 1)
+                if (int(chunk.shape[2]), int(chunk.shape[3])) != (infer_h, infer_w):
+                    chunk = F.interpolate(chunk, size=(infer_h, infer_w), mode="bilinear", align_corners=False)
+                chunk = ((chunk - mean) / std).to(dtype=run_dtype)
+                logits = model(chunk)
+                del chunk
+                if (int(logits.shape[2]), int(logits.shape[3])) != (h, w):
+                    logits = F.interpolate(logits.float(), size=(h, w), mode="bilinear", align_corners=False)
+                preds = logits.argmax(dim=1)
+                del logits
+                out[start:end] = lut[preds].float().to(idev)
+                pbar.update(end - start)
+    finally:
+        model.to(device="cpu", dtype=torch.float32)
+        if run_device.type == "cuda":
+            comfy.model_management.soft_empty_cache()
+
+    if 0 < eff_b < b:
+        out[eff_b:] = out[eff_b - 1]
+    return out
+
+
+class Sapiens2SegFast(io.ComfyNode):
+    """Fast batched GPU Sapiens2 29-class body-part segmentation node (1024x768 native)."""
+
+    @classmethod
+    def define_schema(cls) -> io.Schema:
+        return io.Schema(
+            node_id="Sapiens2SegFast",
+            display_name="Sapiens2 Body-Part Seg (Fast)",
+            category="mask/minimax",
+            search_aliases=["sapiens", "sapiens2", "body part", "clothes", "garment", "segment"],
+            inputs=[
+                io.Image.Input("image"),
+                io.Combo.Input("model", options=SAPIENS2_MODELS, default="sapiens2_0.4b_seg.safetensors"),
+                io.Int.Input("batch_size", default=4, min=1, max=16),
+                io.Boolean.Input("upper_clothing", default=True),
+                io.Boolean.Input("lower_clothing", default=True),
+                io.Boolean.Input("apparel", default=True, tooltip="Includes straps/accessories/hats/bags"),
+                io.Boolean.Input("torso", default=False),
+                io.Boolean.Input("arms", default=False),
+                io.Boolean.Input("hands", default=False),
+                io.Boolean.Input("legs", default=False),
+                io.Boolean.Input("feet_shoes", default=False),
+                io.Int.Input(
+                    "active_frames",
+                    default=0,
+                    min=0,
+                    max=100000,
+                    optional=True,
+                    tooltip="Only segment first N frames; tail frames copy last active mask (0 = all frames)",
+                ),
+            ],
+            outputs=[io.Mask.Output(display_name="mask")],
+        )
+
+    @classmethod
+    def execute(
+        cls,
+        image: torch.Tensor,
+        model: str = "sapiens2_0.4b_seg.safetensors",
+        batch_size: int = 4,
+        upper_clothing: bool = True,
+        lower_clothing: bool = True,
+        apparel: bool = True,
+        torso: bool = False,
+        arms: bool = False,
+        hands: bool = False,
+        legs: bool = False,
+        feet_shoes: bool = False,
+        active_frames: int = 0,
+    ) -> io.NodeOutput:
+        class_ids = resolve_sapiens2_class_ids(
+            upper_clothing=upper_clothing,
+            lower_clothing=lower_clothing,
+            apparel=apparel,
+            torso=torso,
+            arms=arms,
+            hands=hands,
+            legs=legs,
+            feet_shoes=feet_shoes,
+        )
+        if not class_ids:
+            b, h, w = int(image.shape[0]), int(image.shape[1]), int(image.shape[2])
+            return io.NodeOutput(
+                torch.zeros((b, h, w), dtype=torch.float32, device=comfy.model_management.intermediate_device())
+            )
+        seg_model = _load_sapiens2_model(model)
+        masks = run_sapiens2_masks(
+            seg_model,
+            image,
+            class_ids,
+            infer_h=1024,
+            infer_w=768,
+            batch_size=batch_size,
+            active_frames=active_frames,
+        )
+        return io.NodeOutput(masks)
