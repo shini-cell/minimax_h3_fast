@@ -1,6 +1,6 @@
 # minimax_h3_fast
 
-Drop-in fast ComfyUI custom nodes for **MiniMax H3 Reference-to-Video / Inpainting**, **native SAM 3.1 detection**, and **low-RAM streaming video/mask I/O**. All optimizations are scoped to node execution with zero ComfyUI core edits and no extra dependencies.
+Drop-in fast ComfyUI custom nodes for **MiniMax H3 Reference-to-Video / Inpainting**, **zero-prompt garment/accessory masking** (`Sapiens2SegFast`, `RFDetrAccessoryFast`, `SegFormerClothesFast`), **native SAM 3.1 detection**, and **low-RAM streaming video/mask I/O**. All optimizations are scoped to node execution with zero ComfyUI core edits.
 
 ## Nodes
 
@@ -22,10 +22,16 @@ Optimized native SAM 3.1 text detector for image/video batches (`image/detection
 Fused `ffmpeg` load + rotation-aware resize + `17k + 5` tail-pad node (`video/minimax`) with `as_mask` 1-channel grayscale mode, VFR drift handling, `skip_first_frames` / `frame_load_cap`, silence-padded audio extraction, and per-node change-epoch fingerprinting (toggling and reverting params like `frame_load_cap`: `0 -> N -> 0` forces a fresh reload instead of hitting older RAM-cache entries, while unchanged runs stay cached and `megapixels`-only changes still hit `SAM3_DetectFast`'s `_SAM3_MASK_CACHE`).
 
 ### `MaskPrepFast` — *Prep Mask (Fast 1-ch)*
-Single-channel mask/image resize, optional `extra_mask` union (`max`), sliding `temporal_max` gap-fill (e.g. `3` fills 1-frame strap dropouts without eroding thin lines), `17k + 5` pad/trim, threshold, cross-kernel grow/erode, Gaussian blur, and invert into one `[padded, H, W]` float32 buffer (`mask/minimax`), using chunked depthwise CUDA conv ops when CUDA is available and multi-threaded `cv2.distanceTransform` + `GaussianBlur` on CPU fallback.
+Single-channel mask/image resize, optional `extra_mask` union (`max`), sliding `temporal_max` gap-fill (e.g. `3`–`5` fills brief limb-occlusion/strap dropouts without eroding thin lines), optional two-pass protection subtraction (`skin_mask`, `protect_mask`, `apparel_moved_mask`, `extra_overrides_skin`, `subtract_before`, `subtract_after`), elliptical `post_subtract_grow`, `17k + 5` pad/trim, threshold, cross-kernel grow/erode, Gaussian blur, and invert into one `[padded, H, W]` float32 buffer (`mask/minimax`), using chunked depthwise CUDA conv ops when CUDA is available and multi-threaded `cv2.distanceTransform` + `GaussianBlur` on CPU fallback.
+
+### `Sapiens2SegFast` — *Sapiens2 Body-Part Seg (Fast)*
+Pure-PyTorch batched GPU `Sapiens2-0.4B` 29-class body-part segmentation (`mask/minimax`, auto `fp16` on pre-Ampere / `bf16` on Ampere+, `768x576` default, `1024x768` native). Outputs `mask`, strictly disjoint `skin_mask`, and `apparel_moved_mask`, with optional Exp 1a connected-component filter (`apparel_cc_filter=True`, `cc_touch_px=3`) moving floating `Apparel(1)` accessories (earrings, hair clips, wrist cuffs, bucket hats) into `skin_mask`.
+
+### `RFDetrAccessoryFast` — *RF-DETR Accessory Protect (Fast)*
+Batched GPU `RF-DETR-Seg-Small` (`resoa/garment-detector-seg`, 46-class Fashionpedia) accessory protection mask (`mask/minimax`) using `rfdetr`'s native optimized predictor (`compile=False`), CPU offload after inference, `threshold=0.30`, `glove_min_consec_frames=3` temporal persistence filter, and 17 per-class toggles (defaults ON: `glasses`, `hat`, `headband`, `glove`, `watch`, `leg_warmer`).
 
 ### `SegFormerClothesFast` — *SegFormer Clothes (Fast)*
-Batched `fp16` GPU semantic garment parser (`mask/minimax`) using ComfyUI's bundled `transformers` (`sayeed99/segformer-b3-fashion`, `sayeed99/segformer_b3_clothes`, `mattmdjaga/segformer_b2_clothes`, cached under `models/segformer/`), with configurable `infer_size` (`512`–`1024`), garment/trim toggles (`upper_clothes`, `dress`, `skirt`, `pants`, `belt`, `scarf`, `trim_details`, `arms`, `legs`), `active_frames` tail copy, and automatic CPU offload after inference.
+Batched `fp16` GPU semantic garment parser (`mask/minimax`) using ComfyUI's bundled `transformers` (`sayeed99/segformer-b3-fashion`, `sayeed99/segformer_b3_clothes`, `mattmdjaga/segformer_b2_clothes`, `fashn-ai/fashn-human-parser`, cached under `models/segformer/`), with configurable `infer_size` (`512`–`1024`), garment/trim toggles (`upper_clothes`, `dress`, `skirt`, `pants`, `belt`, `scarf`, `trim_details`, `arms`, `legs`), `active_frames` tail copy, and automatic CPU offload after inference.
 
 ### `MaskVideoPreviewFast` — *Mask Video Preview (Fast)*
 Streams 16-frame GPU opaque mask overlay previews (when `video` is connected) or raw B&W mask videos directly to `ffmpeg` (`h264_nvenc` when available with automatic `libx264` fallback via `use_gpu_codec`, BT.709 tags, `active_frames` trim), embedding ComfyUI prompt/workflow metadata in both `.mp4` and companion `.png` (`save_metadata=True`) with native UI preview (`mask/minimax`).
@@ -44,7 +50,7 @@ Disk-to-disk `ffmpeg hstack` side-by-side comparison normalizing fps, resolution
 Slow processing nodes report live execution progress via ComfyUI's native `comfy.utils.ProgressBar` (green bar under the node title):
 
 - **`MiniMaxH3ReferenceToVideoFast`:** Tracks Qwen3-VL ViT blocks, LM layers, and Video VAE temporal chunks / spatial tile batches (`0–100%`).
-- **`SAM3_DetectFast` & `SegFormerClothesFast`:** Tracks sampled detection / segmentation frame batches.
+- **`SAM3_DetectFast`, `Sapiens2SegFast`, `RFDetrAccessoryFast` & `SegFormerClothesFast`:** Tracks sampled detection / segmentation frame batches.
 - **`LoadVideoFast` & `VideoSaveFast`:** Tracks decoded / encoded `ffmpeg` frame batches.
 - **`MaskPrepFast` & `MaskVideoPreviewFast`:** Tracks CUDA chunks / CPU frames and streamed `ffmpeg` preview chunks.
 - **`MiniMaxH3StreamDecodeSave`:** Tracks decoded VAE frame blocks through audio/metadata muxing.
@@ -72,4 +78,5 @@ git clone https://github.com/shini-cell/minimax_h3_fast.git
 ## Requirements
 
 - ComfyUI with `comfy_api.latest`, native MiniMax H3 nodes (`comfy_extras.nodes_minimax_h3`), and native SAM 3 nodes (`comfy_extras.nodes_sam3`).
-- No additional Python dependencies.
+- `opencv-python-headless` (in `requirements.txt`).
+- Optional: `rfdetr` (`pip install rfdetr`) only if using `RFDetrAccessoryFast` (lazy-imported).
