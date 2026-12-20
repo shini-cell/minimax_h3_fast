@@ -99,7 +99,7 @@ class _RopePositionEmbedding(nn.Module):
         self.register_buffer("periods", periods, persistent=True)
 
     def forward(self, h: int, w: int) -> tuple[torch.Tensor, torch.Tensor]:
-        dd = {"device": self.periods.device, "dtype": self.dtype}
+        dd = {"device": self.periods.device, "dtype": self.periods.dtype}
         if self.normalize_coords == "max":
             m = max(h, w)
             ch = torch.arange(0.5, h, **dd) / m
@@ -309,8 +309,12 @@ def run_sapiens2_masks(
         return out
 
     run_device = device if device is not None else comfy.model_management.get_torch_device()
-    use_bf16 = run_device.type == "cuda"
-    run_dtype = torch.bfloat16 if use_bf16 else torch.float32
+    if run_device.type == "cuda":
+        # Turing (sm_75, e.g. RTX 2060S) has no native bf16 tensor cores; fp16 is much faster.
+        major, _ = torch.cuda.get_device_capability(run_device)
+        run_dtype = torch.bfloat16 if major >= 8 else torch.float16
+    else:
+        run_dtype = torch.float32
 
     lut = torch.zeros(29, dtype=torch.bool, device=run_device)
     lut[torch.tensor(class_ids, dtype=torch.long, device=run_device)] = True
@@ -360,6 +364,12 @@ class Sapiens2SegFast(io.ComfyNode):
             inputs=[
                 io.Image.Input("image"),
                 io.Combo.Input("model", options=SAPIENS2_MODELS, default="sapiens2_0.4b_seg.safetensors"),
+                io.Combo.Input(
+                    "infer_size",
+                    options=["1024x768", "768x576", "512x384", "1344x768"],
+                    default="1024x768",
+                    tooltip="Inference HxW (1024x768 native/sharpest; lower is much faster)",
+                ),
                 io.Int.Input("batch_size", default=4, min=1, max=16),
                 io.Boolean.Input("upper_clothing", default=True),
                 io.Boolean.Input("lower_clothing", default=True),
@@ -386,6 +396,7 @@ class Sapiens2SegFast(io.ComfyNode):
         cls,
         image: torch.Tensor,
         model: str = "sapiens2_0.4b_seg.safetensors",
+        infer_size: str = "1024x768",
         batch_size: int = 4,
         upper_clothing: bool = True,
         lower_clothing: bool = True,
@@ -412,13 +423,14 @@ class Sapiens2SegFast(io.ComfyNode):
             return io.NodeOutput(
                 torch.zeros((b, h, w), dtype=torch.float32, device=comfy.model_management.intermediate_device())
             )
+        ih, iw = (int(x) for x in infer_size.split("x"))
         seg_model = _load_sapiens2_model(model)
         masks = run_sapiens2_masks(
             seg_model,
             image,
             class_ids,
-            infer_h=1024,
-            infer_w=768,
+            infer_h=ih,
+            infer_w=iw,
             batch_size=batch_size,
             active_frames=active_frames,
         )
