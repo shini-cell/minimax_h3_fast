@@ -21,6 +21,7 @@ from stream_decode import (
     _unwrap_video_latent,
     iter_vae_decode_blocks,
     stream_decode_composite_save,
+    vit16_seam_lift_torch,
 )
 
 
@@ -709,3 +710,29 @@ def test_stream_decode_source_video_path_and_skip_when_mask_none(
     frames = _decode_mp4_rgb24(str(out_comp), 64, 64)
     left_mean = frames[:, 8:56, 4:24, :].mean(axis=(0, 1, 2))
     assert left_mean[0] > 0.5 and left_mean[0] > left_mean[2]
+
+
+def test_vit16_seam_lift_reduces_16px_step_and_preserves_shape():
+    # Smooth gradient + 0.02 step at every 16px boundary
+    x = torch.linspace(0.2, 0.8, 64).view(1, 1, 64, 1).expand(2, 64, 64, 3).clone()
+    for b in range(16, 64, 16):
+        x[:, :, b:, :] += 0.02
+        x[:, b:, :, :] += 0.02
+    x = x.clamp(0.0, 1.0)
+
+    def _seam_ratio(t: torch.Tensor) -> float:
+        dx = (t[:, :, 1:, :] - t[:, :, :-1, :]).abs()
+        mask = torch.zeros(dx.shape[2], dtype=torch.bool)
+        mask[torch.arange(15, dx.shape[2], 16)] = True
+        return float(dx[:, :, mask, :].mean() / dx[:, :, ~mask, :].mean())
+
+    before = _seam_ratio(x)
+    out = vit16_seam_lift_torch(x)
+    after = _seam_ratio(out)
+    assert out.shape == x.shape and out.dtype == x.dtype
+    assert torch.isfinite(out).all() and out.min() >= 0.0 and out.max() <= 1.0
+    assert after < before * 0.6, f"Expected seam drop: before={before:.3f}, after={after:.3f}"
+
+    # Small tensor is a no-op
+    tiny = torch.rand(1, 16, 16, 3)
+    assert vit16_seam_lift_torch(tiny) is tiny

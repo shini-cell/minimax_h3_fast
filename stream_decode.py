@@ -272,6 +272,51 @@ def match_color_unmasked(
     return torch.where(valid, matched, blk)
 
 
+def vit16_seam_lift_torch(
+    images: torch.Tensor,
+    patch: int = 16,
+    radius: int = 6,
+    tau: float = 0.055,
+    passes: int = 2,
+    seam_smooth: float = 0.25,
+) -> torch.Tensor:
+    """Edge-preserving ViT-16 unpatchify seam lifter for MiniMax H3 Video VAE output [F, H, W, C]."""
+    if images.ndim != 4 or images.shape[1] < patch * 2 or images.shape[2] < patch * 2:
+        return images
+    p = int(patch)
+    r = max(1, min(p // 2, int(radius)))
+    inv_tau2 = 1.0 / max(1e-8, float(tau) ** 2)
+    x = images.to(torch.float32).clone()
+    ramp = torch.linspace(1.0, 0.0, r + 1, device=x.device, dtype=torch.float32)[:r]
+
+    def _lift_w(arr: torch.Tensor) -> torch.Tensor:
+        w = arr.shape[2]
+        b = torch.arange(p, w - 1, p, device=arr.device)
+        if b.numel() == 0:
+            return arr
+        pl2, pl1, pr1, pr2 = arr[:, :, b - 2, :], arr[:, :, b - 1, :], arr[:, :, b, :], arr[:, :, b + 1, :]
+        step = pr1 - pl1
+        excess = step - 0.5 * ((pl1 - pl2) + (pr2 - pr1))
+        gate = torch.exp(-step.abs().amax(dim=-1, keepdim=True).square() * inv_tau2)
+        corr = 0.5 * gate * excess
+        for d in range(r):
+            weight = float(ramp[d].item())
+            arr[:, :, b - 1 - d, :] = arr[:, :, b - 1 - d, :] + weight * corr
+            arr[:, :, b + d, :] = arr[:, :, b + d, :] - weight * corr
+        if seam_smooth > 0.0:
+            sl = 0.25 * arr[:, :, b - 2, :] + 0.50 * arr[:, :, b - 1, :] + 0.25 * arr[:, :, b, :]
+            sr = 0.25 * arr[:, :, b - 1, :] + 0.50 * arr[:, :, b, :] + 0.25 * arr[:, :, b + 1, :]
+            alpha = float(seam_smooth) * gate
+            arr[:, :, b - 1, :] = arr[:, :, b - 1, :] + alpha * (sl - arr[:, :, b - 1, :])
+            arr[:, :, b, :] = arr[:, :, b, :] + alpha * (sr - arr[:, :, b, :])
+        return arr
+
+    for _ in range(max(1, int(passes))):
+        x = _lift_w(x)
+        x = _lift_w(x.transpose(1, 2)).transpose(1, 2).contiguous()
+    return x.clamp_(0.0, 1.0).to(images.dtype)
+
+
 def stream_decode_composite_save(
     vae,
     samples,
@@ -292,6 +337,7 @@ def stream_decode_composite_save(
     decode_fp16_accum: bool = True,
     source_video_path: str | None = None,
     skip_first_frames: int = 0,
+    anti_brick: bool = False,
 ) -> tuple[str, int]:
     """Stream VAE decode blocks, optionally composite over source_video/source_video_path, and encode/mux MP4."""
     if codec not in ("h265-10bit", "h264-8bit"):
@@ -374,6 +420,8 @@ def stream_decode_composite_save(
                     cnt = e - s
                     f0, f1 = written + s, written + e
                     blk_sub = block[s:e]
+                    if anti_brick:
+                        blk_sub = vit16_seam_lift_torch(blk_sub)
 
                     if do_composite:
                         assert mask is not None
@@ -531,6 +579,12 @@ class MiniMaxH3StreamDecodeSave(io.ComfyNode):
                     optional=True,
                     tooltip="Matches LoadVideoFast skip_first_frames when streaming from source_video_path",
                 ),
+                io.Boolean.Input(
+                    "anti_brick",
+                    default=False,
+                    optional=True,
+                    tooltip="Lift ViT-16 unpatchify seam steps on decoded frames before compositing/encoding",
+                ),
             ],
             hidden=[io.Hidden.prompt, io.Hidden.extra_pnginfo],
             outputs=[io.String.Output(display_name="video_path")],
@@ -557,6 +611,7 @@ class MiniMaxH3StreamDecodeSave(io.ComfyNode):
         decode_fp16_accum: bool = True,
         source_video_path: str | None = None,
         skip_first_frames: int = 0,
+        anti_brick: bool = False,
     ) -> io.NodeOutput:
         latent = _unwrap_video_latent(samples)
         upscale = getattr(vae, "upscale_ratio", 16)
@@ -603,5 +658,6 @@ class MiniMaxH3StreamDecodeSave(io.ComfyNode):
             decode_fp16_accum=decode_fp16_accum,
             source_video_path=source_video_path,
             skip_first_frames=skip_first_frames,
+            anti_brick=anti_brick,
         )
         return io.NodeOutput(out_path, ui=ui.PreviewVideo([ui.SavedResult(file, subfolder, folder_type)]))
