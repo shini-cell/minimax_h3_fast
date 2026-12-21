@@ -717,6 +717,81 @@ def render_mask_preview_video(
     return str(out_path)
 
 
+import struct
+import time
+
+_RAW_MASK_MAGIC = b"RMK1"
+_RAW_MASK_HEADER = struct.Struct("<4sIII")
+
+
+def write_raw_mask_u8(mask: torch.Tensor, path: str, chunk_size: int = 16) -> str:
+    """Write a [N, H, W] float mask tensor to disk as raw uint8 with a 16-byte header."""
+    m3 = _to_3d_mask(mask)
+    n, h, w = int(m3.shape[0]), int(m3.shape[1]), int(m3.shape[2])
+    parent = os.path.dirname(os.path.abspath(path))
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    with open(path, "wb") as f:
+        f.write(_RAW_MASK_HEADER.pack(_RAW_MASK_MAGIC, n, h, w))
+        for s in range(0, n, chunk_size):
+            e = min(s + chunk_size, n)
+            arr = (
+                m3[s:e]
+                .detach()
+                .cpu()
+                .clamp(0.0, 1.0)
+                .mul(255.0)
+                .round()
+                .to(torch.uint8)
+                .contiguous()
+                .numpy()
+            )
+            f.write(memoryview(arr))
+    return str(path)
+
+
+class RawMaskReader:
+    """Stream uint8 mask chunks from a RMK1 file without loading the full mask into RAM."""
+
+    def __init__(self, path: str) -> None:
+        self._f = open(path, "rb")
+        hdr = self._f.read(_RAW_MASK_HEADER.size)
+        if len(hdr) != _RAW_MASK_HEADER.size:
+            self._f.close()
+            raise ValueError(f"Truncated raw mask header: {path}")
+        magic, n, h, w = _RAW_MASK_HEADER.unpack(hdr)
+        if magic != _RAW_MASK_MAGIC:
+            self._f.close()
+            raise ValueError(f"Invalid raw mask magic in {path}: {magic!r}")
+        self.frames = int(n)
+        self.height = int(h)
+        self.width = int(w)
+        self._pos = 0
+        self._last = np.zeros((self.height, self.width), dtype=np.uint8)
+        self._buf = np.empty((4, self.height, self.width), dtype=np.uint8)
+
+    def read_chunk(self, count: int) -> torch.Tensor:
+        if count <= 0:
+            return torch.empty((0, self.height, self.width), dtype=torch.float32)
+        if self._buf.shape[0] < count:
+            self._buf = np.empty((count, self.height, self.width), dtype=np.uint8)
+        avail = max(0, min(count, self.frames - self._pos))
+        if avail > 0:
+            got = self._f.readinto(memoryview(self._buf[:avail]))
+            expected = avail * self.height * self.width
+            if got != expected:
+                raise EOFError(f"Unexpected EOF reading raw mask ({got} != {expected})")
+            self._pos += avail
+            self._last = self._buf[avail - 1].copy()
+        if avail < count:
+            self._buf[avail:count] = self._last
+        return torch.from_numpy(self._buf[:count]).float().div_(255.0)
+
+    def close(self) -> None:
+        if not self._f.closed:
+            self._f.close()
+
+
 class MaskPrepFast(io.ComfyNode):
     """Single-channel mask resize, threshold, grow/erode, blur, invert, and tail padding."""
 
@@ -754,8 +829,13 @@ class MaskPrepFast(io.ComfyNode):
                              tooltip="Elliptical dilate radius (px) after Pass 2 subtraction (0=off)"),
                 io.Int.Input("post_subtract_blur", default=0, min=0, max=64, optional=True,
                              tooltip="Gaussian blur radius (px) after post_subtract_grow (0=off)"),
+                io.Boolean.Input("save_mask_path", default=False, optional=True,
+                                 tooltip="Write prepared mask to a temp uint8 file for disk streaming in MiniMaxH3StreamDecodeSave (~4 MiB RAM during sampling)"),
             ],
-            outputs=[io.Mask.Output(display_name="mask")],
+            outputs=[
+                io.Mask.Output(display_name="mask"),
+                io.String.Output(display_name="mask_path"),
+            ],
         )
 
     @classmethod
@@ -779,29 +859,34 @@ class MaskPrepFast(io.ComfyNode):
         subtract_after: bool = True,
         post_subtract_grow: int = 0,
         post_subtract_blur: int = 0,
+        save_mask_path: bool = False,
     ) -> io.NodeOutput:
-        return io.NodeOutput(
-            prep_mask_single_channel(
-                mask,
-                target_width=target_width,
-                target_height=target_height,
-                target_frames=target_frames,
-                threshold=threshold,
-                grow=grow,
-                blur=blur,
-                invert=invert,
-                extra_mask=extra_mask,
-                temporal_max=temporal_max,
-                skin_mask=skin_mask,
-                protect_mask=protect_mask,
-                apparel_moved_mask=apparel_moved_mask,
-                extra_overrides_skin=extra_overrides_skin,
-                subtract_before=subtract_before,
-                subtract_after=subtract_after,
-                post_subtract_grow=post_subtract_grow,
-                post_subtract_blur=post_subtract_blur,
-            )
+        out_mask = prep_mask_single_channel(
+            mask,
+            target_width=target_width,
+            target_height=target_height,
+            target_frames=target_frames,
+            threshold=threshold,
+            grow=grow,
+            blur=blur,
+            invert=invert,
+            extra_mask=extra_mask,
+            temporal_max=temporal_max,
+            skin_mask=skin_mask,
+            protect_mask=protect_mask,
+            apparel_moved_mask=apparel_moved_mask,
+            extra_overrides_skin=extra_overrides_skin,
+            subtract_before=subtract_before,
+            subtract_after=subtract_after,
+            post_subtract_grow=post_subtract_grow,
+            post_subtract_blur=post_subtract_blur,
         )
+        mask_path = ""
+        if save_mask_path:
+            tmp_dir = folder_paths.get_temp_directory()
+            mask_path = os.path.join(tmp_dir, f"minimax_mask_{time.time_ns()}.rmk")
+            write_raw_mask_u8(out_mask, mask_path)
+        return io.NodeOutput(out_mask, mask_path)
 
 
 class MaskVideoPreviewFast(io.ComfyNode):

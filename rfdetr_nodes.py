@@ -290,6 +290,12 @@ class RFDetrAccessoryFast(io.ComfyNode):
                     optional=True,
                     tooltip="Emit masks at 384x384 (model native res, ~7x less RAM at 768x1344; MaskPrepFast upsamples per chunk)",
                 ),
+                io.Boolean.Input(
+                    "keep_model_cached",
+                    default=False,
+                    optional=True,
+                    tooltip="Keep RF-DETR weights cached in RAM across runs (False frees RAM before sampling)",
+                ),
             ],
             outputs=[
                 io.Mask.Output(display_name="mask"),
@@ -323,6 +329,7 @@ class RFDetrAccessoryFast(io.ComfyNode):
         sleeve: bool = False,
         active_frames: int = 0,
         output_native_res: bool = False,
+        keep_model_cached: bool = False,
     ) -> io.NodeOutput:
         always_ids, glove_enabled = resolve_rfdetr_class_ids(
             glasses=glasses,
@@ -355,17 +362,27 @@ class RFDetrAccessoryFast(io.ComfyNode):
             run_dtype = torch.bfloat16 if major >= 8 else torch.float16
         else:
             run_dtype = torch.float32
+        global _PREDICTOR_CACHE
         predictor = _load_rfdetr_predictor(model, batch_size=batch_size, run_dtype=run_dtype)
-        masks = run_rfdetr_accessory_masks(
-            predictor,
-            image,
-            always_ids,
-            glove_enabled=glove_enabled,
-            threshold=threshold,
-            batch_size=batch_size,
-            glove_min_consec_frames=glove_min_consec_frames,
-            active_frames=active_frames,
-            device=run_device,
-            output_native_res=output_native_res,
-        )
+        try:
+            masks = run_rfdetr_accessory_masks(
+                predictor,
+                image,
+                always_ids,
+                glove_enabled=glove_enabled,
+                threshold=threshold,
+                batch_size=batch_size,
+                glove_min_consec_frames=glove_min_consec_frames,
+                active_frames=active_frames,
+                device=run_device,
+                output_native_res=output_native_res,
+            )
+        finally:
+            if not keep_model_cached:
+                _PREDICTOR_CACHE = None
+                del predictor
+                import gc
+                gc.collect()
+                if torch.cuda.is_available():
+                    torch.cuda.empty_cache()
         return io.NodeOutput(masks)

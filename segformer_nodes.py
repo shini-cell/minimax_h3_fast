@@ -247,6 +247,12 @@ class SegFormerClothesFast(io.ComfyNode):
                     optional=True,
                     tooltip="Emit masks at infer_size x infer_size instead of input HxW (~2.5x less RAM at 640; MaskPrepFast upsamples per chunk)",
                 ),
+                io.Boolean.Input(
+                    "keep_model_cached",
+                    default=False,
+                    optional=True,
+                    tooltip="Keep SegFormer weights cached in RAM across runs (False frees RAM before sampling)",
+                ),
             ],
             outputs=[io.Mask.Output(display_name="mask")],
         )
@@ -269,6 +275,7 @@ class SegFormerClothesFast(io.ComfyNode):
         legs: bool = False,
         active_frames: int = 0,
         output_native_res: bool = False,
+        keep_model_cached: bool = False,
     ) -> io.NodeOutput:
         class_ids = resolve_selected_class_ids(
             model,
@@ -289,14 +296,24 @@ class SegFormerClothesFast(io.ComfyNode):
             return io.NodeOutput(
                 torch.zeros((b, oh, ow), dtype=torch.float32, device=comfy.model_management.intermediate_device())
             )
+        global _MODEL_CACHE
         seg_model = _load_segformer_model(model)
-        masks = run_segformer_masks(
-            seg_model,
-            image,
-            class_ids,
-            infer_size=sz,
-            batch_size=batch_size,
-            active_frames=active_frames,
-            output_native_res=output_native_res,
-        )
+        try:
+            masks = run_segformer_masks(
+                seg_model,
+                image,
+                class_ids,
+                infer_size=sz,
+                batch_size=batch_size,
+                active_frames=active_frames,
+                output_native_res=output_native_res,
+            )
+        finally:
+            if not keep_model_cached:
+                _MODEL_CACHE = None
+                del seg_model
+                import gc
+                gc.collect()
+                if torch.cuda.is_available():
+                    torch.cuda.empty_cache()
         return io.NodeOutput(masks)

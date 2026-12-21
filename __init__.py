@@ -62,6 +62,8 @@ class SAM3_DetectFast(io.ComfyNode):
                                  tooltip="Multiply query score by image presence score to suppress absent/occluded false positives"),
                 io.Int.Input("active_frames", display_name="active_frames", default=0, min=0, max=100000, optional=True,
                              tooltip="Only run detection on the first N active frames; padded tail frames copy the last active mask (0 = all frames)"),
+                io.Boolean.Input("keep_mask_cached", display_name="keep_mask_cached", default=False, optional=True,
+                                 tooltip="Keep SAM3 mask tensor cached in RAM across runs (False frees RAM before sampling)"),
             ],
             outputs=[
                 io.Mask.Output("masks"),
@@ -81,6 +83,7 @@ class SAM3_DetectFast(io.ComfyNode):
         detect_size="672",
         presence_gating=False,
         active_frames=0,
+        keep_mask_cached=False,
     ) -> io.NodeOutput:
         global _SAM3_MASK_CACHE
         B, H, W, _ = image.shape
@@ -291,7 +294,7 @@ class SAM3_DetectFast(io.ComfyNode):
                 if s1 - s0 > 1:
                     out[s0 + 1:s1] = torch.maximum(out[s0], out[s1])
 
-        if cache_key is not None:
+        if cache_key is not None and keep_mask_cached:
             active_masks = out[:eff_b].detach().cpu()
             if H > sz or W > sz:
                 cached_buf = torch.empty((eff_b, sz, sz), dtype=torch.bool)
@@ -304,6 +307,8 @@ class SAM3_DetectFast(io.ComfyNode):
             else:
                 cached_buf = (active_masks > 0.5).contiguous()
             _SAM3_MASK_CACHE = (cache_key, cached_buf)
+        elif not keep_mask_cached:
+            _SAM3_MASK_CACHE = None
 
         if 0 < eff_b < B:
             out[eff_b:] = out[eff_b - 1]

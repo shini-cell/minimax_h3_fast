@@ -338,6 +338,7 @@ def stream_decode_composite_save(
     source_video_path: str | None = None,
     skip_first_frames: int = 0,
     anti_brick: bool = False,
+    mask_path: str | None = None,
 ) -> tuple[str, int]:
     """Stream VAE decode blocks, optionally composite over source_video/source_video_path, and encode/mux MP4."""
     if codec not in ("h265-10bit", "h264-8bit"):
@@ -345,8 +346,9 @@ def stream_decode_composite_save(
 
     latent = _unwrap_video_latent(samples)
     use_src_path = bool(source_video_path and str(source_video_path).strip())
+    use_mask_path = bool(mask_path and str(mask_path).strip())
 
-    if mask is not None:
+    if not use_mask_path and mask is not None:
         if mask.ndim == 4:
             mask = mask[..., 0] if mask.shape[-1] in (1, 3, 4) else mask[:, 0]
         elif mask.ndim == 2:
@@ -369,6 +371,7 @@ def stream_decode_composite_save(
 
     proc: subprocess.Popen[bytes] | None = None
     src_reader: FfmpegFrameReader | None = None
+    mask_reader = None
     stderr_file = tempfile.TemporaryFile()
     written = 0
     first_frame_u8: np.ndarray | None = None
@@ -387,7 +390,11 @@ def stream_decode_composite_save(
                     continue
 
                 n_blk, h, w = int(block.shape[0]), int(block.shape[1]), int(block.shape[2])
-                do_composite = mask is not None and (use_src_path or source_video is not None)
+                do_composite = (use_mask_path or mask is not None) and (use_src_path or source_video is not None)
+
+                if do_composite and use_mask_path and mask_reader is None:
+                    from .mask_nodes import RawMaskReader
+                    mask_reader = RawMaskReader(str(mask_path))
 
                 if do_composite and use_src_path and src_reader is None:
                     src_reader = FfmpegFrameReader(
@@ -424,7 +431,6 @@ def stream_decode_composite_save(
                         blk_sub = vit16_seam_lift_torch(blk_sub)
 
                     if do_composite:
-                        assert mask is not None
                         if src_reader is not None:
                             src = src_reader.read_chunk(cnt).to(device=blk_sub.device, dtype=torch.float32)
                         else:
@@ -439,7 +445,11 @@ def stream_decode_composite_save(
                                     src.movedim(-1, 1), size=(h, w), mode="bilinear", align_corners=False
                                 ).movedim(1, -1)
 
-                        m = _slice_pad_frames(mask, f0, f1, cnt).to(device=blk_sub.device, dtype=torch.float32)
+                        if mask_reader is not None:
+                            m = mask_reader.read_chunk(cnt).to(device=blk_sub.device, dtype=torch.float32)
+                        else:
+                            assert mask is not None
+                            m = _slice_pad_frames(mask, f0, f1, cnt).to(device=blk_sub.device, dtype=torch.float32)
                         if (int(m.shape[1]), int(m.shape[2])) != (h, w):
                             m = F.interpolate(
                                 m.unsqueeze(1), size=(h, w), mode="bilinear", align_corners=False
@@ -502,6 +512,8 @@ def stream_decode_composite_save(
     finally:
         if src_reader is not None:
             src_reader.close()
+        if mask_reader is not None:
+            mask_reader.close()
         if proc is not None and proc.poll() is None:
             if proc.stdin is not None and not proc.stdin.closed:
                 try:
@@ -585,6 +597,12 @@ class MiniMaxH3StreamDecodeSave(io.ComfyNode):
                     optional=True,
                     tooltip="Lift ViT-16 unpatchify seam steps on decoded frames before compositing/encoding",
                 ),
+                io.String.Input(
+                    "mask_path",
+                    force_input=True,
+                    optional=True,
+                    tooltip="Stream uint8 mask chunks from a MaskPrepFast .rmk file instead of pinning the full float32 mask in RAM",
+                ),
             ],
             hidden=[io.Hidden.prompt, io.Hidden.extra_pnginfo],
             outputs=[io.String.Output(display_name="video_path")],
@@ -612,6 +630,7 @@ class MiniMaxH3StreamDecodeSave(io.ComfyNode):
         source_video_path: str | None = None,
         skip_first_frames: int = 0,
         anti_brick: bool = False,
+        mask_path: str | None = None,
     ) -> io.NodeOutput:
         latent = _unwrap_video_latent(samples)
         upscale = getattr(vae, "upscale_ratio", 16)
@@ -659,5 +678,6 @@ class MiniMaxH3StreamDecodeSave(io.ComfyNode):
             source_video_path=source_video_path,
             skip_first_frames=skip_first_frames,
             anti_brick=anti_brick,
+            mask_path=mask_path,
         )
         return io.NodeOutput(out_path, ui=ui.PreviewVideo([ui.SavedResult(file, subfolder, folder_type)]))

@@ -545,6 +545,12 @@ class Sapiens2SegFast(io.ComfyNode):
                 io.Boolean.Input("protect_hands", default=True, optional=True, tooltip="Include hands in skin_mask (and Exp 1a anchors)"),
                 io.Boolean.Input("protect_legs", default=True, optional=True, tooltip="Include upper/lower legs in skin_mask"),
                 io.Boolean.Input("protect_feet", default=True, optional=True, tooltip="Include feet in skin_mask"),
+                io.Boolean.Input(
+                    "keep_model_cached",
+                    default=False,
+                    optional=True,
+                    tooltip="Keep Sapiens2 weights cached in RAM across runs (False frees RAM before sampling)",
+                ),
             ],
             outputs=[
                 io.Mask.Output(display_name="mask"),
@@ -584,6 +590,7 @@ class Sapiens2SegFast(io.ComfyNode):
         protect_hands: bool = True,
         protect_legs: bool = True,
         protect_feet: bool = True,
+        keep_model_cached: bool = False,
     ) -> io.NodeOutput:
         class_ids = resolve_sapiens2_class_ids(
             upper_clothing=upper_clothing,
@@ -609,21 +616,31 @@ class Sapiens2SegFast(io.ComfyNode):
             oh, ow = (ih, iw) if output_native_res else (h, w)
             z = torch.zeros((b, oh, ow), dtype=torch.float32, device=comfy.model_management.intermediate_device())
             return io.NodeOutput(z, z.clone(), z.clone())
+        global _MODEL_CACHE
         seg_model = _load_sapiens2_model(model)
-        masks, skin_masks, moved_masks = run_sapiens2_masks(
-            seg_model,
-            image,
-            class_ids,
-            infer_h=ih,
-            infer_w=iw,
-            batch_size=batch_size,
-            active_frames=active_frames,
-            return_skin_mask=True,
-            apparel_cc_filter=apparel_cc_filter,
-            cc_touch_px=cc_touch_px,
-            return_apparel_moved=True,
-            output_native_res=output_native_res,
-            skin_protect_ids=skin_protect_ids,
-            anatomy_anchor_ids=anchor_ids,
-        )
+        try:
+            masks, skin_masks, moved_masks = run_sapiens2_masks(
+                seg_model,
+                image,
+                class_ids,
+                infer_h=ih,
+                infer_w=iw,
+                batch_size=batch_size,
+                active_frames=active_frames,
+                return_skin_mask=True,
+                apparel_cc_filter=apparel_cc_filter,
+                cc_touch_px=cc_touch_px,
+                return_apparel_moved=True,
+                output_native_res=output_native_res,
+                skin_protect_ids=skin_protect_ids,
+                anatomy_anchor_ids=anchor_ids,
+            )
+        finally:
+            if not keep_model_cached:
+                _MODEL_CACHE = None
+                del seg_model
+                import gc
+                gc.collect()
+                if torch.cuda.is_available():
+                    torch.cuda.empty_cache()
         return io.NodeOutput(masks, skin_masks, moved_masks)
