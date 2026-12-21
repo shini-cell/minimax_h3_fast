@@ -227,6 +227,8 @@ class ForegroundGateFast(io.ComfyNode):
                                  tooltip="Skip tracker CPU connected-components hole fill (~2.6% faster, IoU=0.9999)"),
                 io.Boolean.Input("keep_model_cached", default=False,
                                  tooltip="Keep YOLO model cached across runs (False unloads before downstream nodes)"),
+                io.Int.Input("frame_stride", default=1, min=1, max=4, optional=True,
+                             tooltip="1=every frame (tightest, default), 2=every 2nd frame (~2x faster SAM3.1, neighbor max union fill)"),
                 io.Float.Input("target_fps", default=0.0, min=0.0, max=120.0, step=0.5, optional=True,
                                tooltip="Used only with source_video_path (0=native video fps)"),
                 io.Int.Input("skip_first_frames", default=0, min=0, max=100000, optional=True),
@@ -250,6 +252,7 @@ class ForegroundGateFast(io.ComfyNode):
         feather_px: int = 0,
         skip_fill_holes: bool = True,
         keep_model_cached: bool = False,
+        frame_stride: int = 1,
         target_fps: float = 0.0,
         skip_first_frames: int = 0,
         frame_load_cap: int = 0,
@@ -288,8 +291,12 @@ class ForegroundGateFast(io.ComfyNode):
         dtype = model.model.get_dtype()
         sam3_model = model.model.diffusion_model
         init_t = torch.from_numpy(f0_mask.astype(np.float32)).unsqueeze(0).unsqueeze(1).to(device=device, dtype=dtype)
-        view_fwd = _Uint8CHWView(frames_u8)
-        pbar = comfy.utils.ProgressBar(n + (min(int(backward_fix_frames), n) if backward_fix_frames > 1 else 0))
+        stride = max(1, int(frame_stride))
+        fwd_indices = np.arange(0, n, stride, dtype=np.int64)
+        n_fwd = len(fwd_indices)
+        view_fwd = _Uint8CHWView(frames_u8, indices=fwd_indices if stride > 1 else None)
+        rev_len_est = min(max(1, int(backward_fix_frames) // stride), n_fwd) if backward_fix_frames > 0 else 0
+        pbar = comfy.utils.ProgressBar(n_fwd + (rev_len_est if rev_len_est > 1 else 0))
 
         with _maybe_skip_fill_holes(bool(skip_fill_holes)):
             tr_fwd = sam3_model.forward_video(
@@ -305,14 +312,14 @@ class ForegroundGateFast(io.ComfyNode):
             )
             packed = tr_fwd.get("packed_masks")
 
-            rev_len = min(int(backward_fix_frames), n)
+            rev_len = min(max(1, int(backward_fix_frames) // stride), n_fwd) if backward_fix_frames > 0 else 0
             if packed is not None and rev_len > 1:
                 from comfy.ldm.sam3.tracker import unpack_masks
 
                 seed_idx = rev_len - 1
                 seed_bin = unpack_masks(packed[seed_idx : seed_idx + 1, 0]).unsqueeze(1).float()
                 seed_mask = F.interpolate(seed_bin, size=(h, w), mode="nearest").to(device=device, dtype=dtype)
-                rev_indices = np.arange(seed_idx, -1, -1, dtype=np.int64)
+                rev_indices = fwd_indices[:rev_len][::-1].copy()
                 view_rev = _Uint8CHWView(frames_u8, indices=rev_indices)
                 tr_rev = sam3_model.forward_video(
                     images=view_rev,
@@ -330,7 +337,19 @@ class ForegroundGateFast(io.ComfyNode):
                     packed = packed.clone()
                     packed[:rev_len] = packed_rev.flip(0)
 
-        out = _unpack_packed_to_mask_chunked(packed, n, h, w, feather_px=int(feather_px))
+        out = _unpack_packed_to_mask_chunked(packed, n_fwd, h, w, feather_px=int(feather_px))
+        if stride > 1 and n_fwd > 0:
+            full = torch.empty((n, h, w), dtype=torch.float32, device=out.device)
+            for i in range(n_fwd):
+                s0 = int(fwd_indices[i])
+                s1 = int(fwd_indices[i + 1]) if i + 1 < n_fwd else n
+                if i + 1 < n_fwd:
+                    full[s0] = out[i]
+                    for j in range(s0 + 1, s1):
+                        full[j] = torch.maximum(out[i], out[i + 1])
+                else:
+                    full[s0:s1] = out[i]
+            out = full
         if not keep_model_cached:
             comfy.model_management.soft_empty_cache()
         return io.NodeOutput(out)
