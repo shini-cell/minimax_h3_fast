@@ -455,6 +455,7 @@ def prep_mask_single_channel(
     subtract_after: bool = True,
     post_subtract_grow: int = 0,
     post_subtract_blur: int = 0,
+    gate_mask: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Resize, union, protect-subtract (before/after), temporal-max, morph, blur, post-grow/blur, and tail-pad."""
     src = _to_3d_mask(mask_or_image)
@@ -483,6 +484,7 @@ def prep_mask_single_channel(
         and post_subtract_grow <= 0
         and post_subtract_blur <= 0
         and extra_mask is None
+        and gate_mask is None
         and not need_prot
     ):
         return src
@@ -534,6 +536,15 @@ def prep_mask_single_channel(
         _prep_mask_cpu(
             src, out, copy_n, src_h, src_w, out_h, out_w, threshold, grow, blur, invert, pbar=pbar, **pre_kw
         )
+
+    if gate_mask is not None:
+        g_ext = _to_3d_mask(gate_mask)
+        if int(g_ext.shape[0]) > 0:
+            cpu = torch.device("cpu")
+            for s in range(0, copy_n, 16):
+                e = min(s + 16, copy_n)
+                idx = torch.arange(s, e, dtype=torch.long).clamp_(max=int(g_ext.shape[0]) - 1)
+                out[s:e].mul_(_align_chunk_float(g_ext, idx, out_h, out_w, cpu))
 
     if prot is not None and subtract_after:
         for s in range(0, copy_n, 16):
@@ -819,6 +830,8 @@ class MaskPrepFast(io.ComfyNode):
                               tooltip="Hard protection mask (e.g. RFDetrAccessoryFast) subtracted unconditionally"),
                 io.Mask.Input("apparel_moved_mask", optional=True,
                               tooltip="Exp 1a moved Apparel CCs from Sapiens2SegFast; stays protected even when extra_overrides_skin=True"),
+                io.Mask.Input("gate_mask", optional=True,
+                              tooltip="Optional foreground gate multiplied after grow/blur and before Pass 2 subtract_after (post0 -> sub -> post_grow)"),
                 io.Boolean.Input("extra_overrides_skin", default=False, optional=True,
                                  tooltip="When True with extra_mask (e.g. FASHN clothing union), clears skin_mask at extra_mask pixels while keeping apparel_moved_mask & protect_mask locked"),
                 io.Boolean.Input("subtract_before", default=True, optional=True,
@@ -854,6 +867,7 @@ class MaskPrepFast(io.ComfyNode):
         skin_mask: torch.Tensor | None = None,
         protect_mask: torch.Tensor | None = None,
         apparel_moved_mask: torch.Tensor | None = None,
+        gate_mask: torch.Tensor | None = None,
         extra_overrides_skin: bool = False,
         subtract_before: bool = True,
         subtract_after: bool = True,
@@ -880,6 +894,7 @@ class MaskPrepFast(io.ComfyNode):
             subtract_after=subtract_after,
             post_subtract_grow=post_subtract_grow,
             post_subtract_blur=post_subtract_blur,
+            gate_mask=gate_mask,
         )
         mask_path = ""
         if save_mask_path:
