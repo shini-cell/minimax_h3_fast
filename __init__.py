@@ -322,6 +322,7 @@ from .mask_nodes import MaskPrepFast, MaskVideoPreviewFast
 from .segformer_nodes import SegFormerClothesFast
 from .sapiens2_nodes import Sapiens2SegFast
 from .rfdetr_nodes import RFDetrAccessoryFast
+from .foreground_gate_nodes import ForegroundGateFast
 from .stream_decode import MiniMaxH3StreamDecodeSave
 
 
@@ -341,6 +342,7 @@ class MiniMaxH3FastExtension(ComfyExtension):
             SegFormerClothesFast,
             Sapiens2SegFast,
             RFDetrAccessoryFast,
+            ForegroundGateFast,
             MiniMaxH3StreamDecodeSave,
         ]
 

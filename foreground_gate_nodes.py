@@ -1,0 +1,336 @@
+"""Zero-prompt foreground-person gate node: YOLO11l f0 -> native SAM 3.1 VideoTrack (fwd + bwd f0 fix).
+
+Follows minimax_h3_fast RAM optimizations without forking ComfyUI core:
+  - Streams frames as uint8 (or optional source_video_path) into a lazy slice view for SAM 3.1.
+  - Splices forward + backward tracks directly in bit-packed uint8 space (never materializes 2x float32).
+  - Unloads YOLO + SAM 3.1 by default (keep_model_cached=False).
+  - Optional skip_fill_holes skips tracker.fill_holes_in_mask_scores CPU sync (~2.6% faster, IoU=0.9999).
+"""
+
+from __future__ import annotations
+
+import contextlib
+import os
+import threading
+import time
+from typing import Any
+
+import cv2
+import numpy as np
+import torch
+import torch.nn.functional as F
+
+import comfy.model_management
+import comfy.utils
+import folder_paths
+from comfy_api.latest import io
+from comfy.ldm.sam3 import tracker as sam3_tracker
+
+_YOLO_CACHE_LOCK = threading.Lock()
+_YOLO_CACHE: tuple[str, Any] | None = None
+
+
+class _Uint8CHWView:
+    """Lazy [N, 3, H, W] view backed by uint8 NHWC frames (4x less RAM than float32)."""
+
+    def __init__(self, frames_u8: np.ndarray, indices: np.ndarray | None = None) -> None:
+        self._frames = frames_u8
+        self._indices = indices
+        n = len(indices) if indices is not None else int(frames_u8.shape[0])
+        h, w = int(frames_u8.shape[1]), int(frames_u8.shape[2])
+        self.shape = (n, 3, h, w)
+        self.device = torch.device("cpu")
+        self.dtype = torch.float32
+
+    def __getitem__(self, idx: slice | int) -> torch.Tensor:
+        if isinstance(idx, int):
+            ri = int(self._indices[idx]) if self._indices is not None else idx
+            arr = self._frames[ri : ri + 1]
+        elif self._indices is not None:
+            arr = self._frames[self._indices[idx]]
+        else:
+            arr = self._frames[idx]
+        # [B, H, W, 3] uint8 -> [B, 3, H, W] float32 in [0, 1] for only the requested frame(s)
+        return torch.from_numpy(np.ascontiguousarray(arr)).permute(0, 3, 1, 2).float().div_(255.0)
+
+
+@contextlib.contextmanager
+def _maybe_skip_fill_holes(skip: bool):
+    if not skip:
+        yield
+        return
+    orig = sam3_tracker.fill_holes_in_mask_scores
+    sam3_tracker.fill_holes_in_mask_scores = lambda mask, max_area=0: mask
+    try:
+        yield
+    finally:
+        sam3_tracker.fill_holes_in_mask_scores = orig
+
+
+def _resolve_yolo_path(name: str) -> str:
+    if os.path.isfile(name):
+        return name
+    base = folder_paths.models_dir
+    for sub in ("ultralytics", os.path.join("ultralytics", "segm"), "yolo"):
+        cand = os.path.join(base, sub, name)
+        if os.path.isfile(cand):
+            return cand
+    return name
+
+
+def _load_yolo(path: str, use_cache: bool):
+    global _YOLO_CACHE
+    from ultralytics import YOLO
+
+    with _YOLO_CACHE_LOCK:
+        if use_cache and _YOLO_CACHE is not None and _YOLO_CACHE[0] == path:
+            return _YOLO_CACHE[1]
+        model = YOLO(path)
+        if use_cache:
+            _YOLO_CACHE = (path, model)
+        return model
+
+
+def _yolo_f0_person_mask(yolo_model: Any, frame_rgb_u8: np.ndarray, imgsz: int = 640, conf: float = 0.25) -> np.ndarray:
+    bgr = cv2.cvtColor(frame_rgb_u8, cv2.COLOR_RGB2BGR)
+    r = yolo_model.predict(bgr, classes=[0], conf=conf, imgsz=imgsz, verbose=False, retina_masks=True)[0]
+    h, w = frame_rgb_u8.shape[:2]
+    if r.boxes is None or len(r.boxes) == 0 or r.masks is None:
+        return np.zeros((h, w), dtype=bool)
+    boxes = r.boxes.xyxy.cpu().numpy()
+    masks = r.masks.data.cpu().numpy()
+    cx, cy = w * 0.5, h * 0.5
+    areas = (boxes[:, 2] - boxes[:, 0]) * (boxes[:, 3] - boxes[:, 1])
+    centers = np.column_stack(((boxes[:, 0] + boxes[:, 2]) * 0.5, (boxes[:, 1] + boxes[:, 3]) * 0.5))
+    dists = np.sqrt(((centers[:, 0] - cx) / w) ** 2 + ((centers[:, 1] - cy) / h) ** 2)
+    ti = int(np.argmax(areas * np.maximum(0.2, 1.0 - 1.2 * dists)))
+    return cv2.resize(masks[ti], (w, h), interpolation=cv2.INTER_NEAREST) > 0.5
+
+
+def _load_video_u8(path: str, target_fps: float = 0.0, skip_first_frames: int = 0, frame_load_cap: int = 0) -> np.ndarray:
+    cap = cv2.VideoCapture(path)
+    if not cap.isOpened():
+        raise FileNotFoundError(f"Could not open video: {path}")
+    src_fps = cap.get(cv2.CAP_PROP_FPS) or 24.0
+    total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+    start = max(0, int(skip_first_frames))
+    if start > 0:
+        cap.set(cv2.CAP_PROP_POS_FRAMES, start)
+
+    if target_fps > 0 and src_fps > 0 and abs(target_fps - src_fps) > 1e-2:
+        avail = max(0, total - start) if total > 0 else 0
+        dur = avail / src_fps if avail > 0 else 0.0
+        n_out = int(round(dur * target_fps)) if dur > 0 else 0
+        if frame_load_cap > 0:
+            n_out = min(n_out, int(frame_load_cap)) if n_out > 0 else int(frame_load_cap)
+        rel_idxs = np.round((np.arange(n_out) / target_fps) * src_fps).astype(int)
+        if avail > 0:
+            rel_idxs = np.clip(rel_idxs, 0, avail - 1)
+        wanted: dict[int, list[int]] = {}
+        for oi, ri in enumerate(rel_idxs):
+            wanted.setdefault(int(ri), []).append(oi)
+        frames: list[np.ndarray | None] = [None] * n_out
+        max_ri = int(rel_idxs[-1]) if n_out > 0 else -1
+        cur = 0
+        while cur <= max_ri:
+            ok, f = cap.read()
+            if not ok:
+                break
+            if cur in wanted:
+                rgb = cv2.cvtColor(f, cv2.COLOR_BGR2RGB)
+                for oi in wanted[cur]:
+                    frames[oi] = rgb
+            cur += 1
+        cap.release()
+        last = None
+        for i in range(n_out):
+            if frames[i] is None:
+                frames[i] = last
+            else:
+                last = frames[i]
+        return np.stack([f for f in frames if f is not None], axis=0)
+
+    frames_list: list[np.ndarray] = []
+    cap_n = int(frame_load_cap) if frame_load_cap > 0 else 0
+    while True:
+        if cap_n > 0 and len(frames_list) >= cap_n:
+            break
+        ok, f = cap.read()
+        if not ok:
+            break
+        frames_list.append(cv2.cvtColor(f, cv2.COLOR_BGR2RGB))
+    cap.release()
+    if not frames_list:
+        raise ValueError(f"No frames decoded from video: {path}")
+    return np.stack(frames_list, axis=0)
+
+
+def _unpack_packed_to_mask_chunked(
+    packed: torch.Tensor | None,
+    n_frames: int,
+    h: int,
+    w: int,
+    feather_px: int = 0,
+    chunk_size: int = 16,
+) -> torch.Tensor:
+    idev = comfy.model_management.intermediate_device()
+    out = torch.zeros((n_frames, h, w), dtype=torch.float32, device=idev)
+    if packed is None or packed.numel() == 0:
+        return out
+    from comfy.ldm.sam3.tracker import unpack_masks
+
+    k = 0
+    if feather_px > 0:
+        k = int(feather_px) * 2 + 1
+    for s in range(0, n_frames, chunk_size):
+        e = min(s + chunk_size, n_frames)
+        # Union all tracked objects in packed bit space (max_objects=1 normally)
+        u = packed[s:e, 0]
+        if packed.shape[1] > 1:
+            u = u.clone()
+            for oi in range(1, packed.shape[1]):
+                u |= packed[s:e, oi]
+        un = unpack_masks(u).unsqueeze(1).float()  # [C, 1, Hm, Wm]
+        up = F.interpolate(un, size=(h, w), mode="bilinear", align_corners=False)[:, 0]
+        if k > 0:
+            up_np = up.cpu().numpy()
+            up_np = np.stack([cv2.GaussianBlur(up_np[i], (k, k), 0) for i in range(up_np.shape[0])], axis=0)
+            out[s:e] = torch.from_numpy(up_np).to(device=idev, dtype=torch.float32)
+        else:
+            out[s:e] = up.to(device=idev, dtype=torch.float32)
+    return out
+
+
+class ForegroundGateFast(io.ComfyNode):
+    """Main foreground-person gate via YOLO11l f0 + native SAM 3.1 VideoTrack (fwd + bwd f0 fix)."""
+
+    @classmethod
+    def define_schema(cls) -> io.Schema:
+        return io.Schema(
+            node_id="ForegroundGateFast",
+            display_name="Foreground Gate (YOLO+SAM3.1 Fast)",
+            category="mask/minimax",
+            search_aliases=["foreground", "person gate", "sam3 track", "yolo11"],
+            inputs=[
+                io.Model.Input("model", display_name="sam3_model"),
+                io.Image.Input("image", display_name="image", optional=True),
+                io.String.Input("source_video_path", force_input=True, optional=True,
+                                tooltip="Optional video path to stream uint8 frames directly (saves ~4x RAM vs IMAGE tensor)"),
+                io.String.Input("yolo_model", default="yolo11l-seg.pt"),
+                io.Int.Input("yolo_imgsz", default=640, min=320, max=1280, step=32),
+                io.Float.Input("yolo_conf", default=0.25, min=0.05, max=0.95, step=0.05),
+                io.Int.Input("backward_fix_frames", default=16, min=0, max=64,
+                             tooltip="Track backward from f[N-1]->f0 to restore clipped draping cloth on f0 (0=off)"),
+                io.Int.Input("feather_px", default=0, min=0, max=16,
+                             tooltip="Optional soft outer edge Gaussian feather radius in pixels (0=hard gate)"),
+                io.Boolean.Input("skip_fill_holes", default=True,
+                                 tooltip="Skip tracker CPU connected-components hole fill (~2.6% faster, IoU=0.9999)"),
+                io.Boolean.Input("keep_model_cached", default=False,
+                                 tooltip="Keep YOLO model cached across runs (False unloads before downstream nodes)"),
+                io.Float.Input("target_fps", default=0.0, min=0.0, max=120.0, step=0.5, optional=True,
+                               tooltip="Used only with source_video_path (0=native video fps)"),
+                io.Int.Input("skip_first_frames", default=0, min=0, max=100000, optional=True),
+                io.Int.Input("frame_load_cap", default=0, min=0, max=100000, optional=True),
+            ],
+            outputs=[
+                io.Mask.Output("fg_gate"),
+            ],
+        )
+
+    @classmethod
+    def execute(
+        cls,
+        model,
+        image=None,
+        source_video_path: str | None = None,
+        yolo_model: str = "yolo11l-seg.pt",
+        yolo_imgsz: int = 640,
+        yolo_conf: float = 0.25,
+        backward_fix_frames: int = 16,
+        feather_px: int = 0,
+        skip_fill_holes: bool = True,
+        keep_model_cached: bool = False,
+        target_fps: float = 0.0,
+        skip_first_frames: int = 0,
+        frame_load_cap: int = 0,
+    ) -> io.NodeOutput:
+        use_path = bool(source_video_path and str(source_video_path).strip())
+        if use_path:
+            frames_u8 = _load_video_u8(
+                str(source_video_path).strip(),
+                target_fps=float(target_fps),
+                skip_first_frames=int(skip_first_frames),
+                frame_load_cap=int(frame_load_cap),
+            )
+        elif image is not None:
+            # Convert once to uint8 (4x smaller in RAM while SAM 3.1 tracks)
+            frames_u8 = (image[..., :3].detach().cpu().clamp(0.0, 1.0).numpy() * 255.0).round().astype(np.uint8)
+        else:
+            raise ValueError("ForegroundGateFast requires either source_video_path or image")
+
+        n, h, w = int(frames_u8.shape[0]), int(frames_u8.shape[1]), int(frames_u8.shape[2])
+
+        # 1) YOLO11l on f0 only
+        ypath = _resolve_yolo_path(yolo_model)
+        ym = _load_yolo(ypath, use_cache=keep_model_cached)
+        f0_mask = _yolo_f0_person_mask(ym, frames_u8[0], imgsz=int(yolo_imgsz), conf=float(yolo_conf))
+        if not keep_model_cached:
+            del ym
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+
+        if not f0_mask.any():
+            return io.NodeOutput(torch.zeros((n, h, w), dtype=torch.float32, device=comfy.model_management.intermediate_device()))
+
+        # 2) Native SAM 3.1 forward + optional backward f0 fix (bit-packed splice)
+        comfy.model_management.load_model_gpu(model)
+        device = comfy.model_management.get_torch_device()
+        dtype = model.model.get_dtype()
+        sam3_model = model.model.diffusion_model
+        init_t = torch.from_numpy(f0_mask.astype(np.float32)).unsqueeze(0).unsqueeze(1).to(device=device, dtype=dtype)
+        view_fwd = _Uint8CHWView(frames_u8)
+        pbar = comfy.utils.ProgressBar(n + (min(int(backward_fix_frames), n) if backward_fix_frames > 1 else 0))
+
+        with _maybe_skip_fill_holes(bool(skip_fill_holes)):
+            tr_fwd = sam3_model.forward_video(
+                images=view_fwd,
+                initial_masks=init_t,
+                pbar=pbar,
+                text_prompts=None,
+                new_det_thresh=0.5,
+                max_objects=1,
+                detect_interval=0,
+                target_device=device,
+                target_dtype=dtype,
+            )
+            packed = tr_fwd.get("packed_masks")
+
+            rev_len = min(int(backward_fix_frames), n)
+            if packed is not None and rev_len > 1:
+                from comfy.ldm.sam3.tracker import unpack_masks
+
+                seed_idx = rev_len - 1
+                seed_bin = unpack_masks(packed[seed_idx : seed_idx + 1, 0]).unsqueeze(1).float()
+                seed_mask = F.interpolate(seed_bin, size=(h, w), mode="nearest").to(device=device, dtype=dtype)
+                rev_indices = np.arange(seed_idx, -1, -1, dtype=np.int64)
+                view_rev = _Uint8CHWView(frames_u8, indices=rev_indices)
+                tr_rev = sam3_model.forward_video(
+                    images=view_rev,
+                    initial_masks=seed_mask,
+                    pbar=pbar,
+                    text_prompts=None,
+                    new_det_thresh=0.5,
+                    max_objects=1,
+                    detect_interval=0,
+                    target_device=device,
+                    target_dtype=dtype,
+                )
+                packed_rev = tr_rev.get("packed_masks")
+                if packed_rev is not None and packed_rev.shape[0] == rev_len:
+                    packed = packed.clone()
+                    packed[:rev_len] = packed_rev.flip(0)
+
+        out = _unpack_packed_to_mask_chunked(packed, n, h, w, feather_px=int(feather_px))
+        if not keep_model_cached:
+            comfy.model_management.soft_empty_cache()
+        return io.NodeOutput(out)
