@@ -1,6 +1,6 @@
 # minimax_h3_fast
 
-Drop-in fast ComfyUI custom nodes for **MiniMax H3 Reference-to-Video / Inpainting**, **zero-prompt garment/accessory masking** (`Sapiens2SegFast`, `RFDetrAccessoryFast`, `SegFormerClothesFast`), **native SAM 3.1 detection**, and **low-RAM streaming video/mask I/O**. All optimizations are scoped to node execution with zero ComfyUI core edits.
+Drop-in fast ComfyUI custom nodes for **MiniMax H3 Reference-to-Video / Inpainting**, **zero-prompt garment/accessory masking** (`ForegroundGateFast`, `Sapiens2SegFast`, `RFDetrAccessoryFast`, `SegFormerClothesFast`), **native SAM 3.1 detection**, and **low-RAM streaming video/mask I/O**. All optimizations are scoped to node execution with zero ComfyUI core edits.
 
 ## Nodes
 
@@ -21,8 +21,11 @@ Optimized native SAM 3.1 text detector for image/video batches (`image/detection
 ### `LoadVideoFast` — *Load Video (Fast)*
 Fused `ffmpeg` load + rotation-aware resize + `17k + 5` tail-pad node (`video/minimax`) with `as_mask` 1-channel grayscale mode, reusable read-buffer decoding (`readinto`), zero-copy in-place storage shrink on over-estimated duration (no 2× copy spike), VFR drift handling, `skip_first_frames` / `frame_load_cap`, silence-padded audio extraction, and per-node change-epoch fingerprinting (toggling and reverting params like `frame_load_cap`: `0 -> N -> 0` forces a fresh reload instead of hitting older RAM-cache entries, while unchanged runs stay cached and `megapixels`-only changes still hit `SAM3_DetectFast`'s `_SAM3_MASK_CACHE`).
 
+### `ForegroundGateFast` — *Foreground Gate (YOLO+SAM3.1 Fast)*
+Zero-prompt main foreground-person gate (`mask/minimax`) chaining `YOLO11l` on frame 0 into native ComfyUI `SAM 3.1` `forward_video` (forward + optional `backward_fix_frames` `f[N-1]->f0` drape restoration). Streams frames as `uint8` (via `image` or optional `source_video_path`, ~4× less RAM than `float32`), splices fwd+bwd tracks directly in bit-packed space, skips tracker CPU hole-fill by default (`skip_fill_holes=True`, ~2.6% faster, `IoU=0.9999`), unloads YOLO/VRAM cache by default (`keep_model_cached=False`), and supports optional `frame_stride` (`1`–`4` with neighbor `max` union fill) and `feather_px`.
+
 ### `MaskPrepFast` — *Prep Mask (Fast 1-ch)*
-Single-channel mask/image resize, chunk-fused `extra_mask` union (`max`), windowed sliding `temporal_max` gap-fill (zero full-tensor clone; e.g. `3`–`5` fills brief limb-occlusion/strap dropouts without eroding thin lines), optional two-pass protection subtraction (`skin_mask`, `protect_mask`, `apparel_moved_mask`, `extra_overrides_skin`, `subtract_before`, `subtract_after`, chunked Pass 2 upsample without full-res `prot_out`), elliptical `post_subtract_grow` + Gaussian `post_subtract_blur`, `17k + 5` pad/trim, threshold, cross-kernel grow/erode, Gaussian blur, and invert into one `[padded, H, W]` float32 buffer (`mask/minimax`), using chunked depthwise CUDA conv ops when CUDA is available and multi-threaded `cv2.distanceTransform` + `GaussianBlur` on CPU fallback. Optional `save_mask_path=True` writes the prepared mask to a temp raw `uint8` `.rmk` file (`mask_path` output) for ~4 MiB streaming in `MiniMaxH3StreamDecodeSave`.
+Single-channel mask/image resize, chunk-fused `extra_mask` union (`max`), windowed sliding `temporal_max` gap-fill (zero full-tensor clone; e.g. `3`–`5` fills brief limb-occlusion/strap dropouts without eroding thin lines), optional two-pass protection subtraction (`skin_mask`, `protect_mask`, `apparel_moved_mask`, `extra_overrides_skin`, `subtract_before`, `subtract_after`, chunked Pass 2 upsample without full-res `prot_out`), optional `gate_mask` multiplied after `grow/blur` and before Pass 2 `subtract_after` (`post0 -> sub -> post_grow`), elliptical `post_subtract_grow` + Gaussian `post_subtract_blur`, `17k + 5` pad/trim, threshold, cross-kernel grow/erode, Gaussian blur, and invert into one `[padded, H, W]` float32 buffer (`mask/minimax`), using chunked depthwise CUDA conv ops when CUDA is available and multi-threaded `cv2.distanceTransform` + `GaussianBlur` on CPU fallback. Optional `save_mask_path=True` writes the prepared mask to a temp raw `uint8` `.rmk` file (`mask_path` output) for ~4 MiB streaming in `MiniMaxH3StreamDecodeSave`.
 
 ### `Sapiens2SegFast` — *Sapiens2 Body-Part Seg (Fast)*
 Pure-PyTorch batched GPU `Sapiens2-0.4B` 29-class body-part segmentation (`mask/minimax`, auto `fp16` on pre-Ampere / `bf16` on Ampere+, `768x576` default, `1024x768` native, optional `output_native_res`, fp16/bf16 CPU weight cache). Outputs `mask`, strictly disjoint `skin_mask` (with optional per-region `protect_head` / `protect_hair` / `protect_arms` / `protect_hands` / `protect_legs` / `protect_feet` toggles, all default `True`), and `apparel_moved_mask`, with optional Exp 1a connected-component filter (`apparel_cc_filter=True`, `cc_touch_px=3`, anchors filtered to match enabled protect toggles) moving floating `Apparel(1)` accessories (earrings, hair clips, wrist cuffs, bucket hats) into `skin_mask`. Optional `keep_model_cached=False` (default) drops `_MODEL_CACHE` after execution to free RAM before sampling.
@@ -50,7 +53,7 @@ Disk-to-disk `ffmpeg hstack` side-by-side comparison normalizing fps, resolution
 Slow processing nodes report live execution progress via ComfyUI's native `comfy.utils.ProgressBar` (green bar under the node title):
 
 - **`MiniMaxH3ReferenceToVideoFast`:** Tracks Qwen3-VL ViT blocks, LM layers, and Video VAE temporal chunks / spatial tile batches (`0–100%`).
-- **`SAM3_DetectFast`, `Sapiens2SegFast`, `RFDetrAccessoryFast` & `SegFormerClothesFast`:** Tracks sampled detection / segmentation frame batches.
+- **`SAM3_DetectFast`, `ForegroundGateFast`, `Sapiens2SegFast`, `RFDetrAccessoryFast` & `SegFormerClothesFast`:** Tracks sampled detection / tracking / segmentation frame batches.
 - **`LoadVideoFast` & `VideoSaveFast`:** Tracks decoded / encoded `ffmpeg` frame batches.
 - **`MaskPrepFast` & `MaskVideoPreviewFast`:** Tracks CUDA chunks / CPU frames and streamed `ffmpeg` preview chunks.
 - **`MiniMaxH3StreamDecodeSave`:** Tracks decoded VAE frame blocks through audio/metadata muxing.
@@ -80,3 +83,4 @@ git clone https://github.com/shini-cell/minimax_h3_fast.git
 - ComfyUI with `comfy_api.latest`, native MiniMax H3 nodes (`comfy_extras.nodes_minimax_h3`), and native SAM 3 nodes (`comfy_extras.nodes_sam3`).
 - `opencv-python-headless` (in `requirements.txt`).
 - Optional: `rfdetr` (`pip install rfdetr`) only if using `RFDetrAccessoryFast` (lazy-imported).
+- Optional: `ultralytics` (`pip install ultralytics`) only if using `ForegroundGateFast` (lazy-imported).
