@@ -3,10 +3,14 @@
 from __future__ import annotations
 
 import contextlib
+import logging
 import os
 import subprocess
 import tempfile
+import time
 from collections.abc import Iterator
+
+logger = logging.getLogger(__name__)
 
 import comfy.model_management
 import comfy.utils
@@ -378,9 +382,19 @@ def stream_decode_composite_save(
     broken_pipe = False
     sub_chunk = 4
 
+    t_total0 = time.perf_counter()
+    t_dec = t_src = t_comp = t_enc = t_mux = 0.0
+    out_w = out_h = 0
     try:
         with torch.no_grad():
-            for block in iter_vae_decode_blocks(vae, latent, decode_fp16_accum=decode_fp16_accum):
+            block_iter = iter_vae_decode_blocks(vae, latent, decode_fp16_accum=decode_fp16_accum)
+            while True:
+                t0 = time.perf_counter()
+                try:
+                    block = next(block_iter)
+                except StopIteration:
+                    break
+                t_dec += time.perf_counter() - t0
                 check_interrupted()
                 if orig_frames > 0 and written >= orig_frames:
                     break
@@ -390,6 +404,7 @@ def stream_decode_composite_save(
                     continue
 
                 n_blk, h, w = int(block.shape[0]), int(block.shape[1]), int(block.shape[2])
+                out_w, out_h = w, h
                 do_composite = (use_mask_path or mask is not None) and (use_src_path or source_video is not None)
 
                 if do_composite and use_mask_path and mask_reader is None:
@@ -413,8 +428,6 @@ def stream_decode_composite_save(
                         *bt709_input_args(w, h, fps, pix_fmt),
                         *bt709_output_vf_args(),
                         *codec_args,
-                        "-movflags",
-                        "+faststart",
                         "-y",
                         tmp_mp4,
                     ]
@@ -428,11 +441,14 @@ def stream_decode_composite_save(
                     f0, f1 = written + s, written + e
                     blk_sub = block[s:e]
                     if anti_brick:
+                        t_c0 = time.perf_counter()
                         blk_sub = vit16_seam_lift_torch(blk_sub)
+                        t_comp += time.perf_counter() - t_c0
 
                     if do_composite:
+                        t_s0 = time.perf_counter()
                         if src_reader is not None:
-                            src = src_reader.read_chunk(cnt).to(device=blk_sub.device, dtype=torch.float32)
+                            src = src_reader.read_chunk_u8(cnt).to(device=blk_sub.device, dtype=torch.float32).div_(255.0)
                         else:
                             assert source_video is not None
                             src = _slice_pad_frames(source_video, f0, f1, cnt)[..., :3].to(
@@ -450,6 +466,9 @@ def stream_decode_composite_save(
                         else:
                             assert mask is not None
                             m = _slice_pad_frames(mask, f0, f1, cnt).to(device=blk_sub.device, dtype=torch.float32)
+                        t_src += time.perf_counter() - t_s0
+
+                        t_c0 = time.perf_counter()
                         if (int(m.shape[1]), int(m.shape[2])) != (h, w):
                             m = F.interpolate(
                                 m.unsqueeze(1), size=(h, w), mode="bilinear", align_corners=False
@@ -460,7 +479,9 @@ def stream_decode_composite_save(
                         if color_match and color_match_strength > 0.0:
                             blk_f = match_color_unmasked(blk_f, src, m_clamped, strength=color_match_strength)
                         blk_sub = src + m_clamped.unsqueeze(-1) * (blk_f - src)
+                        t_comp += time.perf_counter() - t_c0
 
+                    t_e0 = time.perf_counter()
                     clamped = blk_sub.clamp(0.0, 1.0)
                     if save_metadata and first_frame_u8 is None:
                         first_frame_u8 = (clamped[0] * 255.0).round().to(torch.uint8).cpu().numpy()
@@ -478,6 +499,7 @@ def stream_decode_composite_save(
                     except BrokenPipeError:
                         broken_pipe = True
                         break
+                    t_enc += time.perf_counter() - t_e0
 
                 if broken_pipe:
                     break
@@ -487,15 +509,18 @@ def stream_decode_composite_save(
         if proc is None or written == 0:
             raise RuntimeError("No frames decoded from latent")
 
+        t_e0 = time.perf_counter()
         if proc.stdin is not None and not proc.stdin.closed:
             proc.stdin.close()
         rc = wait_process_cancellable(proc)
+        t_enc += time.perf_counter() - t_e0
         stderr_file.seek(0)
         stderr_data = stderr_file.read()
         if broken_pipe or rc != 0:
             err = stderr_data.decode(errors="replace").strip()
             raise RuntimeError(f"ffmpeg stream encode failed ({rc}): {err}")
 
+        t_m0 = time.perf_counter()
         mux_audio_and_metadata(
             tmp_mp4,
             out_path,
@@ -507,6 +532,11 @@ def stream_decode_composite_save(
         if save_metadata and (prompt or extra_pnginfo) and first_frame_u8 is not None:
             png_path = os.path.splitext(out_path)[0] + ".png"
             write_metadata_png(first_frame_u8, png_path, prompt, extra_pnginfo)
+        t_mux = time.perf_counter() - t_m0
+        logger.info(
+            "[MiniMaxH3StreamDecodeSave] %df %dx%d %s total=%.2fs (dec=%.2fs src=%.2fs comp=%.2fs enc=%.2fs mux=%.2fs)",
+            written, out_w, out_h, codec, time.perf_counter() - t_total0, t_dec, t_src, t_comp, t_enc, t_mux,
+        )
         pbar.update_absolute(written, total=written)
         return str(out_path), written
     finally:
