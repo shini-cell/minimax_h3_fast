@@ -752,39 +752,40 @@ def _make_fast_adaptive_encode(vae_tiling, max_batch, stats):
             result_rows.append(torch.cat(result_row, dim=-1))
         return torch.cat(result_rows, dim=-2)
 
-    state = {"mode": vae_tiling, "preflight_logged": False}
+    state = {"mode": vae_tiling, "preflight_done": False}
 
     def fast_adaptive_encode(self, x):
         mode = state["mode"]
-        h, w = int(x.shape[-2]), int(x.shape[-1])
-        free = comfy.model_management.get_free_memory(x.device)
-        budget = free * 0.80
-        if budget > 0:
-            if mode == "off" and _est_tile_bytes(x, h, w) > budget:
-                logger.info(
-                    "[MiniMaxH3FastRef] Pre-flight VRAM check: untiled %dx%d est %.1f GiB > %.1f GiB budget; starting at tiled_768",
-                    w, h, _est_tile_bytes(x, h, w) / (2 ** 30), budget / (2 ** 30),
-                )
-                state["mode"] = mode = "tiled_768"
-            if mode == "tiled_768" and _est_tile_bytes(x, min(768, h), min(768, w)) > budget:
-                logger.info(
-                    "[MiniMaxH3FastRef] Pre-flight VRAM check: tiled_768 est %.1f GiB > %.1f GiB budget; starting at tiled_512",
-                    _est_tile_bytes(x, min(768, h), min(768, w)) / (2 ** 30), budget / (2 ** 30),
-                )
-                state["mode"] = mode = "tiled_512"
-            if mode == "tiled_512" and _est_tile_bytes(x, min(512, h), min(512, w)) > budget:
-                logger.info(
-                    "[MiniMaxH3FastRef] Pre-flight VRAM check: tiled_512 est %.1f GiB > %.1f GiB budget; starting at tiled_256",
-                    _est_tile_bytes(x, min(512, h), min(512, w)) / (2 ** 30), budget / (2 ** 30),
-                )
-                state["mode"] = mode = "tiled_256"
-
-        if not state["preflight_logged"] and x.device.type == "cuda":
-            state["preflight_logged"] = True
-            torch.cuda.reset_peak_memory_stats(x.device)
-            log_peak = True
-        else:
-            log_peak = False
+        log_peak = False
+        if not state["preflight_done"]:
+            state["preflight_done"] = True
+            h, w = int(x.shape[-2]), int(x.shape[-1])
+            free = comfy.model_management.get_free_memory(x.device)
+            if x.device.type == "cuda":
+                free += max(0, torch.cuda.memory_reserved(x.device) - torch.cuda.memory_allocated(x.device))
+            budget = free * 0.80
+            if budget > 0:
+                if mode == "off" and _est_tile_bytes(x, h, w) > budget:
+                    logger.info(
+                        "[MiniMaxH3FastRef] Pre-flight VRAM check: untiled %dx%d est %.1f GiB > %.1f GiB budget; starting at tiled_768",
+                        w, h, _est_tile_bytes(x, h, w) / (2 ** 30), budget / (2 ** 30),
+                    )
+                    state["mode"] = mode = "tiled_768"
+                if mode == "tiled_768" and _est_tile_bytes(x, min(768, h), min(768, w)) > budget:
+                    logger.info(
+                        "[MiniMaxH3FastRef] Pre-flight VRAM check: tiled_768 est %.1f GiB > %.1f GiB budget; starting at tiled_512",
+                        _est_tile_bytes(x, min(768, h), min(768, w)) / (2 ** 30), budget / (2 ** 30),
+                    )
+                    state["mode"] = mode = "tiled_512"
+                if mode == "tiled_512" and _est_tile_bytes(x, min(512, h), min(512, w)) > budget:
+                    logger.info(
+                        "[MiniMaxH3FastRef] Pre-flight VRAM check: tiled_512 est %.1f GiB > %.1f GiB budget; starting at tiled_256",
+                        _est_tile_bytes(x, min(512, h), min(512, w)) / (2 ** 30), budget / (2 ** 30),
+                    )
+                    state["mode"] = mode = "tiled_256"
+            if x.device.type == "cuda":
+                torch.cuda.reset_peak_memory_stats(x.device)
+                log_peak = True
 
         try:
             if mode == "off":
