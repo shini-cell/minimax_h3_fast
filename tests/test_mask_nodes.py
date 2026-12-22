@@ -604,3 +604,29 @@ def test_render_mask_preview_source_video_path_and_no_input_mutation(sample_mp4:
     probed = probe_video(res[0])
     assert (probed["width"], probed["height"]) == (64, 48)
     assert probed["nb_frames"] == 8
+
+
+def test_render_mask_preview_max_dim_and_frame_stride(sample_mp4: Path, tmp_path: Path):
+    from _ffmpeg import video_encoder_args
+
+    _, enc_nvenc_or_x264 = video_encoder_args("h264-8bit", 23, 64, 64, use_gpu=False, fast_preview=True)
+    assert "ultrafast" in enc_nvenc_or_x264
+    assert "zerolatency" in enc_nvenc_or_x264
+
+    msk = torch.zeros((8, 48, 64), dtype=torch.float32)
+    msk[:, 12:36, 16:48] = 0.5
+    out = tmp_path / "preview_scaled_strided.mp4"
+    render_mask_preview_video(
+        msk,
+        str(out),
+        24.0,
+        source_video_path=str(sample_mp4),
+        skip_first_frames=0,
+        max_dim=32,
+        frame_stride=2,
+        save_metadata=False,
+    )
+    probed = probe_video(str(out))
+    assert (probed["width"], probed["height"]) == (32, 24)
+    assert probed["nb_frames"] == 4
+    assert abs(probed["fps"] - 12.0) < 0.5

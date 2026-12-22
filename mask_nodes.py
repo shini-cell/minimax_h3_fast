@@ -568,6 +568,14 @@ def prep_mask_single_channel(
     return out
 
 
+def _compute_preview_size(w: int, h: int, max_dim: int) -> tuple[int, int]:
+    """Scale (w, h) down so max(w, h) <= max_dim, keeping even dims for yuv420p."""
+    if max_dim <= 0 or max(w, h) <= max_dim:
+        return w, h
+    scale = max_dim / max(w, h)
+    return max(2, (round(w * scale) // 2) * 2), max(2, (round(h * scale) // 2) * 2)
+
+
 def render_mask_preview_video(
     mask: torch.Tensor,
     out_path: str,
@@ -583,6 +591,8 @@ def render_mask_preview_video(
     use_gpu_codec: bool = True,
     source_video_path: str | None = None,
     skip_first_frames: int = 0,
+    max_dim: int = 0,
+    frame_stride: int = 1,
 ) -> str:
     """Stream mask overlay (with video or source_video_path) or raw B&W mask to an H.264 MP4."""
     mask3 = _to_3d_mask(mask)
@@ -590,16 +600,21 @@ def render_mask_preview_video(
     use_path = bool(source_video_path and str(source_video_path).strip())
 
     if use_path:
-        w, h = int(mask3.shape[2]), int(mask3.shape[1])
+        src_w, src_h = int(mask3.shape[2]), int(mask3.shape[1])
     elif video is not None:
         video = _normalize_video(video)
         n = min(n, int(video.shape[0]))
-        w, h = int(video.shape[2]), int(video.shape[1])
+        src_w, src_h = int(video.shape[2]), int(video.shape[1])
     else:
-        w, h = int(mask3.shape[2]), int(mask3.shape[1])
+        src_w, src_h = int(mask3.shape[2]), int(mask3.shape[1])
 
     if n <= 0:
         raise ValueError("render_mask_preview_video requires at least 1 frame")
+
+    w, h = _compute_preview_size(src_w, src_h, int(max_dim))
+    stride = max(1, int(frame_stride))
+    n_out = (n + stride - 1) // stride
+    out_fps = float(fps) / stride
 
     has_overlay = use_path or video is not None
     chunk_size = max(1, int(chunk_size))
@@ -613,10 +628,10 @@ def render_mask_preview_video(
         else None
     )
     pix_fmt = "rgb24" if has_overlay else "gray"
-    _, enc_args = video_encoder_args("h264-8bit", crf, w, h, use_gpu=use_gpu_codec)
+    _, enc_args = video_encoder_args("h264-8bit", crf, w, h, use_gpu=use_gpu_codec, fast_preview=True)
     cmd = [
         find_ffmpeg(),
-        *bt709_input_args(w, h, fps, pix_fmt),
+        *bt709_input_args(w, h, out_fps, pix_fmt),
     ]
     if meta_path is not None:
         cmd.extend(["-f", "ffmetadata", "-i", meta_path, "-map", "0:v", "-map_metadata", "1"])
@@ -635,8 +650,9 @@ def render_mask_preview_video(
         if has_overlay
         else None
     )
+    color_255 = (color_t * 255.0) if color_t is not None else None
 
-    pbar = comfy.utils.ProgressBar(n)
+    pbar = comfy.utils.ProgressBar(n_out)
     check_interrupted()
     src_reader = (
         FfmpegFrameReader(
@@ -645,7 +661,9 @@ def render_mask_preview_video(
             h,
             fps=fps,
             skip_first_frames=skip_first_frames,
-            frame_load_cap=n,
+            frame_load_cap=n_out,
+            scale_flags="fast_bilinear",
+            frame_stride=stride,
         )
         if use_path
         else None
@@ -656,35 +674,41 @@ def render_mask_preview_video(
     first_frame_u8: np.ndarray | None = None
     try:
         with torch.no_grad():
-            for start in range(0, n, chunk_size):
+            for out_s in range(0, n_out, chunk_size):
                 check_interrupted()
-                end = min(start + chunk_size, n)
+                out_e = min(out_s + chunk_size, n_out)
+                cur_n = out_e - out_s
+                m_slice = mask3[out_s * stride : min(out_e * stride, n) : stride]
+                m_c = m_slice.to(device=device, dtype=torch.float32)
+                if (int(m_c.shape[1]), int(m_c.shape[2])) != (h, w):
+                    m_c = F.interpolate(
+                        m_c.unsqueeze(1), size=(h, w), mode="bilinear", align_corners=False
+                    ).squeeze(1)
                 if has_overlay:
+                    alpha = m_c.clamp_(0.0, 1.0).unsqueeze(-1)
                     if src_reader is not None:
-                        vid_c = src_reader.read_chunk(end - start).to(device=device, dtype=torch.float32)
+                        vid_c = src_reader.read_chunk_u8(cur_n).to(device=device, dtype=torch.float32)
+                        assert color_255 is not None
+                        chunk_u8 = (vid_c * (1.0 - alpha) + color_255 * alpha).clamp_(0.0, 255.0).round_().to(torch.uint8)
                     else:
                         assert video is not None
-                        vid_c = video[start:end, :, :, :3].to(device=device, dtype=torch.float32)
+                        assert color_t is not None
+                        vid_c = video[out_s * stride : min(out_e * stride, n) : stride, :, :, :3].to(
+                            device=device, dtype=torch.float32
+                        )
+                        if (int(vid_c.shape[1]), int(vid_c.shape[2])) != (h, w):
+                            vid_c = (
+                                F.interpolate(
+                                    vid_c.permute(0, 3, 1, 2), size=(h, w), mode="bilinear", align_corners=False
+                                )
+                                .permute(0, 2, 3, 1)
+                            )
                         if vid_c.shape[-1] == 1:
                             vid_c = vid_c.expand(-1, -1, -1, 3)
-                    m_c = mask3[start:end].to(device=device, dtype=torch.float32)
-                    if (int(m_c.shape[1]), int(m_c.shape[2])) != (h, w):
-                        m_c = F.interpolate(
-                            m_c.unsqueeze(1), size=(h, w), mode="bilinear", align_corners=False
-                        ).squeeze(1)
-                    alpha = m_c.clamp_(0.0, 1.0).unsqueeze(-1)
-                    chunk_t = vid_c * (1.0 - alpha) + color_t * alpha
+                        chunk_u8 = (vid_c * (1.0 - alpha) + color_t * alpha).clamp_(0.0, 1.0).mul_(255.0).round_().to(torch.uint8)
                 else:
-                    chunk_t = mask3[start:end].float()
-                u8_arr = np.ascontiguousarray(
-                    chunk_t.clamp(0.0, 1.0)
-                    .mul_(255.0)
-                    .round_()
-                    .to(torch.uint8)
-                    .cpu()
-                    .contiguous()
-                    .numpy()
-                )
+                    chunk_u8 = m_c.clamp_(0.0, 1.0).mul_(255.0).round_().to(torch.uint8)
+                u8_arr = chunk_u8.cpu().contiguous().numpy()
                 if save_metadata and first_frame_u8 is None and (prompt or extra_pnginfo):
                     first_frame_u8 = u8_arr[0].copy()
                 try:
@@ -693,7 +717,7 @@ def render_mask_preview_video(
                 except BrokenPipeError:
                     broken_pipe = True
                     break
-                pbar.update_absolute(end, total=n)
+                pbar.update_absolute(out_e, total=n_out)
 
         if proc.stdin is not None and not proc.stdin.closed:
             proc.stdin.close()
@@ -930,6 +954,10 @@ class MaskVideoPreviewFast(io.ComfyNode):
                                 tooltip="Stream overlay frames from disk via ffmpeg instead of pinning LoadVideoFast.images in RAM"),
                 io.Int.Input("skip_first_frames", default=0, min=0, max=100000, optional=True,
                              tooltip="Matches LoadVideoFast skip_first_frames when streaming from source_video_path"),
+                io.Int.Input("max_dim", default=512, min=0, max=4096, optional=True,
+                             tooltip="Cap longest preview edge in pixels (0 = full resolution)"),
+                io.Int.Input("frame_stride", default=1, min=1, max=16, optional=True,
+                             tooltip="Render every Nth frame at fps/N (1 = all frames, 2 = half frame rate)"),
             ],
             hidden=[io.Hidden.prompt, io.Hidden.extra_pnginfo],
             outputs=[io.String.Output(display_name="video_path")],
@@ -950,6 +978,8 @@ class MaskVideoPreviewFast(io.ComfyNode):
         use_gpu_codec: bool = True,
         source_video_path: str | None = None,
         skip_first_frames: int = 0,
+        max_dim: int = 512,
+        frame_stride: int = 1,
     ) -> io.NodeOutput:
         mask3 = _to_3d_mask(mask)
         use_path = bool(source_video_path and str(source_video_path).strip())
@@ -960,6 +990,8 @@ class MaskVideoPreviewFast(io.ComfyNode):
             w, h = int(video.shape[2]), int(video.shape[1])
         else:
             w, h = int(mask3.shape[2]), int(mask3.shape[1])
+
+        w, h = _compute_preview_size(w, h, int(max_dim))
 
         folder_type = io.FolderType.output if save_output else io.FolderType.temp
         base_dir = folder_paths.get_output_directory() if save_output else folder_paths.get_temp_directory()
@@ -988,5 +1020,7 @@ class MaskVideoPreviewFast(io.ComfyNode):
             use_gpu_codec=use_gpu_codec,
             source_video_path=source_video_path,
             skip_first_frames=skip_first_frames,
+            max_dim=max_dim,
+            frame_stride=frame_stride,
         )
         return io.NodeOutput(out_path, ui=ui.PreviewVideo([ui.SavedResult(file, subfolder, folder_type)]))

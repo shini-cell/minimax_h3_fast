@@ -480,6 +480,7 @@ def video_encoder_args(
     width: int,
     height: int,
     use_gpu: bool = True,
+    fast_preview: bool = False,
 ) -> tuple[str, list[str]]:
     """Return (raw_input_pix_fmt, ffmpeg_encoder_args) with optional NVENC auto-fallback."""
     q = str(int(crf))
@@ -522,7 +523,7 @@ def video_encoder_args(
                 "-c:v",
                 "h264_nvenc",
                 "-preset",
-                "p4",
+                "p1" if fast_preview else "p4",
                 "-rc",
                 "vbr",
                 "-cq",
@@ -531,6 +532,19 @@ def video_encoder_args(
                 "0",
                 "-pix_fmt",
                 "yuv420p",
+            ]
+        if fast_preview:
+            return "rgb24", [
+                "-c:v",
+                "libx264",
+                "-pix_fmt",
+                "yuv420p",
+                "-crf",
+                q,
+                "-preset",
+                "ultrafast",
+                "-tune",
+                "zerolatency",
             ]
         return "rgb24", [
             "-c:v",
@@ -554,6 +568,8 @@ def build_decode_video_cmd(
     skip_first_frames: int = 0,
     frame_load_cap: int = 0,
     pix_fmt: str = "rgb24",
+    scale_flags: str = "bicubic",
+    frame_stride: int = 1,
 ) -> list[str]:
     """Build ffmpeg rawvideo decode command matching LoadVideoFast's exact filterchain."""
     vf_parts: list[str] = []
@@ -561,7 +577,10 @@ def build_decode_video_cmd(
         vf_parts.append(f"fps={force_rate}")
     if skip_first_frames and skip_first_frames > 0:
         vf_parts.append(f"trim=start_frame={int(skip_first_frames)},setpts=PTS-STARTPTS")
-    vf_parts.append(f"scale={int(width)}:{int(height)}:flags=bicubic")
+    stride = max(1, int(frame_stride))
+    if stride > 1:
+        vf_parts.append(f"select=not(mod(n\\,{stride})),setpts=N/FRAME_RATE/TB")
+    vf_parts.append(f"scale={int(width)}:{int(height)}:flags={scale_flags}")
     cmd = [find_ffmpeg(), "-v", "error", "-i", str(video_path), "-vf", ",".join(vf_parts)]
     if frame_load_cap and frame_load_cap > 0:
         cmd.extend(["-frames:v", str(int(frame_load_cap))])
@@ -593,6 +612,8 @@ class FfmpegFrameReader:
         fps: float = 0.0,
         skip_first_frames: int = 0,
         frame_load_cap: int = 0,
+        scale_flags: str = "bicubic",
+        frame_stride: int = 1,
     ) -> None:
         self.video_path = str(video_path)
         self.width = int(width)
@@ -602,6 +623,7 @@ class FfmpegFrameReader:
         self._mv = memoryview(self._raw_buf)
         self._u8_view = np.frombuffer(self._raw_buf, dtype=np.uint8).reshape(self.height, self.width, 3)
         self._last_frame: torch.Tensor | None = None
+        self._last_frame_u8: torch.Tensor | None = None
         self._eof = False
         self._eof_checked = False
         self._closed = False
@@ -614,6 +636,8 @@ class FfmpegFrameReader:
             skip_first_frames=skip_first_frames,
             frame_load_cap=frame_load_cap,
             pix_fmt="rgb24",
+            scale_flags=scale_flags,
+            frame_stride=frame_stride,
         )
         self._proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=self._stderr_file)
 
@@ -639,6 +663,32 @@ class FfmpegFrameReader:
         if filled < count:
             assert self._last_frame is not None
             out[filled:] = self._last_frame
+        if self._eof:
+            self._check_eof_status()
+        return out
+
+    def read_chunk_u8(self, count: int) -> torch.Tensor:
+        """Read exactly `count` uint8 RGB frames [count, H, W, 3] in [0, 255], padding last frame at EOF."""
+        out = torch.empty((count, self.height, self.width, 3), dtype=torch.uint8)
+        filled = 0
+        assert self._proc.stdout is not None
+        while filled < count and not self._eof:
+            check_interrupted()
+            got = read_exact_into(self._proc.stdout, self._mv)
+            if got == 0:
+                self._eof = True
+                break
+            if got != self._frame_bytes:
+                raise RuntimeError(f"ffmpeg emitted truncated frame ({got} != {self._frame_bytes} bytes)")
+            out[filled].copy_(torch.from_numpy(self._u8_view))
+            filled += 1
+        if filled > 0:
+            self._last_frame_u8 = out[filled - 1].clone()
+        elif self._last_frame_u8 is None:
+            raise ValueError(f"No video frames decoded from {self.video_path}")
+        if filled < count:
+            assert self._last_frame_u8 is not None
+            out[filled:] = self._last_frame_u8
         if self._eof:
             self._check_eof_status()
         return out
