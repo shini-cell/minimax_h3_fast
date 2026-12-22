@@ -5,12 +5,163 @@ from __future__ import annotations
 import contextlib
 import logging
 import os
+import queue
 import subprocess
 import tempfile
+import threading
 import time
 from collections.abc import Iterator
 
 logger = logging.getLogger(__name__)
+
+
+class _PrefetchSrcMask:
+    """1-thread bounded prefetch reader for disk-streamed src/mask chunks."""
+
+    def __init__(self, src_reader, mask_reader, total_frames: int, batch: int = 4, qsize: int = 2) -> None:
+        self._src_reader = src_reader
+        self._mask_reader = mask_reader
+        self._total = int(total_frames)
+        self._batch = max(1, int(batch))
+        self._q: queue.Queue = queue.Queue(maxsize=max(1, int(qsize)))
+        self._stop = threading.Event()
+        self._src_left: torch.Tensor | None = None
+        self._mask_left: torch.Tensor | None = None
+        self._thread = threading.Thread(target=self._run, daemon=True)
+        self._thread.start()
+
+    def _run(self) -> None:
+        pos = 0
+        try:
+            while not self._stop.is_set() and (self._total <= 0 or pos < self._total):
+                cnt = min(self._batch, self._total - pos) if self._total > 0 else self._batch
+                src_u8 = self._src_reader.read_chunk_u8(cnt)
+                m_f32 = self._mask_reader.read_chunk(cnt) if self._mask_reader is not None else None
+                item = ("ok", src_u8, m_f32)
+                while not self._stop.is_set():
+                    try:
+                        self._q.put(item, timeout=0.1)
+                        break
+                    except queue.Full:
+                        continue
+                pos += cnt
+            while not self._stop.is_set():
+                try:
+                    self._q.put(("eof", None, None), timeout=0.1)
+                    break
+                except queue.Full:
+                    continue
+        except BaseException as exc:
+            while not self._stop.is_set():
+                try:
+                    self._q.put(("err", exc, None), timeout=0.1)
+                    break
+                except queue.Full:
+                    continue
+
+    def take(self, count: int) -> tuple[torch.Tensor, torch.Tensor | None]:
+        src_parts: list[torch.Tensor] = []
+        mask_parts: list[torch.Tensor] = []
+        need = count
+        if self._src_left is not None and self._src_left.shape[0] > 0:
+            n = min(need, int(self._src_left.shape[0]))
+            src_parts.append(self._src_left[:n])
+            self._src_left = self._src_left[n:] if n < self._src_left.shape[0] else None
+            if self._mask_left is not None:
+                mask_parts.append(self._mask_left[:n])
+                self._mask_left = self._mask_left[n:] if n < self._mask_left.shape[0] else None
+            need -= n
+        while need > 0:
+            kind, a, b = self._q.get()
+            if kind == "err":
+                raise a
+            if kind == "eof":
+                if src_parts:
+                    src_parts.append(src_parts[-1][-1:].expand(need, -1, -1, -1).contiguous())
+                    if mask_parts:
+                        mask_parts.append(mask_parts[-1][-1:].expand(need, -1, -1).contiguous())
+                else:
+                    raise EOFError("Prefetch reader hit EOF before reading any frames")
+                break
+            got = int(a.shape[0])
+            n = min(need, got)
+            src_parts.append(a[:n])
+            if n < got:
+                self._src_left = a[n:]
+            if b is not None:
+                mask_parts.append(b[:n])
+                if n < got:
+                    self._mask_left = b[n:]
+            need -= n
+        src_out = src_parts[0] if len(src_parts) == 1 else torch.cat(src_parts, dim=0)
+        mask_out = (
+            (mask_parts[0] if len(mask_parts) == 1 else torch.cat(mask_parts, dim=0))
+            if self._mask_reader is not None
+            else None
+        )
+        return src_out, mask_out
+
+    def close(self) -> None:
+        self._stop.set()
+        while True:
+            try:
+                self._q.get_nowait()
+            except queue.Empty:
+                break
+        self._thread.join(timeout=2.0)
+
+
+class _PipeWriter:
+    """1-thread bounded writer to ffmpeg stdin pipe."""
+
+    def __init__(self, stream, qsize: int = 2) -> None:
+        self._stream = stream
+        self._q: queue.Queue = queue.Queue(maxsize=max(1, int(qsize)))
+        self.broken_pipe = False
+        self.error: BaseException | None = None
+        self._thread = threading.Thread(target=self._run, daemon=True)
+        self._thread.start()
+
+    def _run(self) -> None:
+        try:
+            while True:
+                arr = self._q.get()
+                if arr is None:
+                    break
+                try:
+                    self._stream.write(memoryview(arr))
+                except BrokenPipeError:
+                    self.broken_pipe = True
+                    break
+        except BaseException as exc:
+            self.error = exc
+
+    def write(self, arr: np.ndarray) -> bool:
+        if self.broken_pipe:
+            return False
+        if self.error is not None:
+            raise self.error
+        while True:
+            if self.broken_pipe:
+                return False
+            if self.error is not None:
+                raise self.error
+            try:
+                self._q.put(arr, timeout=0.1)
+                return True
+            except queue.Full:
+                continue
+
+    def close(self) -> None:
+        while not self.broken_pipe and self.error is None:
+            try:
+                self._q.put(None, timeout=0.1)
+                break
+            except queue.Full:
+                continue
+        self._thread.join()
+        if self.error is not None:
+            raise self.error
 
 import comfy.model_management
 import comfy.utils
@@ -376,6 +527,8 @@ def stream_decode_composite_save(
     proc: subprocess.Popen[bytes] | None = None
     src_reader: FfmpegFrameReader | None = None
     mask_reader = None
+    prefetch: _PrefetchSrcMask | None = None
+    pipe_writer: _PipeWriter | None = None
     stderr_file = tempfile.TemporaryFile()
     written = 0
     first_frame_u8: np.ndarray | None = None
@@ -420,6 +573,7 @@ def stream_decode_composite_save(
                         skip_first_frames=skip_first_frames,
                         frame_load_cap=orig_frames if orig_frames > 0 else 0,
                     )
+                    prefetch = _PrefetchSrcMask(src_reader, mask_reader, orig_frames, batch=sub_chunk, qsize=2)
 
                 if proc is None:
                     pix_fmt, codec_args = video_encoder_args(codec, crf, w, h, use_gpu=use_gpu_codec)
@@ -432,6 +586,8 @@ def stream_decode_composite_save(
                         tmp_mp4,
                     ]
                     proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stderr=stderr_file)
+                    assert proc.stdin is not None
+                    pipe_writer = _PipeWriter(proc.stdin, qsize=2)
 
                 # Sub-chunk 4 frames at a time to bound color_match/composite VRAM and CPU staging peak.
                 for s in range(0, n_blk, sub_chunk):
@@ -447,25 +603,34 @@ def stream_decode_composite_save(
 
                     if do_composite:
                         t_s0 = time.perf_counter()
-                        if src_reader is not None:
-                            src = src_reader.read_chunk_u8(cnt).to(device=blk_sub.device, dtype=torch.float32).div_(255.0)
+                        if prefetch is not None:
+                            src_u8, m_pref = prefetch.take(cnt)
+                            src = src_u8.to(device=blk_sub.device, dtype=torch.float32).div_(255.0)
+                            if m_pref is not None:
+                                m = m_pref.to(device=blk_sub.device, dtype=torch.float32)
+                            else:
+                                assert mask is not None
+                                m = _slice_pad_frames(mask, f0, f1, cnt).to(device=blk_sub.device, dtype=torch.float32)
                         else:
-                            assert source_video is not None
-                            src = _slice_pad_frames(source_video, f0, f1, cnt)[..., :3].to(
-                                device=blk_sub.device, dtype=torch.float32
-                            )
-                            if src.shape[-1] == 1:
-                                src = src.expand(-1, -1, -1, 3)
-                            if (int(src.shape[1]), int(src.shape[2])) != (h, w):
-                                src = F.interpolate(
-                                    src.movedim(-1, 1), size=(h, w), mode="bilinear", align_corners=False
-                                ).movedim(1, -1)
+                            if src_reader is not None:
+                                src = src_reader.read_chunk_u8(cnt).to(device=blk_sub.device, dtype=torch.float32).div_(255.0)
+                            else:
+                                assert source_video is not None
+                                src = _slice_pad_frames(source_video, f0, f1, cnt)[..., :3].to(
+                                    device=blk_sub.device, dtype=torch.float32
+                                )
+                                if src.shape[-1] == 1:
+                                    src = src.expand(-1, -1, -1, 3)
+                                if (int(src.shape[1]), int(src.shape[2])) != (h, w):
+                                    src = F.interpolate(
+                                        src.movedim(-1, 1), size=(h, w), mode="bilinear", align_corners=False
+                                    ).movedim(1, -1)
 
-                        if mask_reader is not None:
-                            m = mask_reader.read_chunk(cnt).to(device=blk_sub.device, dtype=torch.float32)
-                        else:
-                            assert mask is not None
-                            m = _slice_pad_frames(mask, f0, f1, cnt).to(device=blk_sub.device, dtype=torch.float32)
+                            if mask_reader is not None:
+                                m = mask_reader.read_chunk(cnt).to(device=blk_sub.device, dtype=torch.float32)
+                            else:
+                                assert mask is not None
+                                m = _slice_pad_frames(mask, f0, f1, cnt).to(device=blk_sub.device, dtype=torch.float32)
                         t_src += time.perf_counter() - t_s0
 
                         t_c0 = time.perf_counter()
@@ -487,16 +652,14 @@ def stream_decode_composite_save(
                         first_frame_u8 = (clamped[0] * 255.0).round().to(torch.uint8).cpu().numpy()
 
                     if codec == "h265-10bit":
-                        arr = np.ascontiguousarray(
-                            clamped.mul_(65535.0).round_().to(torch.uint16).cpu().numpy().astype("<u2", copy=False)
-                        )
+                        arr = clamped.mul_(65535.0).round_().to(torch.uint16).cpu().numpy().astype("<u2", copy=False)
                     else:
-                        arr = np.ascontiguousarray(clamped.mul_(255.0).round_().to(torch.uint8).cpu().numpy())
+                        arr = clamped.mul_(255.0).round_().to(torch.uint8).cpu().numpy()
+                    if not arr.flags.c_contiguous:
+                        arr = np.ascontiguousarray(arr)
 
-                    try:
-                        assert proc.stdin is not None
-                        proc.stdin.write(memoryview(arr))
-                    except BrokenPipeError:
+                    assert pipe_writer is not None
+                    if not pipe_writer.write(arr):
                         broken_pipe = True
                         break
                     t_enc += time.perf_counter() - t_e0
@@ -510,6 +673,11 @@ def stream_decode_composite_save(
             raise RuntimeError("No frames decoded from latent")
 
         t_e0 = time.perf_counter()
+        if pipe_writer is not None:
+            pipe_writer.close()
+            if pipe_writer.broken_pipe:
+                broken_pipe = True
+            pipe_writer = None
         if proc.stdin is not None and not proc.stdin.closed:
             proc.stdin.close()
         rc = wait_process_cancellable(proc)
@@ -540,6 +708,10 @@ def stream_decode_composite_save(
         pbar.update_absolute(written, total=written)
         return str(out_path), written
     finally:
+        if prefetch is not None:
+            prefetch.close()
+        if pipe_writer is not None:
+            pipe_writer._q.put_nowait(None) if not pipe_writer._q.full() else None
         if src_reader is not None:
             src_reader.close()
         if mask_reader is not None:
