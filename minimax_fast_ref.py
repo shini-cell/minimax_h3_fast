@@ -752,14 +752,15 @@ def _make_fast_adaptive_encode(vae_tiling, max_batch, stats):
             result_rows.append(torch.cat(result_row, dim=-1))
         return torch.cat(result_rows, dim=-2)
 
-    state = {"mode": vae_tiling, "preflight_done": False}
+    state = {"mode": vae_tiling, "preflight_shapes": set()}
 
     def fast_adaptive_encode(self, x):
         mode = state["mode"]
         log_peak = False
-        if not state["preflight_done"]:
-            state["preflight_done"] = True
-            h, w = int(x.shape[-2]), int(x.shape[-1])
+        h, w = int(x.shape[-2]), int(x.shape[-1])
+        shape_key = (x.shape[2] > 1, h, w)
+        if shape_key not in state["preflight_shapes"]:
+            state["preflight_shapes"].add(shape_key)
             free = comfy.model_management.get_free_memory(x.device)
             if x.device.type == "cuda":
                 free += max(0, torch.cuda.memory_reserved(x.device) - torch.cuda.memory_allocated(x.device))
