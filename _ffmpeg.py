@@ -671,17 +671,21 @@ class FfmpegFrameReader:
         """Read exactly `count` uint8 RGB frames [count, H, W, 3] in [0, 255], padding last frame at EOF."""
         out = torch.empty((count, self.height, self.width, 3), dtype=torch.uint8)
         filled = 0
-        assert self._proc.stdout is not None
-        while filled < count and not self._eof:
+        if not self._eof:
+            assert self._proc.stdout is not None
             check_interrupted()
-            got = read_exact_into(self._proc.stdout, self._mv)
+            mv = memoryview(out.numpy()).cast("B")
+            got = read_exact_into(self._proc.stdout, mv)
             if got == 0:
                 self._eof = True
-                break
-            if got != self._frame_bytes:
-                raise RuntimeError(f"ffmpeg emitted truncated frame ({got} != {self._frame_bytes} bytes)")
-            out[filled].copy_(torch.from_numpy(self._u8_view))
-            filled += 1
+            elif got % self._frame_bytes != 0:
+                raise RuntimeError(
+                    f"ffmpeg emitted truncated frame ({got % self._frame_bytes} != {self._frame_bytes} bytes)"
+                )
+            else:
+                filled = got // self._frame_bytes
+                if filled < count:
+                    self._eof = True
         if filled > 0:
             self._last_frame_u8 = out[filled - 1].clone()
         elif self._last_frame_u8 is None:
