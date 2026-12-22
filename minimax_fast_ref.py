@@ -680,6 +680,11 @@ def _make_fast_adaptive_encode(vae_tiling, max_batch, stats):
     - 'tiled_512': 512x512 tiles (batched), OOM falls back to tiled_256
     - 'tiled_256': exact stock 256x256 tile geometry, batched along dim=0
     """
+    def _est_tile_bytes(x, tile_h, tile_w):
+        tile_area = (tile_h * tile_w) / (256.0 * 256.0)
+        per_tile_mb = (150 if x.shape[2] == 1 else 1400) * tile_area * x.shape[0]
+        return max(1, int(per_tile_mb * (2 ** 20)))
+
     def run_tiled(self, x, tile_size, max_b):
         orig_tile_size = self.tile_size
         self.tile_size = tile_size
@@ -695,10 +700,9 @@ def _make_fast_adaptive_encode(vae_tiling, max_batch, stats):
             for i, (i_pos, i_len) in enumerate(zip(y_idx, y_len))
             for j, (j_pos, j_len) in enumerate(zip(x_idx, x_len))
         ]
-        tile_area = (y_len[0] * x_len[0]) / (256.0 * 256.0)
-        per_tile_mb = (150 if x.shape[2] == 1 else 1400) * tile_area * x.shape[0]
+        per_tile_bytes = _est_tile_bytes(x, y_len[0], x_len[0])
         free = comfy.model_management.get_free_memory(x.device)
-        batch = max(1, min(max_b, len(coords), int(free // max(1, int(per_tile_mb * (2 ** 20))))))
+        batch = max(1, min(max_b, len(coords), int(free // per_tile_bytes)))
         stats["eff_batch"] = max(stats["eff_batch"], batch)
 
         encoded = [None] * len(coords)
@@ -748,39 +752,78 @@ def _make_fast_adaptive_encode(vae_tiling, max_batch, stats):
             result_rows.append(torch.cat(result_row, dim=-1))
         return torch.cat(result_rows, dim=-2)
 
-    state = {"mode": vae_tiling}
+    state = {"mode": vae_tiling, "preflight_logged": False}
 
     def fast_adaptive_encode(self, x):
         mode = state["mode"]
-        if mode == "off":
-            try:
-                stats["eff_mode"] = "off"
-                return self._encode_moments(x)
-            except torch.cuda.OutOfMemoryError:
-                comfy.model_management.soft_empty_cache()
-                logger.info("[MiniMaxH3FastRef] Untiled VAE encode OOM; falling back to tiled_768")
+        h, w = int(x.shape[-2]), int(x.shape[-1])
+        free = comfy.model_management.get_free_memory(x.device)
+        budget = free * 0.80
+        if budget > 0:
+            if mode == "off" and _est_tile_bytes(x, h, w) > budget:
+                logger.info(
+                    "[MiniMaxH3FastRef] Pre-flight VRAM check: untiled %dx%d est %.1f GiB > %.1f GiB budget; starting at tiled_768",
+                    w, h, _est_tile_bytes(x, h, w) / (2 ** 30), budget / (2 ** 30),
+                )
                 state["mode"] = mode = "tiled_768"
-
-        if mode == "tiled_768":
-            try:
-                stats["eff_mode"] = "tiled_768"
-                return run_tiled(self, x, 768, max_batch)
-            except torch.cuda.OutOfMemoryError:
-                comfy.model_management.soft_empty_cache()
-                logger.info("[MiniMaxH3FastRef] tiled_768 VAE encode OOM; falling back to tiled_512")
+            if mode == "tiled_768" and _est_tile_bytes(x, min(768, h), min(768, w)) > budget:
+                logger.info(
+                    "[MiniMaxH3FastRef] Pre-flight VRAM check: tiled_768 est %.1f GiB > %.1f GiB budget; starting at tiled_512",
+                    _est_tile_bytes(x, min(768, h), min(768, w)) / (2 ** 30), budget / (2 ** 30),
+                )
                 state["mode"] = mode = "tiled_512"
-
-        if mode == "tiled_512":
-            try:
-                stats["eff_mode"] = "tiled_512"
-                return run_tiled(self, x, 512, max_batch)
-            except torch.cuda.OutOfMemoryError:
-                comfy.model_management.soft_empty_cache()
-                logger.info("[MiniMaxH3FastRef] tiled_512 VAE encode OOM; falling back to tiled_256")
+            if mode == "tiled_512" and _est_tile_bytes(x, min(512, h), min(512, w)) > budget:
+                logger.info(
+                    "[MiniMaxH3FastRef] Pre-flight VRAM check: tiled_512 est %.1f GiB > %.1f GiB budget; starting at tiled_256",
+                    _est_tile_bytes(x, min(512, h), min(512, w)) / (2 ** 30), budget / (2 ** 30),
+                )
                 state["mode"] = mode = "tiled_256"
 
-        stats["eff_mode"] = "tiled_256"
-        return run_tiled(self, x, self.tile_size, max_batch)
+        if not state["preflight_logged"] and x.device.type == "cuda":
+            state["preflight_logged"] = True
+            torch.cuda.reset_peak_memory_stats(x.device)
+            log_peak = True
+        else:
+            log_peak = False
+
+        try:
+            if mode == "off":
+                try:
+                    stats["eff_mode"] = "off"
+                    return self._encode_moments(x)
+                except torch.cuda.OutOfMemoryError:
+                    comfy.model_management.soft_empty_cache()
+                    logger.info("[MiniMaxH3FastRef] Untiled VAE encode OOM; falling back to tiled_768")
+                    state["mode"] = mode = "tiled_768"
+
+            if mode == "tiled_768":
+                try:
+                    stats["eff_mode"] = "tiled_768"
+                    return run_tiled(self, x, 768, max_batch)
+                except torch.cuda.OutOfMemoryError:
+                    comfy.model_management.soft_empty_cache()
+                    logger.info("[MiniMaxH3FastRef] tiled_768 VAE encode OOM; falling back to tiled_512")
+                    state["mode"] = mode = "tiled_512"
+
+            if mode == "tiled_512":
+                try:
+                    stats["eff_mode"] = "tiled_512"
+                    return run_tiled(self, x, 512, max_batch)
+                except torch.cuda.OutOfMemoryError:
+                    comfy.model_management.soft_empty_cache()
+                    logger.info("[MiniMaxH3FastRef] tiled_512 VAE encode OOM; falling back to tiled_256")
+                    state["mode"] = mode = "tiled_256"
+
+            stats["eff_mode"] = "tiled_256"
+            return run_tiled(self, x, self.tile_size, max_batch)
+        finally:
+            if log_peak:
+                logger.info(
+                    "[MiniMaxH3FastRef] VAE encode peak VRAM: %.2f GiB (mode=%s, shape=%s)",
+                    torch.cuda.max_memory_allocated(x.device) / (2 ** 30),
+                    stats["eff_mode"],
+                    tuple(x.shape),
+                )
 
     return fast_adaptive_encode
 

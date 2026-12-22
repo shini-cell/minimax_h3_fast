@@ -9,7 +9,7 @@ Drop-in faster replacement for ComfyUI's `MiniMaxH3ReferenceToVideo` (`model/con
 
 - **Fast preprocessing:** Trims reference video to `17k + 5` length, samples only 2 fps frames for Qwen3-VL, and resizes 17-frame reference clips on GPU inside `encode_temporal` instead of allocating a resized full video in CPU RAM.
 - **Batched Qwen3-VL + native quant matmuls:** Batches equal-size video blocks into chunked ViT forwards (capped at 8 blocks per forward to bound activation VRAM), replaces dense LM causal masks with native `is_causal=True` SDPA, runs in BF16, unlocks native NVFP4/INT8 quantized matmuls (`qwen_precision="bf16_force_nvfp4"` / `"bf16_quant"`), and hooks `MiniMaxH3V2V`'s `recording_clip` so temporal-window re-encodes stay fast.
-- **Faster Video VAE encode & >1 MP Option A inpaint:** Runs Qwen3-VL before Video VAE with fused `fp16_conv3d`, configurable spatial tiling (`tiled_768` / `tiled_512` / `tiled_256` / `off`), and `encode_inpaint_latent` support for full-res `ref_video_latent` (>768x1344) while keeping `minimax_refs` at 768x1344.
+- **Faster Video VAE encode & >1 MP Option A inpaint:** Runs Qwen3-VL before Video VAE with fused `fp16_conv3d`, configurable spatial tiling (`tiled_768` / `tiled_512` / `tiled_256` / `off`) with pre-flight VRAM tier prediction (`0.80` budget against `1400 MB × tile_area` + peak VRAM log for calibration) and `try/except OOM` fallback, and `encode_inpaint_latent` support for full-res `ref_video_latent` (>768x1344) while keeping `minimax_refs` at 768x1344.
 
 ### `SAM3_DetectFast` — *SAM3 Detect (Fast)*
 Optimized native SAM 3.1 text detector for image/video batches (`image/detection`).
