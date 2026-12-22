@@ -568,11 +568,11 @@ def prep_mask_single_channel(
     return out
 
 
-def _compute_preview_size(w: int, h: int, max_dim: int) -> tuple[int, int]:
-    """Scale (w, h) down so max(w, h) <= max_dim, keeping even dims for yuv420p."""
-    if max_dim <= 0 or max(w, h) <= max_dim:
+def _compute_preview_size(w: int, h: int, min_dim: int) -> tuple[int, int]:
+    """Scale (w, h) down so min(w, h) <= min_dim, keeping even dims for yuv420p."""
+    if min_dim <= 0 or min(w, h) <= min_dim:
         return w, h
-    scale = max_dim / max(w, h)
+    scale = min_dim / min(w, h)
     return max(2, (round(w * scale) // 2) * 2), max(2, (round(h * scale) // 2) * 2)
 
 
@@ -591,7 +591,7 @@ def render_mask_preview_video(
     use_gpu_codec: bool = True,
     source_video_path: str | None = None,
     skip_first_frames: int = 0,
-    max_dim: int = 0,
+    min_dim: int = 0,
     frame_stride: int = 1,
 ) -> str:
     """Stream mask overlay (with video or source_video_path) or raw B&W mask to an H.264 MP4."""
@@ -611,7 +611,7 @@ def render_mask_preview_video(
     if n <= 0:
         raise ValueError("render_mask_preview_video requires at least 1 frame")
 
-    w, h = _compute_preview_size(src_w, src_h, int(max_dim))
+    w, h = _compute_preview_size(src_w, src_h, int(min_dim))
     stride = max(1, int(frame_stride))
     n_out = (n + stride - 1) // stride
     out_fps = float(fps) / stride
@@ -948,14 +948,14 @@ class MaskVideoPreviewFast(io.ComfyNode):
                 io.Image.Input("video", optional=True),
                 io.Int.Input("active_frames", default=0, min=0, max=100000, optional=True),
                 io.Boolean.Input("save_metadata", default=True, optional=True),
-                io.Boolean.Input("use_gpu_codec", default=True, optional=True,
-                                 tooltip="Use NVIDIA NVENC (h264_nvenc) when available; auto-falls back to libx264"),
+                io.Boolean.Input("use_gpu_codec", default=False, optional=True,
+                                 tooltip="Use NVIDIA NVENC (h264_nvenc -preset p1) when available; default False uses faster libx264 ultrafast+zerolatency"),
                 io.String.Input("source_video_path", force_input=True, optional=True,
                                 tooltip="Stream overlay frames from disk via ffmpeg instead of pinning LoadVideoFast.images in RAM"),
                 io.Int.Input("skip_first_frames", default=0, min=0, max=100000, optional=True,
                              tooltip="Matches LoadVideoFast skip_first_frames when streaming from source_video_path"),
-                io.Int.Input("max_dim", default=512, min=0, max=4096, optional=True,
-                             tooltip="Cap longest preview edge in pixels (0 = full resolution)"),
+                io.Int.Input("min_dim", default=768, min=0, max=4096, optional=True,
+                             tooltip="Cap shortest preview edge in pixels (0 = full resolution; 768 -> 768x1364, 1364x768, 768x768)"),
                 io.Int.Input("frame_stride", default=1, min=1, max=16, optional=True,
                              tooltip="Render every Nth frame at fps/N (1 = all frames, 2 = half frame rate)"),
             ],
@@ -975,10 +975,10 @@ class MaskVideoPreviewFast(io.ComfyNode):
         video: torch.Tensor | None = None,
         active_frames: int = 0,
         save_metadata: bool = True,
-        use_gpu_codec: bool = True,
+        use_gpu_codec: bool = False,
         source_video_path: str | None = None,
         skip_first_frames: int = 0,
-        max_dim: int = 512,
+        min_dim: int = 768,
         frame_stride: int = 1,
     ) -> io.NodeOutput:
         mask3 = _to_3d_mask(mask)
@@ -991,7 +991,7 @@ class MaskVideoPreviewFast(io.ComfyNode):
         else:
             w, h = int(mask3.shape[2]), int(mask3.shape[1])
 
-        w, h = _compute_preview_size(w, h, int(max_dim))
+        w, h = _compute_preview_size(w, h, int(min_dim))
 
         folder_type = io.FolderType.output if save_output else io.FolderType.temp
         base_dir = folder_paths.get_output_directory() if save_output else folder_paths.get_temp_directory()
@@ -1020,7 +1020,7 @@ class MaskVideoPreviewFast(io.ComfyNode):
             use_gpu_codec=use_gpu_codec,
             source_video_path=source_video_path,
             skip_first_frames=skip_first_frames,
-            max_dim=max_dim,
+            min_dim=min_dim,
             frame_stride=frame_stride,
         )
         return io.NodeOutput(out_path, ui=ui.PreviewVideo([ui.SavedResult(file, subfolder, folder_type)]))

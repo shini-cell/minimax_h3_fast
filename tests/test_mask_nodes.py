@@ -606,12 +606,19 @@ def test_render_mask_preview_source_video_path_and_no_input_mutation(sample_mp4:
     assert probed["nb_frames"] == 8
 
 
-def test_render_mask_preview_max_dim_and_frame_stride(sample_mp4: Path, tmp_path: Path):
+def test_render_mask_preview_min_dim_and_frame_stride(sample_mp4: Path, tmp_path: Path):
     from _ffmpeg import video_encoder_args
+    from mask_nodes import _compute_preview_size
 
-    _, enc_nvenc_or_x264 = video_encoder_args("h264-8bit", 23, 64, 64, use_gpu=False, fast_preview=True)
-    assert "ultrafast" in enc_nvenc_or_x264
-    assert "zerolatency" in enc_nvenc_or_x264
+    assert _compute_preview_size(1920, 1080, 768) == (1364, 768)
+    assert _compute_preview_size(1080, 1920, 768) == (768, 1364)
+    assert _compute_preview_size(1080, 1080, 768) == (768, 768)
+    assert _compute_preview_size(1440, 1080, 768) == (1024, 768)
+    assert _compute_preview_size(640, 480, 768) == (640, 480)
+
+    _, enc_x264 = video_encoder_args("h264-8bit", 23, 64, 64, use_gpu=False, fast_preview=True)
+    assert "ultrafast" in enc_x264
+    assert "zerolatency" in enc_x264
 
     msk = torch.zeros((8, 48, 64), dtype=torch.float32)
     msk[:, 12:36, 16:48] = 0.5
@@ -622,8 +629,9 @@ def test_render_mask_preview_max_dim_and_frame_stride(sample_mp4: Path, tmp_path
         24.0,
         source_video_path=str(sample_mp4),
         skip_first_frames=0,
-        max_dim=32,
+        min_dim=24,
         frame_stride=2,
+        use_gpu_codec=False,
         save_metadata=False,
     )
     probed = probe_video(str(out))
