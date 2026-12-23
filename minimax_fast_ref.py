@@ -1377,13 +1377,17 @@ class MiniMaxH3ReferenceToVideoFast(io.ComfyNode):
         cache_mb = sum(t.numel() * t.element_size() for _, t in _VAE_LATENT_CACHE.values()) / 1e6
         gpu_name = torch.cuda.get_device_name(0) if torch.cuda.is_available() else "cpu"
         logger.info(
+            "[MiniMaxH3FastRef] VAE cache: %d/%d hit (%.1f MB)",
+            cache_hits, cache_total, cache_mb,
+        )
+        logger.info(
             "[MiniMaxH3FastRef] [%s] prep=%.2fs clip=%.2fs(load=%.2f vit=%.2f lm=%.2f tok=%d q=%d %s) "
-            "vae=%.2fs(load=%.2f enc=%.2f dtype=%s fp16c3d=%s mode=%s b=%d cache=%d/%d(%.1fMB)) total=%.2fs",
+            "vae=%.2fs(load=%.2f enc=%.2f dtype=%s fp16c3d=%s mode=%s b=%d) total=%.2fs",
             gpu_name,
             t_prep - t0,
             t_clip - t_prep, stats["clip_load"], stats["vit"], stats["lm"], stats["seq_len"], stats["quant_layers"], clip_mem,
             t_vae - t_clip, stats["vae_load"], vae_enc_s, stats["vae_dtype"], stats["fp16_conv3d"],
-            stats["eff_mode"], stats["eff_batch"], cache_hits, cache_total, cache_mb,
+            stats["eff_mode"], stats["eff_batch"],
             t_vae - t0,
         )
         return io.NodeOutput(cond, latent, ref_video_latent)
