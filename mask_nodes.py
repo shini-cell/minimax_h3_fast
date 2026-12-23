@@ -398,6 +398,7 @@ def _build_protect_mask(
     *,
     skin_mask: torch.Tensor | None = None,
     protect_mask: torch.Tensor | None = None,
+    protect_mask_2: torch.Tensor | None = None,
     apparel_moved_mask: torch.Tensor | None = None,
     extra_mask: torch.Tensor | None = None,
     extra_overrides_skin: bool = False,
@@ -407,6 +408,7 @@ def _build_protect_mask(
     cpu = torch.device("cpu")
     skin_ext = _to_3d_mask(skin_mask) if skin_mask is not None else None
     prot_ext = _to_3d_mask(protect_mask) if protect_mask is not None else None
+    prot2_ext = _to_3d_mask(protect_mask_2) if protect_mask_2 is not None else None
     moved_ext = _to_3d_mask(apparel_moved_mask) if apparel_moved_mask is not None else None
     extra_ext = _to_3d_mask(extra_mask) if (extra_overrides_skin and extra_mask is not None) else None
 
@@ -433,6 +435,9 @@ def _build_protect_mask(
         if prot_ext is not None and int(prot_ext.shape[0]) > 0:
             idx = torch.arange(s, e, dtype=torch.long).clamp_(max=int(prot_ext.shape[0]) - 1)
             p_chunk |= _align_chunk_float(prot_ext, idx, out_h, out_w, cpu) > threshold
+        if prot2_ext is not None and int(prot2_ext.shape[0]) > 0:
+            idx = torch.arange(s, e, dtype=torch.long).clamp_(max=int(prot2_ext.shape[0]) - 1)
+            p_chunk |= _align_chunk_float(prot2_ext, idx, out_h, out_w, cpu) > threshold
     return prot
 
 
@@ -449,6 +454,7 @@ def prep_mask_single_channel(
     temporal_max: int = 0,
     skin_mask: torch.Tensor | None = None,
     protect_mask: torch.Tensor | None = None,
+    protect_mask_2: torch.Tensor | None = None,
     apparel_moved_mask: torch.Tensor | None = None,
     extra_overrides_skin: bool = False,
     subtract_before: bool = True,
@@ -465,7 +471,7 @@ def prep_mask_single_channel(
     out_n = target_frames if target_frames > 0 else src_n
 
     need_prot = (
-        (skin_mask is not None or protect_mask is not None or apparel_moved_mask is not None)
+        (skin_mask is not None or protect_mask is not None or protect_mask_2 is not None or apparel_moved_mask is not None)
         and (subtract_before or subtract_after)
     )
 
@@ -507,6 +513,7 @@ def prep_mask_single_channel(
             threshold,
             skin_mask=skin_mask,
             protect_mask=protect_mask,
+            protect_mask_2=protect_mask_2,
             apparel_moved_mask=apparel_moved_mask,
             extra_mask=extra_mask,
             extra_overrides_skin=extra_overrides_skin,
@@ -852,6 +859,8 @@ class MaskPrepFast(io.ComfyNode):
                               tooltip="Base skin/hair/limbs mask subtracted before/after grow (cleared where extra_mask is active if extra_overrides_skin=True)"),
                 io.Mask.Input("protect_mask", optional=True,
                               tooltip="Hard protection mask (e.g. RFDetrAccessoryFast) subtracted unconditionally"),
+                io.Mask.Input("protect_mask_2", optional=True,
+                              tooltip="Second hard protection mask (e.g. SegFormerClothesFast FASHN protect_mask) unioned on-the-fly with protect_mask"),
                 io.Mask.Input("apparel_moved_mask", optional=True,
                               tooltip="Exp 1a moved Apparel CCs from Sapiens2SegFast; stays protected even when extra_overrides_skin=True"),
                 io.Mask.Input("gate_mask", optional=True,
@@ -890,6 +899,7 @@ class MaskPrepFast(io.ComfyNode):
         temporal_max: int = 0,
         skin_mask: torch.Tensor | None = None,
         protect_mask: torch.Tensor | None = None,
+        protect_mask_2: torch.Tensor | None = None,
         apparel_moved_mask: torch.Tensor | None = None,
         gate_mask: torch.Tensor | None = None,
         extra_overrides_skin: bool = False,
@@ -912,6 +922,7 @@ class MaskPrepFast(io.ComfyNode):
             temporal_max=temporal_max,
             skin_mask=skin_mask,
             protect_mask=protect_mask,
+            protect_mask_2=protect_mask_2,
             apparel_moved_mask=apparel_moved_mask,
             extra_overrides_skin=extra_overrides_skin,
             subtract_before=subtract_before,
