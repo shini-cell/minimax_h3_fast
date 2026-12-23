@@ -462,6 +462,8 @@ def prep_mask_single_channel(
     post_subtract_grow: int = 0,
     post_subtract_blur: int = 0,
     gate_mask: torch.Tensor | None = None,
+    gate_grow: int = 0,
+    gate_blur: int = 0,
 ) -> torch.Tensor:
     """Resize, union, protect-subtract (before/after), temporal-max, morph, blur, post-grow/blur, and tail-pad."""
     src = _to_3d_mask(mask_or_image)
@@ -551,7 +553,11 @@ def prep_mask_single_channel(
             for s in range(0, copy_n, 16):
                 e = min(s + 16, copy_n)
                 idx = torch.arange(s, e, dtype=torch.long).clamp_(max=int(g_ext.shape[0]) - 1)
-                out[s:e].mul_(_align_chunk_float(g_ext, idx, out_h, out_w, cpu))
+                g_chunk = _align_chunk_float(g_ext, idx, out_h, out_w, cpu)
+                if gate_grow > 0 or gate_blur > 0:
+                    g_chunk = g_chunk.clone()
+                    _post_dilate_blur_frames(g_chunk, int(g_chunk.shape[0]), gate_grow, gate_blur)
+                out[s:e].mul_(g_chunk)
 
     if prot is not None and subtract_after:
         for s in range(0, copy_n, 16):
@@ -877,6 +883,10 @@ class MaskPrepFast(io.ComfyNode):
                              tooltip="Gaussian blur radius (px) after post_subtract_grow (0=off)"),
                 io.Boolean.Input("save_mask_path", default=False, optional=True,
                                  tooltip="Write prepared mask to a temp uint8 file for disk streaming in MiniMaxH3StreamDecodeSave (~4 MiB RAM during sampling)"),
+                io.Int.Input("gate_grow", default=0, min=0, max=128, optional=True,
+                             tooltip="Elliptical dilate radius (px) applied to gate_mask before Pass 2 protect subtraction (0=off)"),
+                io.Int.Input("gate_blur", default=0, min=0, max=128, optional=True,
+                             tooltip="Gaussian blur radius (px) applied to gate_mask before Pass 2 protect subtraction (0=off)"),
             ],
             outputs=[
                 io.Mask.Output(display_name="mask"),
@@ -908,6 +918,8 @@ class MaskPrepFast(io.ComfyNode):
         post_subtract_grow: int = 0,
         post_subtract_blur: int = 0,
         save_mask_path: bool = False,
+        gate_grow: int = 0,
+        gate_blur: int = 0,
     ) -> io.NodeOutput:
         out_mask = prep_mask_single_channel(
             mask,
@@ -930,6 +942,8 @@ class MaskPrepFast(io.ComfyNode):
             post_subtract_grow=post_subtract_grow,
             post_subtract_blur=post_subtract_blur,
             gate_mask=gate_mask,
+            gate_grow=gate_grow,
+            gate_blur=gate_blur,
         )
         mask_path = ""
         if save_mask_path:
