@@ -193,7 +193,7 @@ def test_load_video_skip_and_cap(sample_mp4: Path, monkeypatch: pytest.MonkeyPat
         as_mask=False,
         resolution_steps=32,
     )
-    images, mask, orig_frames, padded_frames, width, height, audio, fps, mp, video_path = res.args
+    images, mask, orig_frames, padded_frames, width, height, audio, fps, mp, video_path, skip_out = res.args
 
     assert orig_frames == 10
     assert padded_frames == pad_17k5(10) == 22
@@ -207,6 +207,7 @@ def test_load_video_skip_and_cap(sample_mp4: Path, monkeypatch: pytest.MonkeyPat
     assert fps == pytest.approx(24.0)
     assert mp == pytest.approx(0.02)
     assert video_path == str(sample_mp4)
+    assert skip_out == 5
 
 
 def test_load_video_fingerprint_epoch_invalidates_reverted_params(sample_mp4: Path, monkeypatch: pytest.MonkeyPatch):

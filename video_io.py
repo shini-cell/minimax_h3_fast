@@ -282,6 +282,7 @@ class LoadVideoFast(io.ComfyNode):
                 io.Float.Output("fps"),
                 io.Float.Output("megapixels"),
                 io.String.Output("video_path"),
+                io.Int.Output("skip_first_frames"),
             ],
         )
 
@@ -344,6 +345,7 @@ class LoadVideoFast(io.ComfyNode):
             fps,
             float(megapixels),
             video_path,
+            int(skip_first_frames),
             ui=preview,
         )
 

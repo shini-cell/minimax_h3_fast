@@ -11,6 +11,8 @@ from __future__ import annotations
 
 import contextlib
 import os
+import subprocess
+import tempfile
 import threading
 import time
 from typing import Any
@@ -25,6 +27,11 @@ import comfy.utils
 import folder_paths
 from comfy_api.latest import io
 from comfy.ldm.sam3 import tracker as sam3_tracker
+
+try:
+    from ._ffmpeg import build_decode_video_cmd, check_interrupted, probe_video, read_exact_into
+except ImportError:
+    from _ffmpeg import build_decode_video_cmd, check_interrupted, probe_video, read_exact_into
 
 _YOLO_CACHE_LOCK = threading.Lock()
 _YOLO_CACHE: tuple[str, Any] | None = None
@@ -108,58 +115,55 @@ def _yolo_f0_person_mask(yolo_model: Any, frame_rgb_u8: np.ndarray, imgsz: int =
 
 
 def _load_video_u8(path: str, target_fps: float = 0.0, skip_first_frames: int = 0, frame_load_cap: int = 0) -> np.ndarray:
-    cap = cv2.VideoCapture(path)
-    if not cap.isOpened():
+    """Decode uint8 RGB frames via LoadVideoFast's exact ffmpeg filterchain (fps -> trim -> frames:v)."""
+    if not os.path.exists(path):
         raise FileNotFoundError(f"Could not open video: {path}")
-    src_fps = cap.get(cv2.CAP_PROP_FPS) or 24.0
-    total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
-    start = max(0, int(skip_first_frames))
-    if start > 0:
-        cap.set(cv2.CAP_PROP_POS_FRAMES, start)
-
-    if target_fps > 0 and src_fps > 0 and abs(target_fps - src_fps) > 1e-2:
-        avail = max(0, total - start) if total > 0 else 0
-        dur = avail / src_fps if avail > 0 else 0.0
-        n_out = int(round(dur * target_fps)) if dur > 0 else 0
-        if frame_load_cap > 0:
-            n_out = min(n_out, int(frame_load_cap)) if n_out > 0 else int(frame_load_cap)
-        rel_idxs = np.round((np.arange(n_out) / target_fps) * src_fps).astype(int)
-        if avail > 0:
-            rel_idxs = np.clip(rel_idxs, 0, avail - 1)
-        wanted: dict[int, list[int]] = {}
-        for oi, ri in enumerate(rel_idxs):
-            wanted.setdefault(int(ri), []).append(oi)
-        frames: list[np.ndarray | None] = [None] * n_out
-        max_ri = int(rel_idxs[-1]) if n_out > 0 else -1
-        cur = 0
-        while cur <= max_ri:
-            ok, f = cap.read()
-            if not ok:
-                break
-            if cur in wanted:
-                rgb = cv2.cvtColor(f, cv2.COLOR_BGR2RGB)
-                for oi in wanted[cur]:
-                    frames[oi] = rgb
-            cur += 1
-        cap.release()
-        last = None
-        for i in range(n_out):
-            if frames[i] is None:
-                frames[i] = last
-            else:
-                last = frames[i]
-        return np.stack([f for f in frames if f is not None], axis=0)
-
+    probe = probe_video(path)
+    w, h = int(probe["width"]), int(probe["height"])
+    if w <= 0 or h <= 0:
+        raise ValueError(f"Invalid video dimensions ({w}x{h}) for {path}")
+    cmd = build_decode_video_cmd(
+        path,
+        w,
+        h,
+        force_rate=float(target_fps) if target_fps and target_fps > 0 else 0.0,
+        skip_first_frames=max(0, int(skip_first_frames)),
+        frame_load_cap=max(0, int(frame_load_cap)),
+        pix_fmt="rgb24",
+    )
+    frame_bytes = h * w * 3
+    raw_buf = bytearray(frame_bytes)
+    mv = memoryview(raw_buf)
+    frame_view = np.frombuffer(raw_buf, dtype=np.uint8).reshape(h, w, 3)
     frames_list: list[np.ndarray] = []
-    cap_n = int(frame_load_cap) if frame_load_cap > 0 else 0
-    while True:
-        if cap_n > 0 and len(frames_list) >= cap_n:
-            break
-        ok, f = cap.read()
-        if not ok:
-            break
-        frames_list.append(cv2.cvtColor(f, cv2.COLOR_BGR2RGB))
-    cap.release()
+    stderr_file = tempfile.TemporaryFile()
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=stderr_file)
+    try:
+        assert proc.stdout is not None
+        while True:
+            check_interrupted()
+            got = read_exact_into(proc.stdout, mv)
+            if got == 0:
+                break
+            if got != frame_bytes:
+                raise RuntimeError(f"ffmpeg emitted truncated frame ({got} != {frame_bytes} bytes)")
+            frames_list.append(frame_view.copy())
+        proc.stdout.close()
+        rc = proc.wait()
+        if rc != 0:
+            stderr_file.seek(0)
+            err = stderr_file.read().decode(errors="replace").strip()
+            raise RuntimeError(f"ffmpeg decode failed ({rc}): {err}")
+    except BaseException:
+        if proc.stdout is not None and not proc.stdout.closed:
+            proc.stdout.close()
+        if proc.poll() is None:
+            proc.kill()
+        proc.wait()
+        raise
+    finally:
+        mv.release()
+        stderr_file.close()
     if not frames_list:
         raise ValueError(f"No frames decoded from video: {path}")
     return np.stack(frames_list, axis=0)
@@ -266,8 +270,10 @@ class ForegroundGateFast(io.ComfyNode):
                 frame_load_cap=int(frame_load_cap),
             )
         elif image is not None:
-            # Convert once to uint8 (4x smaller in RAM while SAM 3.1 tracks)
-            frames_u8 = (image[..., :3].detach().cpu().clamp(0.0, 1.0).numpy() * 255.0).round().astype(np.uint8)
+            # Slice to required frames before uint8 conversion so tail-pad frames are never tracked
+            cap_n = int(frame_load_cap)
+            src_img = image[:cap_n] if cap_n > 0 and image.shape[0] > cap_n else image
+            frames_u8 = (src_img[..., :3].detach().cpu().clamp(0.0, 1.0).numpy() * 255.0).round().astype(np.uint8)
         else:
             raise ValueError("ForegroundGateFast requires either source_video_path or image")
 
