@@ -56,6 +56,27 @@ _FASHN_MAP: dict[str, tuple[int, ...]] = {
     "legs": (14,),
 }
 
+_CLOTHES_PROTECT_MAP: dict[str, tuple[int, ...]] = {
+    "protect_arms": (14, 15),
+    "protect_hands": (),
+    "protect_legs": (12, 13),
+    "protect_feet": (),
+}
+
+_FASHION_PROTECT_MAP: dict[str, tuple[int, ...]] = {
+    "protect_arms": (),
+    "protect_hands": (),
+    "protect_legs": (),
+    "protect_feet": (),
+}
+
+_FASHN_PROTECT_MAP: dict[str, tuple[int, ...]] = {
+    "protect_arms": (12,),
+    "protect_hands": (13,),
+    "protect_legs": (14,),
+    "protect_feet": (15,),
+}
+
 _IMAGENET_MEAN = (0.485, 0.456, 0.406)
 _IMAGENET_STD = (0.229, 0.224, 0.225)
 
@@ -101,6 +122,35 @@ def resolve_selected_class_ids(
     return sorted(ids)
 
 
+def resolve_protect_class_ids(
+    model_name: str,
+    *,
+    protect_arms: bool = False,
+    protect_hands: bool = False,
+    protect_legs: bool = False,
+    protect_feet: bool = False,
+) -> list[int]:
+    """Return sorted limb/skin protection class IDs for the chosen SegFormer checkpoint."""
+    low = model_name.lower()
+    if "fashn" in low:
+        cmap = _FASHN_PROTECT_MAP
+    elif "fashion" in low:
+        cmap = _FASHION_PROTECT_MAP
+    else:
+        cmap = _CLOTHES_PROTECT_MAP
+    flags = {
+        "protect_arms": protect_arms,
+        "protect_hands": protect_hands,
+        "protect_legs": protect_legs,
+        "protect_feet": protect_feet,
+    }
+    ids: set[int] = set()
+    for key, enabled in flags.items():
+        if enabled:
+            ids.update(cmap[key])
+    return sorted(ids)
+
+
 def _model_local_dir(model_name: str) -> str:
     safe_name = model_name.replace("/", "__")
     return os.path.join(folder_paths.models_dir, "segformer", safe_name)
@@ -132,28 +182,37 @@ def run_segformer_masks(
     image: torch.Tensor,
     class_ids: list[int],
     *,
+    protect_class_ids: list[int] | None = None,
     infer_size: int = 512,
     batch_size: int = 8,
     active_frames: int = 0,
     device: torch.device | None = None,
     output_native_res: bool = False,
-) -> torch.Tensor:
-    """Run batched SegFormer inference and return [B, H, W] float32 masks."""
+) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+    """Run batched SegFormer inference and return [B, H, W] float32 mask (or (mask, protect_mask))."""
     b, h, w = int(image.shape[0]), int(image.shape[1]), int(image.shape[2])
     out_h, out_w = (infer_size, infer_size) if output_native_res else (h, w)
     idev = comfy.model_management.intermediate_device()
     eff_b = b if not active_frames or active_frames <= 0 else min(active_frames, b)
+    want_protect = bool(protect_class_ids)
     out = torch.zeros((b, out_h, out_w), dtype=torch.float32, device=idev)
-    if eff_b == 0 or not class_ids:
-        return out
+    prot = torch.zeros((b, out_h, out_w), dtype=torch.float32, device=idev) if want_protect else None
+    if eff_b == 0 or (not class_ids and not want_protect):
+        return (out, prot) if want_protect else out
 
     run_device = device if device is not None else comfy.model_management.get_torch_device()
     use_fp16 = run_device.type == "cuda"
     run_dtype = torch.float16 if use_fp16 else torch.float32
 
-    num_labels = int(getattr(getattr(model, "config", None), "num_labels", max(class_ids) + 1))
-    lut = torch.zeros(max(num_labels, max(class_ids) + 1), dtype=torch.bool, device=run_device)
-    lut[torch.tensor(class_ids, dtype=torch.long, device=run_device)] = True
+    all_ids = class_ids + (protect_class_ids or [])
+    num_labels = max(int(getattr(getattr(model, "config", None), "num_labels", max(all_ids) + 1)), max(all_ids) + 1)
+    lut = torch.zeros(num_labels, dtype=torch.bool, device=run_device)
+    if class_ids:
+        lut[torch.tensor(class_ids, dtype=torch.long, device=run_device)] = True
+    prot_lut = None
+    if want_protect:
+        prot_lut = torch.zeros(num_labels, dtype=torch.bool, device=run_device)
+        prot_lut[torch.tensor(protect_class_ids, dtype=torch.long, device=run_device)] = True
 
     mean = torch.tensor(_IMAGENET_MEAN, device=run_device, dtype=torch.float32).view(1, 3, 1, 1)
     std = torch.tensor(_IMAGENET_STD, device=run_device, dtype=torch.float32).view(1, 3, 1, 1)
@@ -179,7 +238,10 @@ def run_segformer_masks(
                     logits = F.interpolate(logits.float(), size=(out_h, out_w), mode="bilinear", align_corners=False)
                 preds = logits.argmax(dim=1)
                 del logits
-                out[start:end] = lut[preds].float().to(idev)
+                if class_ids:
+                    out[start:end] = lut[preds].float().to(idev)
+                if want_protect:
+                    prot[start:end] = prot_lut[preds].float().to(idev)
                 pbar.update(end - start)
     finally:
         # Keep cached weights in run_dtype on CPU (~2x less RAM vs fp32).
@@ -189,7 +251,9 @@ def run_segformer_masks(
 
     if 0 < eff_b < b:
         out[eff_b:] = out[eff_b - 1]
-    return out
+        if want_protect:
+            prot[eff_b:] = prot[eff_b - 1]
+    return (out, prot) if want_protect else out
 
 
 class SegFormerClothesFast(io.ComfyNode):
@@ -253,8 +317,35 @@ class SegFormerClothesFast(io.ComfyNode):
                     optional=True,
                     tooltip="Keep SegFormer weights cached in RAM across runs (False frees RAM before sampling)",
                 ),
+                io.Boolean.Input(
+                    "protect_arms",
+                    default=False,
+                    optional=True,
+                    tooltip="Emit arms in protect_mask from the same pass (FASHN/clothes models)",
+                ),
+                io.Boolean.Input(
+                    "protect_hands",
+                    default=False,
+                    optional=True,
+                    tooltip="Emit hands in protect_mask from the same pass (FASHN only)",
+                ),
+                io.Boolean.Input(
+                    "protect_legs",
+                    default=False,
+                    optional=True,
+                    tooltip="Emit legs in protect_mask from the same pass (FASHN/clothes models)",
+                ),
+                io.Boolean.Input(
+                    "protect_feet",
+                    default=False,
+                    optional=True,
+                    tooltip="Emit feet in protect_mask from the same pass (FASHN only)",
+                ),
             ],
-            outputs=[io.Mask.Output(display_name="mask")],
+            outputs=[
+                io.Mask.Output(display_name="mask"),
+                io.Mask.Output(display_name="protect_mask"),
+            ],
         )
 
     @classmethod
@@ -276,6 +367,10 @@ class SegFormerClothesFast(io.ComfyNode):
         active_frames: int = 0,
         output_native_res: bool = False,
         keep_model_cached: bool = False,
+        protect_arms: bool = False,
+        protect_hands: bool = False,
+        protect_legs: bool = False,
+        protect_feet: bool = False,
     ) -> io.NodeOutput:
         class_ids = resolve_selected_class_ids(
             model,
@@ -289,25 +384,38 @@ class SegFormerClothesFast(io.ComfyNode):
             arms=arms,
             legs=legs,
         )
+        protect_class_ids = resolve_protect_class_ids(
+            model,
+            protect_arms=protect_arms,
+            protect_hands=protect_hands,
+            protect_legs=protect_legs,
+            protect_feet=protect_feet,
+        )
         sz = int(infer_size)
-        if not class_ids:
-            b, h, w = int(image.shape[0]), int(image.shape[1]), int(image.shape[2])
-            oh, ow = (sz, sz) if output_native_res else (h, w)
-            return io.NodeOutput(
-                torch.zeros((b, oh, ow), dtype=torch.float32, device=comfy.model_management.intermediate_device())
-            )
+        b, h, w = int(image.shape[0]), int(image.shape[1]), int(image.shape[2])
+        oh, ow = (sz, sz) if output_native_res else (h, w)
+        idev = comfy.model_management.intermediate_device()
+        if not class_ids and not protect_class_ids:
+            zeros = torch.zeros((b, oh, ow), dtype=torch.float32, device=idev)
+            return io.NodeOutput(zeros, zeros.clone())
         global _MODEL_CACHE
         seg_model = _load_segformer_model(model)
         try:
-            masks = run_segformer_masks(
+            res = run_segformer_masks(
                 seg_model,
                 image,
                 class_ids,
+                protect_class_ids=protect_class_ids,
                 infer_size=sz,
                 batch_size=batch_size,
                 active_frames=active_frames,
                 output_native_res=output_native_res,
             )
+            if protect_class_ids:
+                masks, protect_mask = res
+            else:
+                masks = res
+                protect_mask = torch.zeros((b, oh, ow), dtype=torch.float32, device=idev)
         finally:
             if not keep_model_cached:
                 _MODEL_CACHE = None
@@ -316,4 +424,4 @@ class SegFormerClothesFast(io.ComfyNode):
                 gc.collect()
                 if torch.cuda.is_available():
                     torch.cuda.empty_cache()
-        return io.NodeOutput(masks)
+        return io.NodeOutput(masks, protect_mask)

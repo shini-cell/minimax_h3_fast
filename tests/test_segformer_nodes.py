@@ -8,6 +8,7 @@ import torch
 
 from segformer_nodes import (
     SegFormerClothesFast,
+    resolve_protect_class_ids,
     resolve_selected_class_ids,
     run_segformer_masks,
 )
@@ -107,9 +108,10 @@ def test_run_segformer_masks_batching_and_active_frames():
 def test_segformer_node_schema_and_empty_selection():
     schema = SegFormerClothesFast.define_schema()
     assert schema.node_id == "SegFormerClothesFast"
+    assert [o.display_name for o in schema.outputs] == ["mask", "protect_mask"]
 
     images = torch.rand((2, 16, 16, 3), dtype=torch.float32)
-    out = SegFormerClothesFast.execute(
+    out, prot = SegFormerClothesFast.execute(
         image=images,
         model="sayeed99/segformer-b3-fashion",
         upper_clothes=False,
@@ -121,6 +123,53 @@ def test_segformer_node_schema_and_empty_selection():
         trim_details=False,
         arms=False,
         legs=False,
-    )[0]
+    )
     assert out.shape == (2, 16, 16)
+    assert prot.shape == (2, 16, 16)
     assert float(out.sum()) == 0.0
+    assert float(prot.sum()) == 0.0
+
+
+def test_resolve_protect_class_ids():
+    assert resolve_protect_class_ids("fashn-ai/fashn-human-parser") == []
+    assert resolve_protect_class_ids(
+        "fashn-ai/fashn-human-parser", protect_arms=True, protect_legs=True
+    ) == [12, 14]
+    assert resolve_protect_class_ids(
+        "fashn-ai/fashn-human-parser",
+        protect_arms=True,
+        protect_hands=True,
+        protect_legs=True,
+        protect_feet=True,
+    ) == [12, 13, 14, 15]
+    assert resolve_protect_class_ids(
+        "sayeed99/segformer_b3_clothes", protect_arms=True, protect_legs=True, protect_hands=True
+    ) == [12, 13, 14, 15]
+    assert resolve_protect_class_ids(
+        "sayeed99/segformer-b3-fashion", protect_arms=True, protect_legs=True
+    ) == []
+
+
+def test_run_segformer_masks_fused_protect_single_pass():
+    model = _FakeSegFormerModel(num_labels=18, pred_class_left=3, pred_class_right=12)
+    images = torch.rand((5, 32, 48, 3), dtype=torch.float32)
+
+    mask, prot = run_segformer_masks(
+        model,
+        images,
+        class_ids=[3],
+        protect_class_ids=[12, 14],
+        infer_size=32,
+        batch_size=2,
+        active_frames=3,
+        device=torch.device("cpu"),
+    )
+    assert model.call_batches == [2, 1]  # single pass
+    assert mask.shape == (5, 32, 48)
+    assert prot.shape == (5, 32, 48)
+    assert float(mask[:3, :, :20].mean()) == 1.0
+    assert float(mask[:3, :, 28:].mean()) == 0.0
+    assert float(prot[:3, :, :20].mean()) == 0.0
+    assert float(prot[:3, :, 28:].mean()) == 1.0
+    assert torch.equal(prot[3], prot[2])
+    assert torch.equal(prot[4], prot[2])
