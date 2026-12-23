@@ -18,11 +18,14 @@ Optimizations (all scoped to this node's execution, zero core file edits):
    latent directly instead of running a duplicate VAEEncode (when canvas <= 768x1344).
 """
 
+from collections import OrderedDict
 import contextlib
+import hashlib
 import logging
 import math
 import numbers
 import time
+import weakref
 
 import torch
 import torch.nn.functional as F
@@ -53,6 +56,79 @@ from comfy.text_encoders.qwen_vl import smart_resize
 logger = logging.getLogger("MiniMaxH3FastRef")
 
 _MAX_VIT_BLOCKS = 8
+_VAE_LATENT_CACHE_MAX = 4
+_VAE_LATENT_CACHE: OrderedDict[tuple, tuple[object, torch.Tensor]] = OrderedDict()
+
+
+def _tensor_fingerprint(t: torch.Tensor) -> str:
+    """Fast deterministic digest of tensor contents without hashing multi-GB videos end-to-end."""
+    h = hashlib.blake2b(digest_size=16)
+    h.update(f"{tuple(t.shape)}|{t.dtype}".encode())
+    if t.numel() == 0:
+        return h.hexdigest()
+    view = t.detach()
+    if view.ndim >= 1 and view.shape[0] > 8:
+        n = view.shape[0]
+        idxs = sorted({0, n - 1, *[round(i * (n - 1) / 7) for i in range(8)]})
+        view = view[idxs]
+    flat = view.reshape(-1)
+    if flat.numel() > 65536:
+        stride = max(1, flat.numel() // 65536)
+        flat = flat[::stride]
+    raw = flat.contiguous().cpu().view(torch.uint8).numpy().tobytes()
+    h.update(raw)
+    return h.hexdigest()
+
+
+def _vae_model_token(vae):
+    """Return (id, weakref_or_None) for the underlying VAE module."""
+    fsm = getattr(vae, "first_stage_model", None)
+    obj = fsm if fsm is not None else vae
+    try:
+        ref = weakref.ref(obj)
+    except TypeError:
+        ref = None
+    return id(obj), ref
+
+
+def _vae_cache_key(kind: str, data: torch.Tensor, cw: int, ch: int, vae, vae_tiling: str, vae_fp16_accum: bool) -> tuple:
+    obj_id, _ = _vae_model_token(vae)
+    return (
+        kind,
+        int(cw),
+        int(ch),
+        tuple(data.shape),
+        str(data.dtype),
+        _tensor_fingerprint(data),
+        str(vae_tiling),
+        bool(vae_fp16_accum),
+        obj_id,
+        str(getattr(vae, "vae_dtype", None)),
+    )
+
+
+def _vae_cache_get(key: tuple, vae) -> torch.Tensor | None:
+    entry = _VAE_LATENT_CACHE.get(key)
+    if entry is None:
+        return None
+    ref, cached = entry
+    if ref is not None:
+        cur = getattr(vae, "first_stage_model", None) or vae
+        if ref() is not cur:
+            _VAE_LATENT_CACHE.pop(key, None)
+            return None
+    _VAE_LATENT_CACHE.move_to_end(key)
+    return cached.clone()
+
+
+def _vae_cache_put(key: tuple, vae, latent: torch.Tensor) -> None:
+    if not isinstance(latent, torch.Tensor):
+        return
+    _, ref = _vae_model_token(vae)
+    _VAE_LATENT_CACHE[key] = (ref, latent.detach().cpu().clone())
+    _VAE_LATENT_CACHE.move_to_end(key)
+    while len(_VAE_LATENT_CACHE) > _VAE_LATENT_CACHE_MAX:
+        _VAE_LATENT_CACHE.popitem(last=False)
 
 
 def _cuda_sync(device=None):
@@ -1156,6 +1232,7 @@ class MiniMaxH3ReferenceToVideoFast(io.ComfyNode):
         )
 
         # 5. Run VAE encodes with fused fp16_conv3d + untiled/batched spatial tiling
+        #    (reuse CPU latent cache on prompt-only re-runs; skip loading VAE on full hit)
         ref_blocks = []
         first_video_latent = None
         seen_first_video = False
@@ -1177,22 +1254,79 @@ class MiniMaxH3ReferenceToVideoFast(io.ComfyNode):
             stats["vae_range"] = (j0, j1)
             return j1
 
+        # Pre-check CPU latent cache before entering _fast_vae_context so a full hit
+        # avoids staging/loading MiniMaxH3VideoVAE into VRAM altogether.
+        cached_results: dict[tuple[int, str], tuple[tuple, torch.Tensor | None]] = {}
+        cache_hits = 0
+        cache_total = 0
+        has_vae_miss = False
+        if vae is not None:
+            pre_seen_first_video = False
+            for idx, item in enumerate(pending_vae):
+                kind = item[0]
+                if kind == "image":
+                    _, data, lh, lw, _ = item
+                    key = _vae_cache_key("image", data, lw * 16, lh * 16, vae, vae_tiling, vae_fp16_accum)
+                    hit = _vae_cache_get(key, vae)
+                    cached_results[(idx, "main")] = (key, hit)
+                    cache_total += 1
+                    if hit is not None:
+                        cache_hits += 1
+                    else:
+                        has_vae_miss = True
+                elif kind == "video":
+                    _, data, lh, lw, audio, cw, ch = item
+                    key = _vae_cache_key("video", data, cw, ch, vae, vae_tiling, vae_fp16_accum)
+                    hit = _vae_cache_get(key, vae)
+                    cached_results[(idx, "main")] = (key, hit)
+                    cache_total += 1
+                    if hit is not None:
+                        cache_hits += 1
+                    else:
+                        has_vae_miss = True
+                    if not pre_seen_first_video:
+                        pre_seen_first_video = True
+                        if (cw, ch) != (width, height) and encode_inpaint_latent:
+                            ikey = _vae_cache_key("video", data, width, height, vae, vae_tiling, vae_fp16_accum)
+                            ihit = _vae_cache_get(ikey, vae)
+                            cached_results[(idx, "inpaint")] = (ikey, ihit)
+                            cache_total += 1
+                            if ihit is not None:
+                                cache_hits += 1
+                            else:
+                                has_vae_miss = True
+
         _check_interrupted()
-        with _fast_vae_context(vae, vae_tiling, vae_tile_batch, vae_fp16_accum, stats):
+        vae_ctx = (
+            _fast_vae_context(vae, vae_tiling, vae_tile_batch, vae_fp16_accum, stats)
+            if has_vae_miss
+            else contextlib.nullcontext()
+        )
+        with vae_ctx:
             t_vae_enc0 = time.perf_counter()
-            for item in pending_vae:
+            for idx, item in enumerate(pending_vae):
                 _check_interrupted()
                 kind = item[0]
                 if kind == "image":
                     _, data, lh, lw, _ = item
                     job_end = _next_vae_range()
-                    z = vae.encode(data)
+                    key, hit = cached_results[(idx, "main")]
+                    if hit is not None:
+                        z = hit
+                    else:
+                        z = vae.encode(data)
+                        _vae_cache_put(key, vae, z)
                     ref_blocks.append({"kind": "image", "latent_h": lh, "latent_w": lw, "latent": z})
                     _progress_tick(stats, job_end)
                 elif kind == "video":
                     _, data, lh, lw, audio, cw, ch = item
                     job_end = _next_vae_range()
-                    z = _encode_video_resized_chunked(vae, data, cw, ch, stats=stats)
+                    key, hit = cached_results[(idx, "main")]
+                    if hit is not None:
+                        z = hit
+                    else:
+                        z = _encode_video_resized_chunked(vae, data, cw, ch, stats=stats)
+                        _vae_cache_put(key, vae, z)
                     _progress_tick(stats, job_end)
                     if not seen_first_video:
                         seen_first_video = True
@@ -1200,7 +1334,12 @@ class MiniMaxH3ReferenceToVideoFast(io.ComfyNode):
                             first_video_latent = z
                         elif encode_inpaint_latent:
                             job_end = _next_vae_range()
-                            first_video_latent = _encode_video_resized_chunked(vae, data, width, height, stats=stats)
+                            ikey, ihit = cached_results[(idx, "inpaint")]
+                            if ihit is not None:
+                                first_video_latent = ihit
+                            else:
+                                first_video_latent = _encode_video_resized_chunked(vae, data, width, height, stats=stats)
+                                _vae_cache_put(ikey, vae, first_video_latent)
                             _progress_tick(stats, job_end)
                     audio_latent, ref_audio_t = (None, 0)
                     if audio is not None and audio_vae is not None:
@@ -1220,7 +1359,7 @@ class MiniMaxH3ReferenceToVideoFast(io.ComfyNode):
                     audio_latent, ref_audio_t = _encode_ref_audio(audio_vae, audio)
                     ref_blocks.append({"kind": "audio", "ref_audio_t": ref_audio_t, "audio_latent": audio_latent})
                     _progress_tick(stats, job_end)
-            if vae is not None:
+            if vae is not None and has_vae_miss:
                 _cuda_sync(vae.device)
             vae_enc_s = time.perf_counter() - t_vae_enc0
         _progress_tick(stats, 100)
@@ -1235,15 +1374,16 @@ class MiniMaxH3ReferenceToVideoFast(io.ComfyNode):
         else:
             ref_video_latent = {"samples": latent["samples"].tensors[0]}
 
+        cache_mb = sum(t.numel() * t.element_size() for _, t in _VAE_LATENT_CACHE.values()) / 1e6
         gpu_name = torch.cuda.get_device_name(0) if torch.cuda.is_available() else "cpu"
         logger.info(
             "[MiniMaxH3FastRef] [%s] prep=%.2fs clip=%.2fs(load=%.2f vit=%.2f lm=%.2f tok=%d q=%d %s) "
-            "vae=%.2fs(load=%.2f enc=%.2f dtype=%s fp16c3d=%s mode=%s b=%d) total=%.2fs",
+            "vae=%.2fs(load=%.2f enc=%.2f dtype=%s fp16c3d=%s mode=%s b=%d cache=%d/%d(%.1fMB)) total=%.2fs",
             gpu_name,
             t_prep - t0,
             t_clip - t_prep, stats["clip_load"], stats["vit"], stats["lm"], stats["seq_len"], stats["quant_layers"], clip_mem,
             t_vae - t_clip, stats["vae_load"], vae_enc_s, stats["vae_dtype"], stats["fp16_conv3d"],
-            stats["eff_mode"], stats["eff_batch"],
+            stats["eff_mode"], stats["eff_batch"], cache_hits, cache_total, cache_mb,
             t_vae - t0,
         )
         return io.NodeOutput(cond, latent, ref_video_latent)

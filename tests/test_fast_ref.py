@@ -684,3 +684,113 @@ def test_fast_process_tokens_chunks_vit_blocks(monkeypatch):
     assert seen_equal_blocks == [8, 8, 2]
     assert len(info) == 18
     assert embeds.shape == (1, 18 * 4, 8)
+
+
+def test_vae_latent_cache_hits_on_prompt_change_and_skips_vae_load(monkeypatch):
+    minimax_fast_ref._VAE_LATENT_CACHE.clear()
+    try:
+        vae_ctx_calls = 0
+        orig_ctx = minimax_fast_ref._fast_vae_context
+
+        def _counting_ctx(*args, **kwargs):
+            nonlocal vae_ctx_calls
+            vae_ctx_calls += 1
+            return orig_ctx(*args, **kwargs)
+
+        monkeypatch.setattr(minimax_fast_ref, "_fast_vae_context", _counting_ctx)
+
+        clip = _FakeClip()
+        vae = _FakeVAE()
+        video = torch.rand((22, 1664, 928, 3), dtype=torch.float32)
+
+        # First run: >0.98 MP triggers 2 encodes (ref + inpaint)
+        out1 = MiniMaxH3ReferenceToVideoFast.execute(
+            clip=clip,
+            vae=vae,
+            prompt="prompt one",
+            width=928,
+            height=1664,
+            length=22,
+            ref_videos={"ref_video_0": video},
+            encode_inpaint_latent=True,
+        )
+        assert vae_ctx_calls == 1
+        assert len(vae.encode_calls) == 2
+        assert len(minimax_fast_ref._VAE_LATENT_CACHE) == 2
+
+        # Mutate returned tensor to confirm cache returns clones
+        out1[2]["samples"].fill_(999.0)
+
+        # Second run: prompt-only change -> full cache hit, skips _fast_vae_context
+        out2 = MiniMaxH3ReferenceToVideoFast.execute(
+            clip=clip,
+            vae=vae,
+            prompt="prompt two",
+            width=928,
+            height=1664,
+            length=22,
+            ref_videos={"ref_video_0": video},
+            encode_inpaint_latent=True,
+        )
+        assert vae_ctx_calls == 1
+        assert len(vae.encode_calls) == 2
+        assert not torch.all(out2[2]["samples"] == 999.0)
+    finally:
+        minimax_fast_ref._VAE_LATENT_CACHE.clear()
+
+
+def test_vae_latent_cache_misses_on_shape_content_and_tiling():
+    minimax_fast_ref._VAE_LATENT_CACHE.clear()
+    try:
+        clip = _FakeClip()
+        vae = _FakeVAE()
+        video = torch.rand((22, 1344, 768, 3), dtype=torch.float32)
+
+        MiniMaxH3ReferenceToVideoFast.execute(
+            clip=clip, vae=vae, prompt="a", width=768, height=1344, length=22,
+            vae_tiling="tiled_768", ref_videos={"ref_video_0": video},
+        )
+        assert len(vae.encode_calls) == 1
+
+        # Different tiling -> miss
+        MiniMaxH3ReferenceToVideoFast.execute(
+            clip=clip, vae=vae, prompt="a", width=768, height=1344, length=22,
+            vae_tiling="tiled_512", ref_videos={"ref_video_0": video},
+        )
+        assert len(vae.encode_calls) == 2
+
+        # Different content -> miss
+        video2 = video.clone()
+        video2[0, 0, 0, 0] = 1.0 - video2[0, 0, 0, 0]
+        MiniMaxH3ReferenceToVideoFast.execute(
+            clip=clip, vae=vae, prompt="a", width=768, height=1344, length=22,
+            vae_tiling="tiled_512", ref_videos={"ref_video_0": video2},
+        )
+        assert len(vae.encode_calls) == 3
+
+        # Different frame count -> miss
+        MiniMaxH3ReferenceToVideoFast.execute(
+            clip=clip, vae=vae, prompt="a", width=768, height=1344, length=5,
+            vae_tiling="tiled_512", ref_videos={"ref_video_0": video2[:5]},
+        )
+        assert len(vae.encode_calls) == 4
+    finally:
+        minimax_fast_ref._VAE_LATENT_CACHE.clear()
+
+
+def test_vae_latent_cache_evicts_lru_beyond_maxsize():
+    minimax_fast_ref._VAE_LATENT_CACHE.clear()
+    try:
+        vae = _FakeVAE()
+        keys = []
+        for i in range(minimax_fast_ref._VAE_LATENT_CACHE_MAX + 2):
+            data = torch.full((1, 16, 16, 3), float(i), dtype=torch.float32)
+            key = minimax_fast_ref._vae_cache_key("image", data, 16, 16, vae, "tiled_768", True)
+            keys.append(key)
+            minimax_fast_ref._vae_cache_put(key, vae, torch.zeros((1, 24, 1, 1, 1)))
+        assert len(minimax_fast_ref._VAE_LATENT_CACHE) == minimax_fast_ref._VAE_LATENT_CACHE_MAX
+        assert minimax_fast_ref._vae_cache_get(keys[0], vae) is None
+        assert minimax_fast_ref._vae_cache_get(keys[1], vae) is None
+        assert minimax_fast_ref._vae_cache_get(keys[-1], vae) is not None
+    finally:
+        minimax_fast_ref._VAE_LATENT_CACHE.clear()
