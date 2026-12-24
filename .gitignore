@@ -9,3 +9,4 @@ Thumbs.db
 research_docs/
 dist/
 package_release.py
+uv.lock
