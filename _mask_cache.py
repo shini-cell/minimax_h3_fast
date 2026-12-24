@@ -1,0 +1,269 @@
+"""Lossless 1-bit packed PMK1 disk cache for binary mask pipeline nodes."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import struct
+import tempfile
+from typing import Any
+
+import numpy as np
+import torch
+import torch.nn.functional as F
+
+CACHE_MAGIC: bytes = b"PMK1"
+_HEADER_STRUCT = struct.Struct("<4sI")
+DEFAULT_MAX_CACHE_BYTES: int = 2 * 1024**3
+
+
+def get_cache_root(base_dir: str | None = None) -> str:
+    if base_dir is not None:
+        return base_dir
+    import folder_paths
+
+    return os.path.join(folder_paths.get_temp_directory(), "minimax_mask_cache")
+
+
+def get_cache_dir(node_name: str, base_dir: str | None = None) -> str:
+    return os.path.join(get_cache_root(base_dir), node_name)
+
+
+def cache_path(node_name: str, key: str, base_dir: str | None = None) -> str:
+    return os.path.join(get_cache_dir(node_name, base_dir), f"{key}.pmk")
+
+
+def build_cache_key(node_name: str, params: dict[str, Any]) -> str:
+    payload = json.dumps({"node": node_name, "v": 1, "params": params}, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+def video_identity(
+    source_video_path: str | None,
+    image: torch.Tensor | None,
+    *,
+    target_fps: float = 0.0,
+    skip_first_frames: int = 0,
+    frame_load_cap: int = 0,
+    active_frames: int = 0,
+) -> dict[str, Any] | None:
+    """Return deterministic video identity dict, or None when unavailable/missing."""
+    timing = {
+        "target_fps": round(float(target_fps), 4),
+        "skip_first_frames": int(skip_first_frames),
+        "frame_load_cap": int(frame_load_cap),
+        "active_frames": int(active_frames),
+    }
+    raw_path = str(source_video_path).strip() if source_video_path else ""
+    if raw_path:
+        abspath = os.path.abspath(raw_path)
+        try:
+            st = os.stat(abspath)
+        except OSError:
+            return None
+        return {"mode": "path", "path": abspath, "size": int(st.st_size), "mtime_ns": int(st.st_mtime_ns), **timing}
+
+    if image is None or image.ndim < 3:
+        return None
+    b, h, w = int(image.shape[0]), int(image.shape[1]), int(image.shape[2])
+    eff_b = b if active_frames <= 0 else min(int(active_frames), b)
+    if eff_b <= 0:
+        return None
+    hasher = hashlib.sha256()
+    for idx in sorted({0, eff_b // 2, eff_b - 1}):
+        sl = image[idx, :, :, :3] if image.ndim >= 4 else image[idx]
+        arr_u8 = (sl.detach().cpu().float().clamp(0.0, 1.0) * 255.0).round().to(torch.uint8).numpy()
+        hasher.update(np.ascontiguousarray(arr_u8).tobytes())
+    return {"mode": "tensor", "shape": [eff_b, h, w], "digest": hasher.hexdigest(), **timing}
+
+
+def resize_mask_chunked(mask: torch.Tensor, out_size: tuple[int, int], *, chunk_size: int = 16) -> torch.Tensor:
+    """Bilinearly resize [N, H, W] mask in chunks to limit peak temporary RAM."""
+    n, h, w = int(mask.shape[0]), int(mask.shape[1]), int(mask.shape[2])
+    oh, ow = int(out_size[0]), int(out_size[1])
+    if (h, w) == (oh, ow):
+        return mask
+    out = torch.empty((n, oh, ow), dtype=torch.float32, device=mask.device)
+    for s in range(0, n, max(1, int(chunk_size))):
+        e = min(s + max(1, int(chunk_size)), n)
+        chunk = mask[s:e].to(dtype=torch.float32).unsqueeze(1)
+        out[s:e] = F.interpolate(chunk, size=(oh, ow), mode="bilinear", align_corners=False)[:, 0]
+    return out
+
+
+def save_packed_masks(
+    path: str,
+    masks: dict[str, torch.Tensor | np.ndarray],
+    *,
+    meta: dict[str, Any] | None = None,
+    prune_base_dir: str | None = None,
+    max_bytes: int = DEFAULT_MAX_CACHE_BYTES,
+) -> str:
+    """Atomically write named binary masks (1-bit packed) or raw uint8 tensors to a PMK1 file."""
+    items: list[dict[str, Any]] = []
+    payloads: list[bytes] = []
+    for name, val in masks.items():
+        if isinstance(val, torch.Tensor):
+            arr = val.detach().cpu().numpy()
+        else:
+            arr = np.asarray(val)
+        shape = [int(d) for d in arr.shape]
+        if arr.dtype == np.uint8:
+            buf = np.ascontiguousarray(arr).tobytes()
+            dtype_tag = "u8_raw"
+        else:
+            packed = np.packbits((arr > 0.5).astype(np.uint8), axis=None)
+            buf = packed.tobytes()
+            dtype_tag = "bit"
+        items.append({"name": name, "shape": shape, "dtype": dtype_tag, "nbytes": len(buf)})
+        payloads.append(buf)
+
+    header_bytes = json.dumps({"meta": meta or {}, "items": items}, separators=(",", ":")).encode("utf-8")
+    parent = os.path.dirname(path) or "."
+    os.makedirs(parent, exist_ok=True)
+    tmp_path = ""
+    try:
+        with tempfile.NamedTemporaryFile(dir=parent, suffix=".tmp", delete=False) as tf:
+            tmp_path = tf.name
+            tf.write(_HEADER_STRUCT.pack(CACHE_MAGIC, len(header_bytes)))
+            tf.write(header_bytes)
+            for buf in payloads:
+                tf.write(buf)
+            tf.flush()
+        os.replace(tmp_path, path)
+        tmp_path = ""
+    finally:
+        if tmp_path and os.path.exists(tmp_path):
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+
+    if prune_base_dir is not None:
+        prune_cache_dir(prune_base_dir, max_bytes=max_bytes)
+    return path
+
+
+def load_packed_masks(
+    path: str,
+    *,
+    out_size: tuple[int, int] | None = None,
+    target_frames: int = 0,
+    device: torch.device | None = None,
+) -> tuple[dict[str, torch.Tensor], dict[str, Any]] | None:
+    """Load a PMK1 file, returning None on missing/corrupt/truncated files or frame mismatch."""
+    if not os.path.isfile(path):
+        return None
+    try:
+        with open(path, "rb") as f:
+            raw_hdr = f.read(_HEADER_STRUCT.size)
+            if len(raw_hdr) != _HEADER_STRUCT.size:
+                return None
+            magic, hdr_len = _HEADER_STRUCT.unpack(raw_hdr)
+            if magic != CACHE_MAGIC or hdr_len <= 0:
+                return None
+            hdr_bytes = f.read(hdr_len)
+            if len(hdr_bytes) != hdr_len:
+                return None
+            header = json.loads(hdr_bytes.decode("utf-8"))
+            items = header.get("items")
+            meta = header.get("meta", {})
+            if not isinstance(items, list) or not isinstance(meta, dict):
+                return None
+            payload = f.read()
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError, struct.error, ValueError):
+        return None
+
+    expected = 0
+    for item in items:
+        if not isinstance(item, dict):
+            return None
+        shape = item.get("shape")
+        nbytes = item.get("nbytes")
+        dtype_tag = item.get("dtype")
+        if (
+            not isinstance(shape, list)
+            or not shape
+            or any(not isinstance(d, int) or d <= 0 for d in shape)
+            or not isinstance(nbytes, int)
+            or nbytes < 0
+            or dtype_tag not in ("bit", "u8_raw")
+        ):
+            return None
+        expected += nbytes
+    if len(payload) != expected:
+        return None
+
+    result: dict[str, torch.Tensor] = {}
+    offset = 0
+    for item in items:
+        name = str(item["name"])
+        shape = tuple(int(d) for d in item["shape"])
+        nbytes = int(item["nbytes"])
+        chunk = payload[offset : offset + nbytes]
+        offset += nbytes
+        if item["dtype"] == "u8_raw":
+            numel = int(np.prod(shape))
+            if len(chunk) != numel:
+                return None
+            t = torch.from_numpy(np.frombuffer(chunk, dtype=np.uint8).copy().reshape(shape))
+        else:
+            numel = int(np.prod(shape))
+            need_bytes = (numel + 7) // 8
+            if len(chunk) != need_bytes:
+                return None
+            arr = np.unpackbits(np.frombuffer(chunk, dtype=np.uint8), count=numel).reshape(shape)
+            t = torch.from_numpy(arr.astype(np.float32, copy=True))
+            if len(shape) == 3:
+                saved_n = shape[0]
+                if target_frames > 0 and target_frames < saved_n:
+                    return None
+                if out_size is not None and (shape[1], shape[2]) != (int(out_size[0]), int(out_size[1])):
+                    t = resize_mask_chunked(t, out_size)
+                if target_frames > saved_n:
+                    padded = torch.empty((target_frames, t.shape[1], t.shape[2]), dtype=torch.float32, device=t.device)
+                    padded[:saved_n] = t
+                    padded[saved_n:] = t[saved_n - 1]
+                    t = padded
+        if device is not None:
+            t = t.to(device=device)
+        result[name] = t
+
+    try:
+        os.utime(path, None)
+    except OSError:
+        pass
+    return result, meta
+
+
+def prune_cache_dir(base_dir: str, max_bytes: int = DEFAULT_MAX_CACHE_BYTES) -> int:
+    """LRU-prune *.pmk files under base_dir by mtime until total size <= max_bytes."""
+    if not os.path.isdir(base_dir):
+        return 0
+    entries: list[tuple[float, int, str]] = []
+    total = 0
+    for root, _, files in os.walk(base_dir):
+        for fname in files:
+            if not fname.endswith(".pmk"):
+                continue
+            fpath = os.path.join(root, fname)
+            try:
+                st = os.stat(fpath)
+            except OSError:
+                continue
+            entries.append((st.st_mtime, st.st_size, fpath))
+            total += st.st_size
+    if total <= max_bytes:
+        return 0
+    entries.sort(key=lambda x: x[0])
+    freed = 0
+    for _, size, fpath in entries:
+        if total - freed <= max_bytes:
+            break
+        try:
+            os.unlink(fpath)
+            freed += size
+        except OSError:
+            continue
+    return freed
