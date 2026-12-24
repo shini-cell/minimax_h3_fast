@@ -1,0 +1,115 @@
+"""Unit tests for foreground_gate_nodes.py (ForegroundGateFast disk cache)."""
+
+from __future__ import annotations
+
+from types import SimpleNamespace
+
+import numpy as np
+import torch
+
+import folder_paths
+from comfy.ldm.sam3.tracker import pack_masks
+import foreground_gate_nodes
+from foreground_gate_nodes import ForegroundGateFast
+
+
+def _make_fake_sam3(called: dict[str, int]):
+    class _FakeDiffusion:
+        def forward_video(self, images, initial_masks, **kwargs):
+            called["sam3"] += 1
+            n = int(images.shape[0])
+            raw = torch.zeros((n, 1, 16, 16), dtype=torch.float32)
+            raw[:, 0, 4:12, 4:12] = 1.0
+            return {"packed_masks": pack_masks(raw)}
+
+    class _FakeInner:
+        diffusion_model = _FakeDiffusion()
+        model_config = SimpleNamespace()
+
+        def get_dtype(self):
+            return torch.float32
+
+    return SimpleNamespace(model=_FakeInner(), cached_patcher_init=(None, ("sam3.1_multiplex_fp16.safetensors",)))
+
+
+def test_fg_gate_cache_hit_skips_decode_yolo_sam3_and_reapplies_feather(tmp_path, monkeypatch):
+    vid = tmp_path / "clip.mp4"
+    vid.write_bytes(b"video-bytes")
+    monkeypatch.setattr(folder_paths, "get_temp_directory", lambda: str(tmp_path / "cache"))
+
+    called = {"decode": 0, "yolo": 0, "sam3": 0}
+    model = _make_fake_sam3(called)
+
+    def _fake_decode(path, target_fps=0.0, skip_first_frames=0, frame_load_cap=0):
+        called["decode"] += 1
+        return np.zeros((4, 24, 32, 3), dtype=np.uint8)
+
+    def _fake_yolo_mask(ym, frame, imgsz=640, conf=0.25):
+        m = np.zeros(frame.shape[:2], dtype=bool)
+        m[6:18, 8:24] = True
+        return m
+
+    monkeypatch.setattr(foreground_gate_nodes, "_load_video_u8", _fake_decode)
+    monkeypatch.setattr(foreground_gate_nodes, "_load_yolo", lambda path, use_cache: called.__setitem__("yolo", called["yolo"] + 1) or object())
+    monkeypatch.setattr(foreground_gate_nodes, "_yolo_f0_person_mask", _fake_yolo_mask)
+    monkeypatch.setattr(foreground_gate_nodes, "probe_video", lambda path: {"width": 32, "height": 24})
+
+    out1 = ForegroundGateFast.execute(
+        model=model,
+        source_video_path=str(vid),
+        backward_fix_frames=0,
+        feather_px=0,
+        disk_cache=True,
+    )[0]
+    assert called == {"decode": 1, "yolo": 1, "sam3": 1}
+    assert out1.shape == (4, 24, 32)
+    assert float(out1[0, 12, 16]) == 1.0
+    assert float(out1[0, 0, 0]) == 0.0
+
+    # Cache hit skips decode, YOLO, and SAM 3.1, and re-applies feather_px
+    def _boom(*a, **kw):
+        raise AssertionError("must not run on cache hit")
+
+    monkeypatch.setattr(foreground_gate_nodes, "_load_video_u8", _boom)
+    monkeypatch.setattr(foreground_gate_nodes, "_load_yolo", _boom)
+    monkeypatch.setattr(model.model.diffusion_model, "forward_video", _boom)
+    out2 = ForegroundGateFast.execute(
+        model=model,
+        source_video_path=str(vid),
+        backward_fix_frames=0,
+        feather_px=2,
+        keep_model_cached=True,
+        disk_cache=True,
+    )[0]
+    assert out2.shape == (4, 24, 32)
+    assert not torch.equal(out1, out2)  # feather blur applied on hit
+    assert 0.0 < float(out2[0].mean()) < 1.0
+
+
+def test_fg_gate_cache_empty_f0_and_stride(tmp_path, monkeypatch):
+    vid = tmp_path / "clip2.mp4"
+    vid.write_bytes(b"video-bytes-2")
+    monkeypatch.setattr(folder_paths, "get_temp_directory", lambda: str(tmp_path / "cache"))
+
+    called = {"yolo": 0, "sam3": 0}
+    model = _make_fake_sam3(called)
+    monkeypatch.setattr(foreground_gate_nodes, "_load_video_u8", lambda *a, **kw: np.zeros((4, 24, 32, 3), dtype=np.uint8))
+    monkeypatch.setattr(foreground_gate_nodes, "_load_yolo", lambda path, use_cache: called.__setitem__("yolo", called["yolo"] + 1) or object())
+    monkeypatch.setattr(foreground_gate_nodes, "_yolo_f0_person_mask", lambda ym, frame, imgsz=640, conf=0.25: np.zeros(frame.shape[:2], dtype=bool))
+    monkeypatch.setattr(foreground_gate_nodes, "probe_video", lambda path: {"width": 32, "height": 24})
+
+    out1 = ForegroundGateFast.execute(model=model, source_video_path=str(vid), frame_stride=1, disk_cache=True)[0]
+    assert called == {"yolo": 1, "sam3": 0}
+    assert out1.shape == (4, 24, 32)
+    assert float(out1.sum()) == 0.0
+
+    # Cache hit on empty f0 skips YOLO
+    monkeypatch.setattr(foreground_gate_nodes, "_load_yolo", lambda *a, **kw: (_ for _ in ()).throw(AssertionError("hit")))
+    out2 = ForegroundGateFast.execute(model=model, source_video_path=str(vid), frame_stride=1, disk_cache=True)[0]
+    assert out2.shape == (4, 24, 32)
+    assert float(out2.sum()) == 0.0
+
+    # Changing frame_stride invalidates cache
+    monkeypatch.setattr(foreground_gate_nodes, "_load_yolo", lambda path, use_cache: called.__setitem__("yolo", called["yolo"] + 1) or object())
+    ForegroundGateFast.execute(model=model, source_video_path=str(vid), frame_stride=2, disk_cache=True)
+    assert called["yolo"] == 2

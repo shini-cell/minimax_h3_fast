@@ -30,8 +30,10 @@ from comfy.ldm.sam3 import tracker as sam3_tracker
 
 try:
     from ._ffmpeg import build_decode_video_cmd, check_interrupted, probe_video, read_exact_into
+    from ._mask_cache import build_cache_key, cache_path, get_cache_root, load_packed_masks, save_packed_masks, video_identity
 except ImportError:
     from _ffmpeg import build_decode_video_cmd, check_interrupted, probe_video, read_exact_into
+    from _mask_cache import build_cache_key, cache_path, get_cache_root, load_packed_masks, save_packed_masks, video_identity
 
 _YOLO_CACHE_LOCK = threading.Lock()
 _YOLO_CACHE: tuple[str, Any] | None = None
@@ -205,6 +207,53 @@ def _unpack_packed_to_mask_chunked(
     return out
 
 
+def _sam3_model_signature(model: Any) -> dict[str, str]:
+    inner = getattr(model, "model", model)
+    dm = getattr(inner, "diffusion_model", None)
+    cfg = getattr(inner, "model_config", None)
+    ckpt = getattr(model, "cached_patcher_init", None)
+    ckpt_name = ""
+    if isinstance(ckpt, (tuple, list)) and len(ckpt) >= 2 and isinstance(ckpt[1], (tuple, list)) and ckpt[1]:
+        ckpt_name = os.path.basename(str(ckpt[1][0]))
+    try:
+        dtype = str(inner.get_dtype())
+    except Exception:
+        dtype = str(getattr(dm, "dtype", ""))
+    return {
+        "ckpt": ckpt_name,
+        "inner_cls": type(inner).__name__,
+        "dm_cls": type(dm).__name__ if dm is not None else "",
+        "cfg_cls": type(cfg).__name__ if cfg is not None else "",
+        "dtype": dtype,
+    }
+
+
+def _materialize_packed_gate(
+    packed: torch.Tensor | None,
+    fwd_indices: np.ndarray,
+    n: int,
+    h: int,
+    w: int,
+    feather_px: int,
+) -> torch.Tensor:
+    n_fwd = len(fwd_indices)
+    out = _unpack_packed_to_mask_chunked(packed, n_fwd, h, w, feather_px=int(feather_px))
+    stride = int(fwd_indices[1] - fwd_indices[0]) if n_fwd > 1 else (1 if n <= 1 else n)
+    if stride > 1 and n_fwd > 0:
+        full = torch.empty((n, h, w), dtype=torch.float32, device=out.device)
+        for i in range(n_fwd):
+            s0 = int(fwd_indices[i])
+            s1 = int(fwd_indices[i + 1]) if i + 1 < n_fwd else n
+            if i + 1 < n_fwd:
+                full[s0] = out[i]
+                for j in range(s0 + 1, s1):
+                    full[j] = torch.maximum(out[i], out[i + 1])
+            else:
+                full[s0:s1] = out[i]
+        out = full
+    return out
+
+
 class ForegroundGateFast(io.ComfyNode):
     """Main foreground-person gate via YOLO11l f0 + native SAM 3.1 VideoTrack (fwd + bwd f0 fix)."""
 
@@ -237,6 +286,12 @@ class ForegroundGateFast(io.ComfyNode):
                                tooltip="Used only with source_video_path (0=native video fps)"),
                 io.Int.Input("skip_first_frames", default=0, min=0, max=100000, optional=True),
                 io.Int.Input("frame_load_cap", default=0, min=0, max=100000, optional=True),
+                io.Boolean.Input(
+                    "disk_cache",
+                    default=False,
+                    optional=True,
+                    tooltip="Cache bit-packed SAM 3.1 masks on disk (PMK1) before upsample/feather to skip reruns on res/feather/MaskPrep changes",
+                ),
             ],
             outputs=[
                 io.Mask.Output("fg_gate"),
@@ -260,22 +315,72 @@ class ForegroundGateFast(io.ComfyNode):
         target_fps: float = 0.0,
         skip_first_frames: int = 0,
         frame_load_cap: int = 0,
+        disk_cache: bool = False,
     ) -> io.NodeOutput:
         use_path = bool(source_video_path and str(source_video_path).strip())
+        src_path = str(source_video_path).strip() if use_path else ""
+        if not use_path and image is None:
+            raise ValueError("ForegroundGateFast requires either source_video_path or image")
+
+        cap_n = int(frame_load_cap)
+        src_img = None
+        if not use_path:
+            src_img = image[:cap_n] if cap_n > 0 and image.shape[0] > cap_n else image
+
+        stride = max(1, int(frame_stride))
+        cpath: str | None = None
+        if disk_cache:
+            vid_id = video_identity(
+                src_path if use_path else None,
+                src_img,
+                target_fps=target_fps,
+                skip_first_frames=skip_first_frames,
+                frame_load_cap=frame_load_cap,
+            )
+            if vid_id is not None:
+                key = build_cache_key(
+                    "ForegroundGateFast",
+                    {
+                        "vid": vid_id,
+                        "sam3": _sam3_model_signature(model),
+                        "yolo_model": yolo_model,
+                        "yolo_imgsz": int(yolo_imgsz),
+                        "yolo_conf": round(float(yolo_conf), 6),
+                        "backward_fix_frames": int(backward_fix_frames),
+                        "skip_fill_holes": bool(skip_fill_holes),
+                        "frame_stride": stride,
+                    },
+                )
+                cpath = cache_path("ForegroundGateFast", key)
+                loaded = load_packed_masks(cpath)
+                if loaded is not None:
+                    got, meta = loaded
+                    if "n" in meta:
+                        n_cached = int(meta["n"])
+                        if use_path:
+                            probe = probe_video(src_path)
+                            w_hit, h_hit = int(probe["width"]), int(probe["height"])
+                        else:
+                            h_hit, w_hit = int(src_img.shape[1]), int(src_img.shape[2])
+                        if meta.get("empty"):
+                            idev = comfy.model_management.intermediate_device()
+                            return io.NodeOutput(torch.zeros((n_cached, h_hit, w_hit), dtype=torch.float32, device=idev))
+                        if "packed" in got and "fwd_indices" in meta:
+                            fwd_idx = np.asarray(meta["fwd_indices"], dtype=np.int64)
+                            return io.NodeOutput(
+                                _materialize_packed_gate(got["packed"], fwd_idx, n_cached, h_hit, w_hit, int(feather_px))
+                            )
+
         if use_path:
             frames_u8 = _load_video_u8(
-                str(source_video_path).strip(),
+                src_path,
                 target_fps=float(target_fps),
                 skip_first_frames=int(skip_first_frames),
                 frame_load_cap=int(frame_load_cap),
             )
-        elif image is not None:
-            # Slice to required frames before uint8 conversion so tail-pad frames are never tracked
-            cap_n = int(frame_load_cap)
-            src_img = image[:cap_n] if cap_n > 0 and image.shape[0] > cap_n else image
-            frames_u8 = (src_img[..., :3].detach().cpu().clamp(0.0, 1.0).numpy() * 255.0).round().astype(np.uint8)
         else:
-            raise ValueError("ForegroundGateFast requires either source_video_path or image")
+            # Slice to required frames before uint8 conversion so tail-pad frames are never tracked
+            frames_u8 = (src_img[..., :3].detach().cpu().clamp(0.0, 1.0).numpy() * 255.0).round().astype(np.uint8)
 
         n, h, w = int(frames_u8.shape[0]), int(frames_u8.shape[1]), int(frames_u8.shape[2])
 
@@ -289,6 +394,8 @@ class ForegroundGateFast(io.ComfyNode):
                 torch.cuda.empty_cache()
 
         if not f0_mask.any():
+            if cpath is not None:
+                save_packed_masks(cpath, {}, meta={"empty": True, "n": n}, prune_base_dir=get_cache_root())
             return io.NodeOutput(torch.zeros((n, h, w), dtype=torch.float32, device=comfy.model_management.intermediate_device()))
 
         # 2) Native SAM 3.1 forward + optional backward f0 fix (bit-packed splice)
@@ -297,7 +404,6 @@ class ForegroundGateFast(io.ComfyNode):
         dtype = model.model.get_dtype()
         sam3_model = model.model.diffusion_model
         init_t = torch.from_numpy(f0_mask.astype(np.float32)).unsqueeze(0).unsqueeze(1).to(device=device, dtype=dtype)
-        stride = max(1, int(frame_stride))
         fwd_indices = np.arange(0, n, stride, dtype=np.int64)
         n_fwd = len(fwd_indices)
         view_fwd = _Uint8CHWView(frames_u8, indices=fwd_indices if stride > 1 else None)
@@ -343,19 +449,18 @@ class ForegroundGateFast(io.ComfyNode):
                     packed = packed.clone()
                     packed[:rev_len] = packed_rev.flip(0)
 
-        out = _unpack_packed_to_mask_chunked(packed, n_fwd, h, w, feather_px=int(feather_px))
-        if stride > 1 and n_fwd > 0:
-            full = torch.empty((n, h, w), dtype=torch.float32, device=out.device)
-            for i in range(n_fwd):
-                s0 = int(fwd_indices[i])
-                s1 = int(fwd_indices[i + 1]) if i + 1 < n_fwd else n
-                if i + 1 < n_fwd:
-                    full[s0] = out[i]
-                    for j in range(s0 + 1, s1):
-                        full[j] = torch.maximum(out[i], out[i + 1])
-                else:
-                    full[s0:s1] = out[i]
-            out = full
+        if cpath is not None:
+            if packed is None or packed.numel() == 0:
+                save_packed_masks(cpath, {}, meta={"empty": True, "n": n}, prune_base_dir=get_cache_root())
+            else:
+                save_packed_masks(
+                    cpath,
+                    {"packed": packed.detach().cpu().to(torch.uint8)},
+                    meta={"empty": False, "n": n, "n_fwd": n_fwd, "fwd_indices": fwd_indices.tolist()},
+                    prune_base_dir=get_cache_root(),
+                )
+
+        out = _materialize_packed_gate(packed, fwd_indices, n, h, w, int(feather_px))
         if not keep_model_cached:
             comfy.model_management.soft_empty_cache()
         return io.NodeOutput(out)
