@@ -48,6 +48,14 @@ Streaming chunked `IMAGE`-batch FFmpeg video saver (`video/minimax`, lightweight
 ### `VideoCompareFilesFast` — *Compare Video Files (Fast)*
 Disk-to-disk `ffmpeg hstack` side-by-side comparison normalizing fps, resolution, rotation, and `skip_first_frames` with zero tensor RAM and optional NVENC GPU encoding (`use_gpu_codec=True`, `h264_nvenc` with `libx264` fallback) (`video/minimax`).
 
+## Per-Node Mask Disk Cache (`disk_cache=True`)
+
+`Sapiens2SegFast`, `RFDetrAccessoryFast`, `SegFormerClothesFast`, and `ForegroundGateFast` support optional `disk_cache=True` (default `False`), storing lossless 1-bit-packed `PMK1` masks (or raw `uint8` SAM 3.1 packed masks) under `<comfy_temp_dir>/minimax_mask_cache/<node>/<sha256>.pmk` with atomic writes and LRU pruning (`2 GiB` cap).
+
+- To survive target-resolution changes (`megapixels` / `width` / `height`), wire `LoadVideoFast.video_path` → `source_video_path`, `fps` → `target_fps`, `skip_first_frames` → `skip_first_frames`, and `orig_frames` → `frame_load_cap` (or `active_frames`).
+- Excluded from cache key (no rerun): `batch_size`, `output_native_res`, `keep_model_cached`, and `feather_px` on `ForegroundGateFast`.
+- `Sapiens2SegFast` `cc_touch_px` is evaluated directly at `infer_size` (independent of input resolution).
+
 ## Node Progress Bars
 
 Slow processing nodes report live execution progress via ComfyUI's native `comfy.utils.ProgressBar` (green bar under the node title):
