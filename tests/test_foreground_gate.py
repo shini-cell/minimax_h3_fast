@@ -167,3 +167,39 @@ def test_fg_gate_cache_with_image_tensor_input(tmp_path, monkeypatch):
     )[0]
     assert called == {"yolo": 2, "sam3": 2}
     assert out2.shape == (4, 32, 48)
+
+
+def test_fg_gate_caps_4k_and_1080p_source_decode_at_1008(tmp_path, monkeypatch):
+    assert foreground_gate_nodes._capped_dims(2160, 3840) == (568, 1008)
+    assert foreground_gate_nodes._capped_dims(1080, 1920) == (568, 1008)
+    assert foreground_gate_nodes._capped_dims(1920, 1080) == (1008, 568)
+    assert foreground_gate_nodes._capped_dims(640, 480) == (640, 480)
+
+    vid = tmp_path / "clip4k.mp4"
+    vid.write_bytes(b"4k-bytes")
+    monkeypatch.setattr(folder_paths, "get_temp_directory", lambda: str(tmp_path / "cache"))
+    monkeypatch.setattr(foreground_gate_nodes, "probe_video", lambda path: {"width": 2160, "height": 3840})
+    seen_dims: list[tuple[int, int]] = []
+
+    def _fake_decode(path, target_fps=0.0, skip_first_frames=0, frame_load_cap=0, max_dim=1008):
+        w, h = foreground_gate_nodes._capped_dims(2160, 3840, max_dim=max_dim)
+        seen_dims.append((h, w))
+        return np.zeros((3, h, w, 3), dtype=np.uint8)
+
+    called = {"yolo": 0, "sam3": 0}
+    model = _make_fake_sam3(called)
+    monkeypatch.setattr(foreground_gate_nodes, "_load_video_u8", _fake_decode)
+    monkeypatch.setattr(foreground_gate_nodes, "_load_yolo", lambda path, use_cache: called.__setitem__("yolo", called["yolo"] + 1) or object())
+    monkeypatch.setattr(foreground_gate_nodes, "_yolo_f0_person_mask", lambda ym, frame, imgsz=640, conf=0.25: np.ones(frame.shape[:2], dtype=bool))
+
+    out1 = ForegroundGateFast.execute(model=model, source_video_path=str(vid), backward_fix_frames=0, disk_cache=True)[0]
+    assert seen_dims == [(1008, 568)]
+    assert out1.shape == (3, 1008, 568)
+
+    # Cache hit also returns capped (1008, 568), not raw 4K
+    monkeypatch.setattr(foreground_gate_nodes, "_load_video_u8", lambda *a, **kw: (_ for _ in ()).throw(AssertionError("hit")))
+    monkeypatch.setattr(foreground_gate_nodes, "_load_yolo", lambda *a, **kw: (_ for _ in ()).throw(AssertionError("hit")))
+    monkeypatch.setattr(model.model.diffusion_model, "forward_video", lambda *a, **kw: (_ for _ in ()).throw(AssertionError("hit")))
+    out2 = ForegroundGateFast.execute(model=model, source_video_path=str(vid), backward_fix_frames=0, disk_cache=True)[0]
+    assert out2.shape == (3, 1008, 568)
+    assert torch.equal(out1, out2)

@@ -116,12 +116,31 @@ def _yolo_f0_person_mask(yolo_model: Any, frame_rgb_u8: np.ndarray, imgsz: int =
     return cv2.resize(masks[ti], (w, h), interpolation=cv2.INTER_NEAREST) > 0.5
 
 
-def _load_video_u8(path: str, target_fps: float = 0.0, skip_first_frames: int = 0, frame_load_cap: int = 0) -> np.ndarray:
+_MAX_DECODE_DIM = 1008
+
+
+def _capped_dims(w: int, h: int, max_dim: int = _MAX_DECODE_DIM) -> tuple[int, int]:
+    """Aspect-preserving downscale cap (rounded even; never upscales)."""
+    if max_dim <= 0 or max(w, h) <= max_dim:
+        return w, h
+    scale = max_dim / float(max(w, h))
+    nw = max(2, int(round(w * scale / 2.0)) * 2)
+    nh = max(2, int(round(h * scale / 2.0)) * 2)
+    return nw, nh
+
+
+def _load_video_u8(
+    path: str,
+    target_fps: float = 0.0,
+    skip_first_frames: int = 0,
+    frame_load_cap: int = 0,
+    max_dim: int = _MAX_DECODE_DIM,
+) -> np.ndarray:
     """Decode uint8 RGB frames via LoadVideoFast's exact ffmpeg filterchain (fps -> trim -> frames:v)."""
     if not os.path.exists(path):
         raise FileNotFoundError(f"Could not open video: {path}")
     probe = probe_video(path)
-    w, h = int(probe["width"]), int(probe["height"])
+    w, h = _capped_dims(int(probe["width"]), int(probe["height"]), max_dim=max_dim)
     if w <= 0 or h <= 0:
         raise ValueError(f"Invalid video dimensions ({w}x{h}) for {path}")
     cmd = build_decode_video_cmd(
@@ -349,6 +368,7 @@ class ForegroundGateFast(io.ComfyNode):
                         "backward_fix_frames": int(backward_fix_frames),
                         "skip_fill_holes": bool(skip_fill_holes),
                         "frame_stride": stride,
+                        "max_decode_dim": _MAX_DECODE_DIM if use_path else 0,
                     },
                 )
                 cpath = cache_path("ForegroundGateFast", key)
@@ -359,7 +379,7 @@ class ForegroundGateFast(io.ComfyNode):
                         n_cached = int(meta["n"])
                         if use_path:
                             probe = probe_video(src_path)
-                            w_hit, h_hit = int(probe["width"]), int(probe["height"])
+                            w_hit, h_hit = _capped_dims(int(probe["width"]), int(probe["height"]))
                         else:
                             h_hit, w_hit = int(src_img.shape[1]), int(src_img.shape[2])
                         if meta.get("empty"):

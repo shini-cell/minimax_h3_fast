@@ -55,6 +55,7 @@ Disk-to-disk `ffmpeg hstack` side-by-side comparison normalizing fps, resolution
 - To survive target-resolution changes (`megapixels` / `width` / `height`), wire `LoadVideoFast.video_path` → `source_video_path`, `fps` → `target_fps`, `skip_first_frames` → `skip_first_frames`, and `orig_frames` → `frame_load_cap` (or `active_frames`).
 - Excluded from cache key (no rerun): `batch_size`, `output_native_res`, `keep_model_cached`, and `feather_px` on `ForegroundGateFast`.
 - `Sapiens2SegFast` `cc_touch_px` is evaluated directly at `infer_size` (independent of input resolution).
+- `ForegroundGateFast` caps `source_video_path` decode to `max_dim=1008` (aspect-preserving, even dims; matches SAM 3.1's `1008×1008` tracker size and cuts 4K decode RAM ~14.5×).
 
 ## Node Progress Bars
 
