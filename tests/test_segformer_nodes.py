@@ -173,3 +173,146 @@ def test_run_segformer_masks_fused_protect_single_pass():
     assert float(prot[:3, :, 28:].mean()) == 1.0
     assert torch.equal(prot[3], prot[2])
     assert torch.equal(prot[4], prot[2])
+
+
+def test_segformer_cache_hit_and_dual_mask_invalidation(tmp_path, monkeypatch):
+    import folder_paths
+    import segformer_nodes
+
+    vid = tmp_path / "clip.mp4"
+    vid.write_bytes(b"video-bytes")
+    monkeypatch.setattr(folder_paths, "get_temp_directory", lambda: str(tmp_path / "cache"))
+
+    calls = {"load": 0}
+
+    def _fake_load(model_name):
+        calls["load"] += 1
+        return _FakeSegFormerModel(num_labels=18, pred_class_left=3, pred_class_right=12)
+
+    monkeypatch.setattr(segformer_nodes, "_load_segformer_model", _fake_load)
+    img1 = torch.rand((4, 32, 48, 3), dtype=torch.float32)
+    m1, p1 = SegFormerClothesFast.execute(
+        image=img1,
+        model="fashn-ai/fashn-human-parser",
+        infer_size="64",
+        protect_arms=True,
+        active_frames=3,
+        output_native_res=True,
+        disk_cache=True,
+        source_video_path=str(vid),
+    )
+    assert calls["load"] == 1
+    assert m1.shape == (4, 64, 64)
+    assert p1.shape == (4, 64, 64)
+    assert float(m1[:3, :, :20].mean()) == 1.0
+    assert float(p1[:3, :, 44:].mean()) == 1.0
+
+    # Cache hit across batch_size / output_native_res / keep_model_cached / input res changes
+    def _boom(*a, **kw):
+        raise AssertionError("model loader must not be called on cache hit")
+
+    monkeypatch.setattr(segformer_nodes, "_load_segformer_model", _boom)
+    img2 = torch.rand((4, 80, 96, 3), dtype=torch.float32)
+    m2, p2 = SegFormerClothesFast.execute(
+        image=img2,
+        model="fashn-ai/fashn-human-parser",
+        infer_size="64",
+        batch_size=2,
+        protect_arms=True,
+        active_frames=3,
+        output_native_res=False,
+        keep_model_cached=True,
+        disk_cache=True,
+        source_video_path=str(vid),
+    )
+    assert m2.shape == (4, 80, 96)
+    assert p2.shape == (4, 80, 96)
+    assert torch.equal(m2[3], m2[2])
+    assert torch.equal(p2[3], p2[2])
+
+    # Toggling protect_arms / dress / infer_size invalidates cache
+    monkeypatch.setattr(segformer_nodes, "_load_segformer_model", _fake_load)
+    m3, p3 = SegFormerClothesFast.execute(
+        image=img2,
+        model="fashn-ai/fashn-human-parser",
+        infer_size="64",
+        protect_arms=False,
+        active_frames=3,
+        disk_cache=True,
+        source_video_path=str(vid),
+    )
+    assert calls["load"] == 2
+    assert float(p3.sum()) == 0.0
+
+    SegFormerClothesFast.execute(
+        image=img2,
+        model="fashn-ai/fashn-human-parser",
+        infer_size="64",
+        dress=False,
+        protect_arms=False,
+        active_frames=3,
+        disk_cache=True,
+        source_video_path=str(vid),
+    )
+    assert calls["load"] == 3
+
+    SegFormerClothesFast.execute(
+        image=img2,
+        model="fashn-ai/fashn-human-parser",
+        infer_size="128",
+        dress=False,
+        protect_arms=False,
+        active_frames=3,
+        disk_cache=True,
+        source_video_path=str(vid),
+    )
+    assert calls["load"] == 4
+
+
+def test_segformer_cache_protect_only_selection(tmp_path, monkeypatch):
+    import folder_paths
+    import segformer_nodes
+
+    vid = tmp_path / "clip.mp4"
+    vid.write_bytes(b"video-bytes-2")
+    monkeypatch.setattr(folder_paths, "get_temp_directory", lambda: str(tmp_path / "cache"))
+
+    calls = {"load": 0}
+
+    def _fake_load(model_name):
+        calls["load"] += 1
+        return _FakeSegFormerModel(num_labels=18, pred_class_left=3, pred_class_right=12)
+
+    monkeypatch.setattr(segformer_nodes, "_load_segformer_model", _fake_load)
+    img = torch.rand((3, 32, 32, 3), dtype=torch.float32)
+    m1, p1 = SegFormerClothesFast.execute(
+        image=img,
+        model="fashn-ai/fashn-human-parser",
+        infer_size="32",
+        upper_clothes=False,
+        dress=False,
+        trim_details=False,
+        protect_arms=True,
+        output_native_res=True,
+        disk_cache=True,
+        source_video_path=str(vid),
+    )
+    assert calls["load"] == 1
+    assert float(m1.sum()) == 0.0
+    assert float(p1.sum()) > 0.0
+
+    monkeypatch.setattr(segformer_nodes, "_load_segformer_model", lambda *a: (_ for _ in ()).throw(AssertionError("hit")))
+    m2, p2 = SegFormerClothesFast.execute(
+        image=img,
+        model="fashn-ai/fashn-human-parser",
+        infer_size="32",
+        upper_clothes=False,
+        dress=False,
+        trim_details=False,
+        protect_arms=True,
+        output_native_res=True,
+        disk_cache=True,
+        source_video_path=str(vid),
+    )
+    assert torch.equal(m1, m2)
+    assert torch.equal(p1, p2)

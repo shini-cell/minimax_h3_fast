@@ -10,6 +10,27 @@ import comfy.utils
 import folder_paths
 from comfy_api.latest import io
 
+try:
+    from ._mask_cache import (
+        build_cache_key,
+        cache_path,
+        get_cache_root,
+        load_packed_masks,
+        resize_mask_chunked,
+        save_packed_masks,
+        video_identity,
+    )
+except ImportError:
+    from _mask_cache import (
+        build_cache_key,
+        cache_path,
+        get_cache_root,
+        load_packed_masks,
+        resize_mask_chunked,
+        save_packed_masks,
+        video_identity,
+    )
+
 SEGFORMER_MODELS = [
     "sayeed99/segformer-b3-fashion",
     "sayeed99/segformer_b3_clothes",
@@ -341,6 +362,21 @@ class SegFormerClothesFast(io.ComfyNode):
                     optional=True,
                     tooltip="Emit feet in protect_mask from the same pass (FASHN only)",
                 ),
+                io.Boolean.Input(
+                    "disk_cache",
+                    default=False,
+                    optional=True,
+                    tooltip="Cache native-res binary masks on disk (1-bit packed PMK1) to skip reruns on res/MaskPrep/prompt changes",
+                ),
+                io.String.Input(
+                    "source_video_path",
+                    force_input=True,
+                    optional=True,
+                    tooltip="Optional LoadVideoFast.video_path for resolution-independent disk cache key",
+                ),
+                io.Float.Input("target_fps", default=0.0, min=0.0, max=120.0, step=0.5, optional=True),
+                io.Int.Input("skip_first_frames", default=0, min=0, max=100000, optional=True),
+                io.Int.Input("frame_load_cap", default=0, min=0, max=100000, optional=True),
             ],
             outputs=[
                 io.Mask.Output(display_name="mask"),
@@ -371,6 +407,11 @@ class SegFormerClothesFast(io.ComfyNode):
         protect_hands: bool = False,
         protect_legs: bool = False,
         protect_feet: bool = False,
+        disk_cache: bool = False,
+        source_video_path: str | None = None,
+        target_fps: float = 0.0,
+        skip_first_frames: int = 0,
+        frame_load_cap: int = 0,
     ) -> io.NodeOutput:
         class_ids = resolve_selected_class_ids(
             model,
@@ -398,8 +439,49 @@ class SegFormerClothesFast(io.ComfyNode):
         if not class_ids and not protect_class_ids:
             zeros = torch.zeros((b, oh, ow), dtype=torch.float32, device=idev)
             return io.NodeOutput(zeros, zeros.clone())
+
+        eff_b = b if not active_frames or active_frames <= 0 else min(int(active_frames), b)
+        cpath: str | None = None
+        if disk_cache:
+            vid_id = video_identity(
+                source_video_path,
+                image,
+                target_fps=target_fps,
+                skip_first_frames=skip_first_frames,
+                frame_load_cap=frame_load_cap,
+                active_frames=active_frames,
+            )
+            if vid_id is not None:
+                run_device = comfy.model_management.get_torch_device()
+                run_dtype = "float16" if run_device.type == "cuda" else "float32"
+                key = build_cache_key(
+                    "SegFormerClothesFast",
+                    {
+                        "vid": vid_id,
+                        "model": model,
+                        "infer_size": sz,
+                        "class_ids": class_ids,
+                        "protect_class_ids": protect_class_ids,
+                        "active_frames": int(active_frames),
+                        "run_dtype": run_dtype,
+                    },
+                )
+                cpath = cache_path("SegFormerClothesFast", key)
+                loaded = load_packed_masks(cpath, out_size=None if output_native_res else (h, w), target_frames=b)
+                if loaded is not None:
+                    got, _ = loaded
+                    if "mask" in got and (not protect_class_ids or "protect_mask" in got):
+                        m = got["mask"].to(device=idev)
+                        pm = (
+                            got["protect_mask"].to(device=idev)
+                            if protect_class_ids
+                            else torch.zeros((b, oh, ow), dtype=torch.float32, device=idev)
+                        )
+                        return io.NodeOutput(m, pm)
+
         global _MODEL_CACHE
         seg_model = _load_segformer_model(model)
+        infer_native = True if cpath is not None else output_native_res
         try:
             res = run_segformer_masks(
                 seg_model,
@@ -409,13 +491,14 @@ class SegFormerClothesFast(io.ComfyNode):
                 infer_size=sz,
                 batch_size=batch_size,
                 active_frames=active_frames,
-                output_native_res=output_native_res,
+                output_native_res=infer_native,
             )
             if protect_class_ids:
                 masks, protect_mask = res
             else:
                 masks = res
-                protect_mask = torch.zeros((b, oh, ow), dtype=torch.float32, device=idev)
+                p_oh, p_ow = (sz, sz) if infer_native else (h, w)
+                protect_mask = torch.zeros((b, p_oh, p_ow), dtype=torch.float32, device=idev)
         finally:
             if not keep_model_cached:
                 _MODEL_CACHE = None
@@ -424,4 +507,17 @@ class SegFormerClothesFast(io.ComfyNode):
                 gc.collect()
                 if torch.cuda.is_available():
                     torch.cuda.empty_cache()
+
+        if cpath is not None:
+            to_save = {"mask": masks[:eff_b]}
+            if protect_class_ids:
+                to_save["protect_mask"] = protect_mask[:eff_b]
+            save_packed_masks(cpath, to_save, meta={"saved_n": eff_b}, prune_base_dir=get_cache_root())
+            if not output_native_res and (sz, sz) != (h, w):
+                masks = resize_mask_chunked(masks, (h, w))
+                protect_mask = (
+                    resize_mask_chunked(protect_mask, (h, w))
+                    if protect_class_ids
+                    else torch.zeros((b, h, w), dtype=torch.float32, device=idev)
+                )
         return io.NodeOutput(masks, protect_mask)
