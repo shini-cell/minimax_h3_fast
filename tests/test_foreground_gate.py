@@ -113,3 +113,57 @@ def test_fg_gate_cache_empty_f0_and_stride(tmp_path, monkeypatch):
     monkeypatch.setattr(foreground_gate_nodes, "_load_yolo", lambda path, use_cache: called.__setitem__("yolo", called["yolo"] + 1) or object())
     ForegroundGateFast.execute(model=model, source_video_path=str(vid), frame_stride=2, disk_cache=True)
     assert called["yolo"] == 2
+
+
+def test_fg_gate_cache_with_image_tensor_input(tmp_path, monkeypatch):
+    monkeypatch.setattr(folder_paths, "get_temp_directory", lambda: str(tmp_path / "cache"))
+    called = {"yolo": 0, "sam3": 0}
+    model = _make_fake_sam3(called)
+
+    def _fake_yolo_mask(ym, frame, imgsz=640, conf=0.25):
+        m = np.zeros(frame.shape[:2], dtype=bool)
+        m[4:20, 6:26] = True
+        return m
+
+    monkeypatch.setattr(foreground_gate_nodes, "_load_yolo", lambda path, use_cache: called.__setitem__("yolo", called["yolo"] + 1) or object())
+    monkeypatch.setattr(foreground_gate_nodes, "_yolo_f0_person_mask", _fake_yolo_mask)
+
+    img1 = torch.zeros((4, 24, 32, 3), dtype=torch.float32)
+    out1 = ForegroundGateFast.execute(
+        model=model,
+        image=img1,
+        backward_fix_frames=0,
+        feather_px=0,
+        disk_cache=True,
+    )[0]
+    assert called == {"yolo": 1, "sam3": 1}
+    assert out1.shape == (4, 24, 32)
+
+    # Same image= tensor -> cache hit (exact match at feather_px=0, skips YOLO + SAM 3.1)
+    def _boom(*a, **kw):
+        raise AssertionError("must not run on cache hit")
+
+    monkeypatch.setattr(foreground_gate_nodes, "_load_yolo", _boom)
+    monkeypatch.setattr(model.model.diffusion_model, "forward_video", _boom)
+    out1_hit = ForegroundGateFast.execute(
+        model=model,
+        image=img1,
+        backward_fix_frames=0,
+        feather_px=0,
+        disk_cache=True,
+    )[0]
+    assert torch.equal(out1_hit, out1)
+
+    # Different resolution image= tensor -> cache miss
+    model2 = _make_fake_sam3(called)
+    monkeypatch.setattr(foreground_gate_nodes, "_load_yolo", lambda path, use_cache: called.__setitem__("yolo", called["yolo"] + 1) or object())
+    img2 = torch.zeros((4, 32, 48, 3), dtype=torch.float32)
+    out2 = ForegroundGateFast.execute(
+        model=model2,
+        image=img2,
+        backward_fix_frames=0,
+        feather_px=0,
+        disk_cache=True,
+    )[0]
+    assert called == {"yolo": 2, "sam3": 2}
+    assert out2.shape == (4, 32, 48)

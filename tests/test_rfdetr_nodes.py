@@ -177,6 +177,17 @@ def test_rfdetr_cache_hit_and_param_invalidation(tmp_path, monkeypatch):
         raise AssertionError("predictor loader must not be called on cache hit")
 
     monkeypatch.setattr(rfdetr_nodes, "_load_rfdetr_predictor", _boom)
+    out1_hit = RFDetrAccessoryFast.execute(
+        image=img1,
+        batch_size=2,
+        output_native_res=True,
+        keep_model_cached=True,
+        active_frames=2,
+        disk_cache=True,
+        source_video_path=str(vid),
+    )[0]
+    assert torch.equal(out1_hit, out1)
+
     img2 = torch.zeros((3, 512, 512, 3), dtype=torch.float32)
     out2 = RFDetrAccessoryFast.execute(
         image=img2,

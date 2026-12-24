@@ -221,6 +221,21 @@ def test_sapiens2_cache_hit_skips_model_load_and_handles_res_and_native_toggle(t
         raise AssertionError("model loader must not be called on cache hit")
 
     monkeypatch.setattr(sapiens2_nodes, "_load_sapiens2_model", _boom)
+    # Exact pixel equality at native res before testing resized hit
+    m1_hit, s1_hit, mv1_hit = Sapiens2SegFast.execute(
+        image=img1,
+        infer_size="512x384",
+        batch_size=1,
+        active_frames=2,
+        output_native_res=True,
+        keep_model_cached=True,
+        disk_cache=True,
+        source_video_path=str(vid),
+    )
+    assert torch.equal(m1_hit, m1)
+    assert torch.equal(s1_hit, s1)
+    assert torch.equal(mv1_hit, mv1)
+
     img2 = torch.rand((3, 64, 48, 3), dtype=torch.float32)
     m2, s2, mv2 = Sapiens2SegFast.execute(
         image=img2,
@@ -238,6 +253,67 @@ def test_sapiens2_cache_hit_skips_model_load_and_handles_res_and_native_toggle(t
     assert torch.equal(m2[2], m2[1])
     assert torch.equal(s2[2], s2[1])
     assert torch.equal(mv2[2], mv2[1])
+
+
+def test_sapiens2_cache_image_only_fallback(tmp_path, monkeypatch):
+    import folder_paths
+    import sapiens2_nodes
+
+    monkeypatch.setattr(folder_paths, "get_temp_directory", lambda: str(tmp_path / "cache"))
+    cfg = {
+        "embed_dims": 64,
+        "num_layers": 2,
+        "num_heads": 4,
+        "feedforward_channels": 128,
+        "deconv_out_channels": (32, 16, 8, 8),
+        "conv_out_channels": (8, 8),
+        "num_classes": 29,
+    }
+    calls = {"load": 0}
+    fixed = Sapiens2SegModel(cfg).eval()
+
+    def _fake_load(model_name):
+        calls["load"] += 1
+        return fixed
+
+    monkeypatch.setattr(sapiens2_nodes, "_load_sapiens2_model", _fake_load)
+    img1 = torch.rand((3, 32, 32, 3), dtype=torch.float32)
+    m1, s1, mv1 = Sapiens2SegFast.execute(
+        image=img1,
+        infer_size="512x384",
+        active_frames=2,
+        output_native_res=True,
+        disk_cache=True,
+    )
+    assert calls["load"] == 1
+
+    # Same image tensor (different padded tail frame & batch_size) -> cache hit + exact match
+    monkeypatch.setattr(sapiens2_nodes, "_load_sapiens2_model", lambda *a: (_ for _ in ()).throw(AssertionError("hit")))
+    img1_tail = img1.clone()
+    img1_tail[2] = 1.0
+    m2, s2, mv2 = Sapiens2SegFast.execute(
+        image=img1_tail,
+        infer_size="512x384",
+        batch_size=1,
+        active_frames=2,
+        output_native_res=True,
+        disk_cache=True,
+    )
+    assert torch.equal(m1, m2)
+    assert torch.equal(s1, s2)
+    assert torch.equal(mv1, mv2)
+
+    # Resolution change without source_video_path -> cache miss
+    monkeypatch.setattr(sapiens2_nodes, "_load_sapiens2_model", _fake_load)
+    img_res = torch.rand((3, 64, 48, 3), dtype=torch.float32)
+    Sapiens2SegFast.execute(
+        image=img_res,
+        infer_size="512x384",
+        active_frames=2,
+        output_native_res=True,
+        disk_cache=True,
+    )
+    assert calls["load"] == 2
 
 
 def test_sapiens2_cc_touch_px_independent_of_input_res():
