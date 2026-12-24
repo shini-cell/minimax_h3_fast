@@ -13,6 +13,27 @@ import numpy as np
 import torch
 from comfy_api.latest import io
 
+try:
+    from ._mask_cache import (
+        build_cache_key,
+        cache_path,
+        get_cache_root,
+        load_packed_masks,
+        resize_mask_chunked,
+        save_packed_masks,
+        video_identity,
+    )
+except ImportError:
+    from _mask_cache import (
+        build_cache_key,
+        cache_path,
+        get_cache_root,
+        load_packed_masks,
+        resize_mask_chunked,
+        save_packed_masks,
+        video_identity,
+    )
+
 DEFAULT_RFDETR_MODEL = "garment-detector-seg/checkpoint_best_ema.pth"
 
 # resoa/garment-detector-seg (Fashionpedia 46-class) accessory / sub-part IDs.
@@ -296,6 +317,21 @@ class RFDetrAccessoryFast(io.ComfyNode):
                     optional=True,
                     tooltip="Keep RF-DETR weights cached in RAM across runs (False frees RAM before sampling)",
                 ),
+                io.Boolean.Input(
+                    "disk_cache",
+                    default=False,
+                    optional=True,
+                    tooltip="Cache native-res binary mask on disk (1-bit packed PMK1) to skip reruns on res/MaskPrep/prompt changes",
+                ),
+                io.String.Input(
+                    "source_video_path",
+                    force_input=True,
+                    optional=True,
+                    tooltip="Optional LoadVideoFast.video_path for resolution-independent disk cache key",
+                ),
+                io.Float.Input("target_fps", default=0.0, min=0.0, max=120.0, step=0.5, optional=True),
+                io.Int.Input("skip_first_frames", default=0, min=0, max=100000, optional=True),
+                io.Int.Input("frame_load_cap", default=0, min=0, max=100000, optional=True),
             ],
             outputs=[
                 io.Mask.Output(display_name="mask"),
@@ -330,6 +366,11 @@ class RFDetrAccessoryFast(io.ComfyNode):
         active_frames: int = 0,
         output_native_res: bool = False,
         keep_model_cached: bool = False,
+        disk_cache: bool = False,
+        source_video_path: str | None = None,
+        target_fps: float = 0.0,
+        skip_first_frames: int = 0,
+        frame_load_cap: int = 0,
     ) -> io.NodeOutput:
         always_ids, glove_enabled = resolve_rfdetr_class_ids(
             glasses=glasses,
@@ -350,9 +391,10 @@ class RFDetrAccessoryFast(io.ComfyNode):
             collar=collar,
             sleeve=sleeve,
         )
+        b, h, w = int(image.shape[0]), int(image.shape[1]), int(image.shape[2])
+        native_hw = (min(h, 384), min(w, 384))
         if not always_ids and not glove_enabled:
-            b, h, w = int(image.shape[0]), int(image.shape[1]), int(image.shape[2])
-            oh, ow = (min(h, 384), min(w, 384)) if output_native_res else (h, w)
+            oh, ow = native_hw if output_native_res else (h, w)
             return io.NodeOutput(
                 torch.zeros((b, oh, ow), dtype=torch.float32, device=comfy.model_management.intermediate_device())
             )
@@ -362,8 +404,43 @@ class RFDetrAccessoryFast(io.ComfyNode):
             run_dtype = torch.bfloat16 if major >= 8 else torch.float16
         else:
             run_dtype = torch.float32
+
+        eff_b = b if not active_frames or active_frames <= 0 else min(int(active_frames), b)
+        cpath: str | None = None
+        if disk_cache:
+            vid_id = video_identity(
+                source_video_path,
+                image,
+                target_fps=target_fps,
+                skip_first_frames=skip_first_frames,
+                frame_load_cap=frame_load_cap,
+                active_frames=active_frames,
+            )
+            if vid_id is not None:
+                key = build_cache_key(
+                    "RFDetrAccessoryFast",
+                    {
+                        "vid": vid_id,
+                        "model": model,
+                        "threshold": round(float(threshold), 6),
+                        "glove_min_consec_frames": int(glove_min_consec_frames),
+                        "always_ids": sorted(always_ids),
+                        "glove_enabled": bool(glove_enabled),
+                        "active_frames": int(active_frames),
+                        "run_dtype": str(run_dtype),
+                        "native_hw": list(native_hw),
+                    },
+                )
+                cpath = cache_path("RFDetrAccessoryFast", key)
+                loaded = load_packed_masks(cpath, out_size=None if output_native_res else (h, w), target_frames=b)
+                if loaded is not None:
+                    got, _ = loaded
+                    if "mask" in got:
+                        return io.NodeOutput(got["mask"].to(device=comfy.model_management.intermediate_device()))
+
         global _PREDICTOR_CACHE
         predictor = _load_rfdetr_predictor(model, batch_size=batch_size, run_dtype=run_dtype)
+        infer_native = True if cpath is not None else output_native_res
         try:
             masks = run_rfdetr_accessory_masks(
                 predictor,
@@ -375,7 +452,7 @@ class RFDetrAccessoryFast(io.ComfyNode):
                 glove_min_consec_frames=glove_min_consec_frames,
                 active_frames=active_frames,
                 device=run_device,
-                output_native_res=output_native_res,
+                output_native_res=infer_native,
             )
         finally:
             if not keep_model_cached:
@@ -385,4 +462,9 @@ class RFDetrAccessoryFast(io.ComfyNode):
                 gc.collect()
                 if torch.cuda.is_available():
                     torch.cuda.empty_cache()
+
+        if cpath is not None:
+            save_packed_masks(cpath, {"mask": masks[:eff_b]}, meta={"saved_n": eff_b}, prune_base_dir=get_cache_root())
+            if not output_native_res and native_hw != (h, w):
+                masks = resize_mask_chunked(masks, (h, w))
         return io.NodeOutput(masks)

@@ -140,3 +140,71 @@ def test_run_rfdetr_output_native_res_and_chunked_copy():
     assert out.shape == (18, 384, 384)
     assert out[0, 160, 160].item() == 1.0
     assert out[17, 160, 160].item() == 1.0
+
+
+def test_rfdetr_cache_hit_and_param_invalidation(tmp_path, monkeypatch):
+    import folder_paths
+    import rfdetr_nodes
+
+    vid = tmp_path / "clip.mp4"
+    vid.write_bytes(b"video-bytes")
+    monkeypatch.setattr(folder_paths, "get_temp_directory", lambda: str(tmp_path / "cache"))
+
+    m_hat = np.zeros((384, 384), dtype=bool)
+    m_hat[100:200, 100:200] = True
+    calls = {"load": 0}
+
+    def _fake_load(model_name, batch_size, run_dtype):
+        calls["load"] += 1
+        preds = [SimpleNamespace(detections=_FakeDet(np.array([14], dtype=np.int32), m_hat[None])) for _ in range(3)]
+        return _FakePredictor(preds)
+
+    monkeypatch.setattr(rfdetr_nodes, "_load_rfdetr_predictor", _fake_load)
+    img1 = torch.zeros((3, 420, 420, 3), dtype=torch.float32)
+    out1 = RFDetrAccessoryFast.execute(
+        image=img1,
+        output_native_res=True,
+        active_frames=2,
+        disk_cache=True,
+        source_video_path=str(vid),
+    )[0]
+    assert calls["load"] == 1
+    assert out1.shape == (3, 384, 384)
+    assert out1[0, 150, 150].item() == 1.0
+
+    # Cache hit even when batch_size / output_native_res / keep_model_cached / input res change
+    def _boom(*a, **kw):
+        raise AssertionError("predictor loader must not be called on cache hit")
+
+    monkeypatch.setattr(rfdetr_nodes, "_load_rfdetr_predictor", _boom)
+    img2 = torch.zeros((3, 512, 512, 3), dtype=torch.float32)
+    out2 = RFDetrAccessoryFast.execute(
+        image=img2,
+        batch_size=2,
+        output_native_res=False,
+        keep_model_cached=True,
+        active_frames=2,
+        disk_cache=True,
+        source_video_path=str(vid),
+    )[0]
+    assert out2.shape == (3, 512, 512)
+    assert torch.equal(out2[2], out2[1])
+
+    # Changing threshold or toggling hat invalidates cache
+    monkeypatch.setattr(rfdetr_nodes, "_load_rfdetr_predictor", _fake_load)
+    RFDetrAccessoryFast.execute(
+        image=img2,
+        threshold=0.45,
+        active_frames=2,
+        disk_cache=True,
+        source_video_path=str(vid),
+    )
+    assert calls["load"] == 2
+    RFDetrAccessoryFast.execute(
+        image=img2,
+        hat=False,
+        active_frames=2,
+        disk_cache=True,
+        source_video_path=str(vid),
+    )
+    assert calls["load"] == 3
