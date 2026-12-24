@@ -291,6 +291,20 @@ def _install_comfy_stubs() -> None:
         det.box_cxcywh_to_xyxy = lambda x: x
         sam = _ensure_mod("comfy.ldm.sam3.sam")
         sam.rope_2d = lambda *a, **kw: None
+        trk = _ensure_mod("comfy.ldm.sam3.tracker")
+        trk.fill_holes_in_mask_scores = lambda mask, max_area=0: mask
+
+        def _pack_masks(masks: torch.Tensor) -> torch.Tensor:
+            binary = masks > 0
+            shifts = torch.arange(8, device=masks.device)
+            return (binary.view(*masks.shape[:-1], -1, 8) * (1 << shifts)).sum(-1).byte()
+
+        def _unpack_masks(packed: torch.Tensor) -> torch.Tensor:
+            bits = torch.tensor([1, 2, 4, 8, 16, 32, 64, 128], dtype=torch.uint8, device=packed.device)
+            return (packed.unsqueeze(-1) & bits).bool().view(*packed.shape[:-1], -1)
+
+        trk.pack_masks = _pack_masks
+        trk.unpack_masks = _unpack_masks
 
         _ensure_pkg("comfy.text_encoders")
         llama = _ensure_mod("comfy.text_encoders.llama")
