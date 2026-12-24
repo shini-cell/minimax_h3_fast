@@ -15,6 +15,27 @@ import comfy.utils
 import folder_paths
 from comfy_api.latest import io
 
+try:
+    from ._mask_cache import (
+        build_cache_key,
+        cache_path,
+        get_cache_root,
+        load_packed_masks,
+        resize_mask_chunked,
+        save_packed_masks,
+        video_identity,
+    )
+except ImportError:
+    from _mask_cache import (
+        build_cache_key,
+        cache_path,
+        get_cache_root,
+        load_packed_masks,
+        resize_mask_chunked,
+        save_packed_masks,
+        video_identity,
+    )
+
 SAPIENS2_MODELS = [
     "sapiens2_0.4b_seg.safetensors",
 ]
@@ -372,6 +393,14 @@ def _load_sapiens2_model(model_name: str) -> nn.Module:
     return model
 
 
+def _select_run_dtype(run_device: torch.device) -> torch.dtype:
+    if run_device.type == "cuda":
+        # Turing (sm_75, e.g. RTX 2060S) has no native bf16 tensor cores; fp16 is much faster.
+        major, _ = torch.cuda.get_device_capability(run_device)
+        return torch.bfloat16 if major >= 8 else torch.float16
+    return torch.float32
+
+
 def run_sapiens2_masks(
     model: nn.Module,
     image: torch.Tensor,
@@ -403,12 +432,7 @@ def run_sapiens2_masks(
         return (out, skin_out) if return_skin_mask else out
 
     run_device = device if device is not None else comfy.model_management.get_torch_device()
-    if run_device.type == "cuda":
-        # Turing (sm_75, e.g. RTX 2060S) has no native bf16 tensor cores; fp16 is much faster.
-        major, _ = torch.cuda.get_device_capability(run_device)
-        run_dtype = torch.bfloat16 if major >= 8 else torch.float16
-    else:
-        run_dtype = torch.float32
+    run_dtype = _select_run_dtype(run_device)
 
     lut = torch.zeros(29, dtype=torch.bool, device=run_device)
     lut[torch.tensor(class_ids, dtype=torch.long, device=run_device)] = True
@@ -445,15 +469,10 @@ def run_sapiens2_masks(
                 m_chunk = lut[preds].float().to(idev)
                 s_chunk = skin_lut[preds].float().to(idev) if (skin_out is not None and skin_lut is not None) else None
                 if do_cc:
-                    eff_touch = (
-                        max(1, int(round(cc_touch_px * min(out_h / max(h, 1), out_w / max(w, 1)))))
-                        if output_native_res
-                        else cc_touch_px
-                    )
                     preds_np = preds.to(torch.uint8).cpu().numpy()
                     for bi in range(preds_np.shape[0]):
                         moved = filter_apparel_components(
-                            preds_np[bi], touch_px=eff_touch, anatomy_anchor_ids=anchors
+                            preds_np[bi], touch_px=cc_touch_px, anatomy_anchor_ids=anchors
                         )
                         if moved.any():
                             mt = torch.from_numpy(moved).to(idev)
@@ -551,6 +570,21 @@ class Sapiens2SegFast(io.ComfyNode):
                     optional=True,
                     tooltip="Keep Sapiens2 weights cached in RAM across runs (False frees RAM before sampling)",
                 ),
+                io.Boolean.Input(
+                    "disk_cache",
+                    default=False,
+                    optional=True,
+                    tooltip="Cache native-res binary masks on disk (1-bit packed PMK1) to skip reruns on res/MaskPrep/prompt changes",
+                ),
+                io.String.Input(
+                    "source_video_path",
+                    force_input=True,
+                    optional=True,
+                    tooltip="Optional LoadVideoFast.video_path for resolution-independent disk cache key",
+                ),
+                io.Float.Input("target_fps", default=0.0, min=0.0, max=120.0, step=0.5, optional=True),
+                io.Int.Input("skip_first_frames", default=0, min=0, max=100000, optional=True),
+                io.Int.Input("frame_load_cap", default=0, min=0, max=100000, optional=True),
             ],
             outputs=[
                 io.Mask.Output(display_name="mask"),
@@ -591,6 +625,11 @@ class Sapiens2SegFast(io.ComfyNode):
         protect_legs: bool = True,
         protect_feet: bool = True,
         keep_model_cached: bool = False,
+        disk_cache: bool = False,
+        source_video_path: str | None = None,
+        target_fps: float = 0.0,
+        skip_first_frames: int = 0,
+        frame_load_cap: int = 0,
     ) -> io.NodeOutput:
         class_ids = resolve_sapiens2_class_ids(
             upper_clothing=upper_clothing,
@@ -611,13 +650,55 @@ class Sapiens2SegFast(io.ComfyNode):
             protect_feet=protect_feet,
         )
         ih, iw = (int(x) for x in infer_size.split("x"))
+        b, h, w = int(image.shape[0]), int(image.shape[1]), int(image.shape[2])
         if not class_ids:
-            b, h, w = int(image.shape[0]), int(image.shape[1]), int(image.shape[2])
             oh, ow = (ih, iw) if output_native_res else (h, w)
             z = torch.zeros((b, oh, ow), dtype=torch.float32, device=comfy.model_management.intermediate_device())
             return io.NodeOutput(z, z.clone(), z.clone())
+
+        eff_b = b if not active_frames or active_frames <= 0 else min(int(active_frames), b)
+        cpath: str | None = None
+        if disk_cache:
+            vid_id = video_identity(
+                source_video_path,
+                image,
+                target_fps=target_fps,
+                skip_first_frames=skip_first_frames,
+                frame_load_cap=frame_load_cap,
+                active_frames=active_frames,
+            )
+            if vid_id is not None:
+                run_dtype = _select_run_dtype(comfy.model_management.get_torch_device())
+                key = build_cache_key(
+                    "Sapiens2SegFast",
+                    {
+                        "vid": vid_id,
+                        "model": model,
+                        "infer_size": infer_size,
+                        "run_dtype": str(run_dtype),
+                        "class_ids": class_ids,
+                        "skin_protect_ids": skin_protect_ids,
+                        "anchor_ids": anchor_ids.tolist(),
+                        "apparel_cc_filter": bool(apparel_cc_filter),
+                        "cc_touch_px": int(cc_touch_px),
+                        "active_frames": int(active_frames),
+                    },
+                )
+                cpath = cache_path("Sapiens2SegFast", key)
+                loaded = load_packed_masks(cpath, out_size=None if output_native_res else (h, w), target_frames=b)
+                if loaded is not None:
+                    got, _ = loaded
+                    if {"mask", "skin_mask", "apparel_moved_mask"}.issubset(got.keys()):
+                        idev = comfy.model_management.intermediate_device()
+                        return io.NodeOutput(
+                            got["mask"].to(device=idev),
+                            got["skin_mask"].to(device=idev),
+                            got["apparel_moved_mask"].to(device=idev),
+                        )
+
         global _MODEL_CACHE
         seg_model = _load_sapiens2_model(model)
+        infer_native = True if cpath is not None else output_native_res
         try:
             masks, skin_masks, moved_masks = run_sapiens2_masks(
                 seg_model,
@@ -631,7 +712,7 @@ class Sapiens2SegFast(io.ComfyNode):
                 apparel_cc_filter=apparel_cc_filter,
                 cc_touch_px=cc_touch_px,
                 return_apparel_moved=True,
-                output_native_res=output_native_res,
+                output_native_res=infer_native,
                 skin_protect_ids=skin_protect_ids,
                 anatomy_anchor_ids=anchor_ids,
             )
@@ -643,4 +724,20 @@ class Sapiens2SegFast(io.ComfyNode):
                 gc.collect()
                 if torch.cuda.is_available():
                     torch.cuda.empty_cache()
+
+        if cpath is not None:
+            save_packed_masks(
+                cpath,
+                {
+                    "mask": masks[:eff_b],
+                    "skin_mask": skin_masks[:eff_b],
+                    "apparel_moved_mask": moved_masks[:eff_b],
+                },
+                meta={"saved_n": eff_b},
+                prune_base_dir=get_cache_root(),
+            )
+            if not output_native_res and (ih, iw) != (h, w):
+                masks = resize_mask_chunked(masks, (h, w))
+                skin_masks = resize_mask_chunked(skin_masks, (h, w))
+                moved_masks = resize_mask_chunked(moved_masks, (h, w))
         return io.NodeOutput(masks, skin_masks, moved_masks)

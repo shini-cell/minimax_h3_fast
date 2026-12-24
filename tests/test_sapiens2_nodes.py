@@ -177,3 +177,106 @@ def test_sapiens2_protect_toggles_filter_skin_and_exp1a_anchors():
         assert name in inputs
         assert inputs[name].default is True
         assert inputs[name].optional is True
+
+
+def test_sapiens2_cache_hit_skips_model_load_and_handles_res_and_native_toggle(tmp_path, monkeypatch):
+    import folder_paths
+    import sapiens2_nodes
+
+    vid = tmp_path / "clip.mp4"
+    vid.write_bytes(b"video-bytes")
+    monkeypatch.setattr(folder_paths, "get_temp_directory", lambda: str(tmp_path / "cache"))
+
+    cfg = {
+        "embed_dims": 64,
+        "num_layers": 2,
+        "num_heads": 4,
+        "feedforward_channels": 128,
+        "deconv_out_channels": (32, 16, 8, 8),
+        "conv_out_channels": (8, 8),
+        "num_classes": 29,
+    }
+    calls = {"load": 0}
+
+    def _fake_load(model_name):
+        calls["load"] += 1
+        return Sapiens2SegModel(cfg).eval()
+
+    monkeypatch.setattr(sapiens2_nodes, "_load_sapiens2_model", _fake_load)
+    img1 = torch.rand((3, 32, 32, 3), dtype=torch.float32)
+    m1, s1, mv1 = Sapiens2SegFast.execute(
+        image=img1,
+        infer_size="512x384",
+        active_frames=2,
+        output_native_res=True,
+        disk_cache=True,
+        source_video_path=str(vid),
+    )
+    assert calls["load"] == 1
+    assert m1.shape == (3, 512, 384)
+    assert s1.shape == (3, 512, 384)
+    assert mv1.shape == (3, 512, 384)
+
+    def _boom(model_name):
+        raise AssertionError("model loader must not be called on cache hit")
+
+    monkeypatch.setattr(sapiens2_nodes, "_load_sapiens2_model", _boom)
+    img2 = torch.rand((3, 64, 48, 3), dtype=torch.float32)
+    m2, s2, mv2 = Sapiens2SegFast.execute(
+        image=img2,
+        infer_size="512x384",
+        batch_size=1,
+        active_frames=2,
+        output_native_res=False,
+        keep_model_cached=True,
+        disk_cache=True,
+        source_video_path=str(vid),
+    )
+    assert m2.shape == (3, 64, 48)
+    assert s2.shape == (3, 64, 48)
+    assert mv2.shape == (3, 64, 48)
+    assert torch.equal(m2[2], m2[1])
+    assert torch.equal(s2[2], s2[1])
+    assert torch.equal(mv2[2], mv2[1])
+
+
+def test_sapiens2_cc_touch_px_independent_of_input_res():
+    class _FixedLogitsModel(torch.nn.Module):
+        def forward(self, x):
+            b, _, h, w = x.shape
+            logits = torch.full((b, 29, h, w), -5.0, device=x.device, dtype=torch.float32)
+            logits[:, 4, 2:6, 2:8] = 5.0   # Hair
+            logits[:, 1, 8:12, 4:7] = 5.0  # Apparel 2px below Hair
+            return logits
+
+    model = _FixedLogitsModel().eval()
+    img_small = torch.zeros((1, 32, 32, 3), dtype=torch.float32)
+    img_large = torch.zeros((1, 128, 128, 3), dtype=torch.float32)
+    _, _, moved_small = run_sapiens2_masks(
+        model,
+        img_small,
+        class_ids=[1, 13, 23],
+        infer_h=32,
+        infer_w=32,
+        device=torch.device("cpu"),
+        return_skin_mask=True,
+        apparel_cc_filter=True,
+        cc_touch_px=3,
+        return_apparel_moved=True,
+        output_native_res=True,
+    )
+    _, _, moved_large = run_sapiens2_masks(
+        model,
+        img_large,
+        class_ids=[1, 13, 23],
+        infer_h=32,
+        infer_w=32,
+        device=torch.device("cpu"),
+        return_skin_mask=True,
+        apparel_cc_filter=True,
+        cc_touch_px=3,
+        return_apparel_moved=True,
+        output_native_res=True,
+    )
+    assert float(moved_small.sum()) > 0.0
+    assert torch.equal(moved_small, moved_large)
