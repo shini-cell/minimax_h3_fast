@@ -794,3 +794,16 @@ def test_vae_latent_cache_evicts_lru_beyond_maxsize():
         assert minimax_fast_ref._vae_cache_get(keys[-1], vae) is not None
     finally:
         minimax_fast_ref._VAE_LATENT_CACHE.clear()
+
+
+def test_fast_ref_v3_visibility_and_tooltips():
+    schema = MiniMaxH3ReferenceToVideoFast.define_schema()
+    inputs = {i.id: i for i in schema.inputs}
+
+    advanced = {
+        "ref_image_size", "qwen_precision", "qwen_video_scale",
+        "vae_tiling", "vae_fp16_accum", "vae_tile_batch",
+        "resize_mode", "encode_inpaint_latent",
+    }
+    assert {k for k, v in inputs.items() if getattr(v, "advanced", False)} == advanced
+    assert "Option A" not in (inputs["encode_inpaint_latent"].tooltip or "")

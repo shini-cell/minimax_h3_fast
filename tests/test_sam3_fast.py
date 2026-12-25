@@ -554,3 +554,14 @@ def test_sam3_fast_disk_cache(tmp_path, monkeypatch):
         detect_size="672", active_frames=4, source_video_path=str(vid), skip_first_frames=5,
     )
     assert len(gpu_loads) == 4
+
+
+def test_sam3_detect_v3_visibility_and_tooltips():
+    plugin = _load_plugin()
+    schema = plugin.SAM3_DetectFast.define_schema()
+    inputs = {i.id: i for i in schema.inputs}
+
+    visible = {"model", "image", "conditioning", "threshold", "detect_size", "source_video_path"}
+    assert {k for k, v in inputs.items() if not getattr(v, "advanced", False)} == visible
+    assert all(getattr(inputs[k], "advanced", False) is True for k in inputs if k not in visible)
+    assert "5090" not in (inputs["batch_size"].tooltip or "")
