@@ -40,6 +40,28 @@ SAPIENS2_MODELS = [
     "sapiens2_0.4b_seg.safetensors",
 ]
 
+SAPIENS2_INCLUDE_OPTIONS: list[str] = [
+    "upper_clothing",
+    "lower_clothing",
+    "apparel",
+    "torso",
+    "arms",
+    "hands",
+    "legs",
+    "feet_shoes",
+]
+DEFAULT_SAPIENS2_INCLUDE: list[str] = ["upper_clothing", "lower_clothing", "apparel"]
+
+SAPIENS2_PROTECT_OPTIONS: list[str] = [
+    "protect_head",
+    "protect_hair",
+    "protect_arms",
+    "protect_hands",
+    "protect_legs",
+    "protect_feet",
+]
+DEFAULT_SAPIENS2_PROTECT: list[str] = list(SAPIENS2_PROTECT_OPTIONS)
+
 # Sapiens2 29-class taxonomy:
 # 0:Background 1:Apparel 2:Eyeglass 3:Face_Neck 4:Hair 5:Left_Foot 6:Left_Hand
 # 7:Left_Lower_Arm 8:Left_Lower_Leg 9:Left_Shoe 10:Left_Sock 11:Left_Upper_Arm
@@ -513,28 +535,55 @@ class Sapiens2SegFast(io.ComfyNode):
             category="mask/minimax",
             search_aliases=["sapiens", "sapiens2", "body part", "clothes", "garment", "segment"],
             inputs=[
-                io.Image.Input("image"),
-                io.Combo.Input("model", options=SAPIENS2_MODELS, default="sapiens2_0.4b_seg.safetensors"),
+                io.Image.Input("image", tooltip="Video frames to segment into clothing and body parts."),
+                io.Combo.Input(
+                    "model",
+                    options=SAPIENS2_MODELS,
+                    default="sapiens2_0.4b_seg.safetensors",
+                    tooltip="Body-part segmentation checkpoint in models/sapiens2/.",
+                ),
                 io.Combo.Input(
                     "infer_size",
                     options=["1024x768", "768x576", "512x384", "1344x768"],
                     default="768x576",
-                    tooltip="Inference HxW (768x576 recommended fast default; 1024x768 native/sharpest)",
+                    tooltip="Working size (height x width). 768x576 is fast and recommended; 1024x768 is sharper on fine edges.",
                 ),
-                io.Int.Input("batch_size", default=4, min=1, max=16),
-                io.Boolean.Input("upper_clothing", default=True),
-                io.Boolean.Input("lower_clothing", default=True),
-                io.Boolean.Input("apparel", default=True, tooltip="Includes straps/accessories/hats/bags"),
-                io.Boolean.Input("torso", default=False),
-                io.Boolean.Input("arms", default=False),
-                io.Boolean.Input("hands", default=False),
-                io.Boolean.Input("legs", default=False),
-                io.Boolean.Input("feet_shoes", default=False),
+                io.MultiCombo.Input(
+                    "include_classes",
+                    options=SAPIENS2_INCLUDE_OPTIONS,
+                    default=list(DEFAULT_SAPIENS2_INCLUDE),
+                    chip=True,
+                    placeholder="None (empty mask)",
+                    tooltip=(
+                        "Regions to include in the edit mask. 'apparel' covers straps, belts, hats, and bags. "
+                        "'feet_shoes' covers bare feet, shoes, and socks. If a part is selected here and in "
+                        "protect_regions, include_classes wins inside this node (note: downstream SegFormer "
+                        "protect_mask can still keep it locked)."
+                    ),
+                ),
+                io.MultiCombo.Input(
+                    "protect_regions",
+                    options=SAPIENS2_PROTECT_OPTIONS,
+                    default=list(DEFAULT_SAPIENS2_PROTECT),
+                    chip=True,
+                    placeholder="None (nothing protected)",
+                    tooltip=(
+                        "Body regions to keep unchanged in skin_mask (also used to catch floating accessories "
+                        "near head, hair, hands, and lower arms). 'protect_feet' covers bare feet only."
+                    ),
+                ),
+                io.String.Input(
+                    "source_video_path",
+                    force_input=True,
+                    optional=True,
+                    tooltip="Optional video file path from Load Video (Fast). Lets the disk cache stay valid when you change video resolution.",
+                ),
                 io.Boolean.Input(
                     "apparel_cc_filter",
                     default=True,
                     optional=True,
-                    tooltip="Exp 1a: move floating Apparel(1) CCs touching face/hair/hands/lower arms (not clothing) into skin_mask",
+                    advanced=True,
+                    tooltip="Move floating accessory pieces that touch the head, hair, hands, or lower arms (and not clothing) into skin_mask so items like earrings and hair clips stay protected.",
                 ),
                 io.Int.Input(
                     "cc_touch_px",
@@ -542,7 +591,16 @@ class Sapiens2SegFast(io.ComfyNode):
                     min=1,
                     max=32,
                     optional=True,
-                    tooltip="Elliptical dilation radius (px) for Exp 1a adjacency check",
+                    advanced=True,
+                    tooltip="How close (in pixels at infer_size) a floating accessory must be to head/hair/hands/lower arms to be protected.",
+                ),
+                io.Int.Input(
+                    "batch_size",
+                    default=4,
+                    min=1,
+                    max=16,
+                    advanced=True,
+                    tooltip="How many frames to process at once. Higher is faster but uses more GPU memory.",
                 ),
                 io.Int.Input(
                     "active_frames",
@@ -550,51 +608,68 @@ class Sapiens2SegFast(io.ComfyNode):
                     min=0,
                     max=100000,
                     optional=True,
-                    tooltip="Only segment first N frames; tail frames copy last active mask (0 = all frames)",
+                    advanced=True,
+                    tooltip="Only process the first N frames; later padded frames copy the last mask (0 = all frames).",
                 ),
                 io.Boolean.Input(
                     "output_native_res",
-                    default=False,
+                    default=True,
                     optional=True,
-                    tooltip="Emit masks at infer_size instead of input HxW (~2.3x less RAM at 768x576; MaskPrepFast upsamples per chunk)",
+                    advanced=True,
+                    tooltip="Return masks at infer_size to save RAM. Prep Mask (Fast) scales them back up automatically.",
                 ),
-                io.Boolean.Input("protect_head", default=True, optional=True, tooltip="Include face/neck/lips/teeth/tongue in skin_mask (and Exp 1a anchors)"),
-                io.Boolean.Input("protect_hair", default=True, optional=True, tooltip="Include hair in skin_mask (and Exp 1a anchors)"),
-                io.Boolean.Input("protect_arms", default=True, optional=True, tooltip="Include upper/lower arms in skin_mask (and lower arms in Exp 1a anchors)"),
-                io.Boolean.Input("protect_hands", default=True, optional=True, tooltip="Include hands in skin_mask (and Exp 1a anchors)"),
-                io.Boolean.Input("protect_legs", default=True, optional=True, tooltip="Include upper/lower legs in skin_mask"),
-                io.Boolean.Input("protect_feet", default=True, optional=True, tooltip="Include feet in skin_mask"),
                 io.Boolean.Input(
                     "keep_model_cached",
                     default=False,
                     optional=True,
-                    tooltip="Keep Sapiens2 weights cached in RAM across runs (False frees RAM before sampling)",
+                    advanced=True,
+                    tooltip="Keep model weights in RAM between runs for faster repeats. Turn off to free RAM before generation.",
                 ),
                 io.Boolean.Input(
                     "disk_cache",
                     default=True,
                     optional=True,
-                    tooltip="Cache native-res binary masks on disk (1-bit packed PMK1) to skip reruns on res/MaskPrep/prompt changes",
+                    advanced=True,
+                    tooltip="Save masks to disk so reruns skip this node when you only change the prompt, mask prep, or resolution.",
                 ),
-                io.String.Input(
-                    "source_video_path",
-                    force_input=True,
+                io.Float.Input(
+                    "target_fps",
+                    default=0.0,
+                    min=0.0,
+                    max=120.0,
+                    step=0.5,
                     optional=True,
-                    tooltip="Optional LoadVideoFast.video_path for resolution-independent disk cache key",
+                    advanced=True,
+                    tooltip="Connect Load Video (Fast) fps so the disk cache knows which clip timing was used (0 = unset).",
                 ),
-                io.Float.Input("target_fps", default=0.0, min=0.0, max=120.0, step=0.5, optional=True),
-                io.Int.Input("skip_first_frames", default=0, min=0, max=100000, optional=True),
-                io.Int.Input("frame_load_cap", default=0, min=0, max=100000, optional=True),
+                io.Int.Input(
+                    "skip_first_frames",
+                    default=0,
+                    min=0,
+                    max=100000,
+                    optional=True,
+                    advanced=True,
+                    tooltip="Connect Load Video (Fast) skip_first_frames so the disk cache matches the trimmed start frame.",
+                ),
+                io.Int.Input(
+                    "frame_load_cap",
+                    default=0,
+                    min=0,
+                    max=100000,
+                    optional=True,
+                    advanced=True,
+                    tooltip="Optional clip length cap for the disk cache key (0 = full clip).",
+                ),
             ],
             outputs=[
-                io.Mask.Output(display_name="mask"),
+                io.Mask.Output(display_name="mask", tooltip="Edit mask for selected clothing/body regions."),
                 io.Mask.Output(
                     display_name="skin_mask",
-                    tooltip="Selected protected regions (+ moved Apparel CCs) disjoint from mask",
+                    tooltip="Protected body regions plus moved floating accessories. Never overlaps mask.",
                 ),
                 io.Mask.Output(
                     display_name="apparel_moved_mask",
-                    tooltip="Floating Apparel(1) CCs moved into skin_mask by Exp 1a (wire to MaskPrepFast for FASHN union)",
+                    tooltip="Floating accessories moved from apparel into skin_mask. Wire to Prep Mask apparel_moved_mask so extra_overrides_skin cannot erase them.",
                 ),
             ],
         )
@@ -605,25 +680,13 @@ class Sapiens2SegFast(io.ComfyNode):
         image: torch.Tensor,
         model: str = "sapiens2_0.4b_seg.safetensors",
         infer_size: str = "768x576",
+        include_classes: list[str] | None = None,
+        protect_regions: list[str] | None = None,
         batch_size: int = 4,
-        upper_clothing: bool = True,
-        lower_clothing: bool = True,
-        apparel: bool = True,
-        torso: bool = False,
-        arms: bool = False,
-        hands: bool = False,
-        legs: bool = False,
-        feet_shoes: bool = False,
         apparel_cc_filter: bool = True,
         cc_touch_px: int = 3,
         active_frames: int = 0,
-        output_native_res: bool = False,
-        protect_head: bool = True,
-        protect_hair: bool = True,
-        protect_arms: bool = True,
-        protect_hands: bool = True,
-        protect_legs: bool = True,
-        protect_feet: bool = True,
+        output_native_res: bool = True,
         keep_model_cached: bool = False,
         disk_cache: bool = True,
         source_video_path: str | None = None,
@@ -631,24 +694,10 @@ class Sapiens2SegFast(io.ComfyNode):
         skip_first_frames: int = 0,
         frame_load_cap: int = 0,
     ) -> io.NodeOutput:
-        class_ids = resolve_sapiens2_class_ids(
-            upper_clothing=upper_clothing,
-            lower_clothing=lower_clothing,
-            apparel=apparel,
-            torso=torso,
-            arms=arms,
-            hands=hands,
-            legs=legs,
-            feet_shoes=feet_shoes,
-        )
-        skin_protect_ids, anchor_ids = resolve_sapiens2_skin_ids(
-            protect_head=protect_head,
-            protect_hair=protect_hair,
-            protect_arms=protect_arms,
-            protect_hands=protect_hands,
-            protect_legs=protect_legs,
-            protect_feet=protect_feet,
-        )
+        inc_set = set(DEFAULT_SAPIENS2_INCLUDE) if include_classes is None else set(include_classes)
+        prot_set = set(DEFAULT_SAPIENS2_PROTECT) if protect_regions is None else set(protect_regions)
+        class_ids = resolve_sapiens2_class_ids(**{k: (k in inc_set) for k in SAPIENS2_INCLUDE_OPTIONS})
+        skin_protect_ids, anchor_ids = resolve_sapiens2_skin_ids(**{k: (k in prot_set) for k in SAPIENS2_PROTECT_OPTIONS})
         ih, iw = (int(x) for x in infer_size.split("x"))
         b, h, w = int(image.shape[0]), int(image.shape[1]), int(image.shape[2])
         if not class_ids:

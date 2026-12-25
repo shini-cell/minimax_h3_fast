@@ -68,23 +68,49 @@ def test_sapiens2_node_schema_and_empty_selection():
     schema = Sapiens2SegFast.define_schema()
     assert schema.node_id == "Sapiens2SegFast"
     assert "sapiens2_0.4b_seg.safetensors" in _SAPIENS2_ARCH
+    inputs = {i.id: i for i in schema.inputs}
+
+    inc = inputs["include_classes"]
+    prot = inputs["protect_regions"]
+    assert inc.io_type == "COMBO" and inc.chip is True
+    assert inc.default == ["upper_clothing", "lower_clothing", "apparel"]
+    assert prot.io_type == "COMBO" and prot.chip is True
+    assert prot.default == [
+        "protect_head",
+        "protect_hair",
+        "protect_arms",
+        "protect_hands",
+        "protect_legs",
+        "protect_feet",
+    ]
+    old_bools = {
+        "upper_clothing", "lower_clothing", "apparel", "torso", "arms", "hands", "legs", "feet_shoes",
+        "protect_head", "protect_hair", "protect_arms", "protect_hands", "protect_legs", "protect_feet",
+    }
+    assert old_bools.isdisjoint(inputs.keys())
+
+    visible = {"image", "model", "infer_size", "include_classes", "protect_regions", "source_video_path"}
+    assert {k for k, v in inputs.items() if not getattr(v, "advanced", False)} == visible
+    assert all(getattr(inputs[k], "advanced", False) is True for k in inputs if k not in visible)
+
+    for item in [*schema.inputs, *schema.outputs]:
+        tt = getattr(item, "tooltip", "") or ""
+        assert "Exp 1a" not in tt
+        assert "Apparel(1)" not in tt
+
     images = torch.rand((2, 16, 16, 3), dtype=torch.float32)
-    out = Sapiens2SegFast.execute(
-        image=images,
-        upper_clothing=False,
-        lower_clothing=False,
-        apparel=False,
-        torso=False,
-        arms=False,
-        hands=False,
-        legs=False,
-        feet_shoes=False,
-    )
-    assert out[0].shape == (2, 16, 16)
-    assert out[1].shape == (2, 16, 16)
-    assert out[2].shape == (2, 16, 16)
+    out = Sapiens2SegFast.execute(image=images, include_classes=[], protect_regions=[])
+    assert out[0].shape == (2, 768, 576)
+    assert out[1].shape == (2, 768, 576)
+    assert out[2].shape == (2, 768, 576)
     assert float(out[0].sum()) == 0.0
     assert float(out[2].sum()) == 0.0
+
+    out_full = Sapiens2SegFast.execute(image=images, include_classes=[], protect_regions=[], output_native_res=False)
+    assert out_full[0].shape == (2, 16, 16)
+
+    out_unknown = Sapiens2SegFast.execute(image=images, include_classes=["bogus"], protect_regions=["bogus"])
+    assert float(out_unknown[0].sum()) == 0.0
 
 
 def test_filter_apparel_components_exp1a():
@@ -109,7 +135,7 @@ def test_sapiens2_default_infer_size_and_apparel_moved_output():
     infer_inp = next(i for i in schema.inputs if i.id == "infer_size")
     assert infer_inp.default == "768x576"
     assert [o.display_name for o in schema.outputs] == ["mask", "skin_mask", "apparel_moved_mask"]
-    assert any(i.id == "output_native_res" and i.default is False for i in schema.inputs)
+    assert any(i.id == "output_native_res" and i.default is True for i in schema.inputs)
 
 
 def test_sapiens2_output_native_res():
@@ -170,13 +196,17 @@ def test_sapiens2_protect_toggles_filter_skin_and_exp1a_anchors():
     assert _empty_skin == [] and empty_anchors.size == 0
     assert not filter_apparel_components(cls_map, touch_px=3, anatomy_anchor_ids=empty_anchors).any()
 
-    # Verify schema exposes all 6 optional default=True toggles.
+    # Verify schema exposes protect_regions MultiCombo with all 6 enabled by default.
     schema = Sapiens2SegFast.define_schema()
     inputs = {i.id: i for i in schema.inputs}
-    for name in ("protect_head", "protect_hair", "protect_arms", "protect_hands", "protect_legs", "protect_feet"):
-        assert name in inputs
-        assert inputs[name].default is True
-        assert inputs[name].optional is True
+    assert inputs["protect_regions"].default == [
+        "protect_head",
+        "protect_hair",
+        "protect_arms",
+        "protect_hands",
+        "protect_legs",
+        "protect_feet",
+    ]
 
 
 def test_sapiens2_cache_hit_skips_model_load_and_handles_res_and_native_toggle(tmp_path, monkeypatch):
