@@ -91,7 +91,7 @@ def test_load_video_as_mask_returns_3d_gray(rotated_mp4: Path, monkeypatch: pyte
     schema = LoadVideoFast.define_schema()
     assert schema.node_id == "LoadVideoFast"
     assert schema.has_intermediate_output is True
-    assert len(schema.outputs) == 10
+    assert len(schema.outputs) == 11
     assert rotated_mp4.name in schema.inputs[0].options
     assert LoadVideoFast.validate_inputs(rotated_mp4.name) is True
     assert isinstance(LoadVideoFast.validate_inputs("missing_video.mp4"), str)
@@ -106,13 +106,14 @@ def test_load_video_as_mask_returns_3d_gray(rotated_mp4: Path, monkeypatch: pyte
         as_mask=True,
         resolution_steps=16,
     )
-    images, mask, n_orig, n_pad, out_w, out_h, out_audio, out_fps, out_mp, out_path = res.args
+    images, mask, n_orig, n_pad, out_w, out_h, out_audio, out_fps, out_mp, out_path, out_skip = res.args
     assert images.shape == (1, 1, 1, 3)
     assert mask.shape == (padded_frames, height, width)
     assert (n_orig, n_pad, out_w, out_h, out_audio) == (orig_frames, padded_frames, width, height, None)
     assert out_fps == pytest.approx(24.0)
     assert out_mp == pytest.approx(0.01)
     assert out_path == str(rotated_mp4)
+    assert out_skip == 0
     assert res.ui.as_dict()["images"][0]["filename"] == rotated_mp4.name
 
 
