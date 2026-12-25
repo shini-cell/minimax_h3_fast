@@ -143,17 +143,20 @@ function isWidgetLinked(node, w) {
     );
 }
 
-function canDrawInsideBottomRight(node, ctx, nw, pillW) {
-    const visible = (node.widgets || []).filter((w) => w && !isWidgetHidden(w));
-    if (visible.length === 0) {
-        const lastInp = node.inputs?.[node.inputs.length - 1];
-        if (!lastInp || lastInp.link == null) return false;
-        const labelW = ctx.measureText(lastInp.label || lastInp.name || "").width + 32;
-        return nw - pillW - 16 > labelW;
+function canDrawInsideBottomRight(node, ctx, nw, nh, pillW, pillH) {
+    let maxWidgetBottom = 0;
+    for (const w of node.widgets || []) {
+        if (!w || isWidgetHidden(w) || isWidgetLinked(node, w)) continue;
+        if (typeof w.last_y === "number") {
+            const wh = Number(w.computedHeight) || (typeof w.computeSize === "function" ? w.computeSize(nw)?.[1] : 20) || 20;
+            maxWidgetBottom = Math.max(maxWidgetBottom, w.last_y + wh);
+        }
     }
-    const lastW = visible[visible.length - 1];
-    if (!isWidgetLinked(node, lastW)) return false;
-    const labelW = ctx.measureText(lastW.label || lastW.name || "").width + 32;
+    const pillTop = nh - pillH - 4;
+    if (maxWidgetBottom > pillTop - 2) return false;
+
+    const lastInp = node.inputs?.[node.inputs.length - 1];
+    const labelW = lastInp ? ctx.measureText(lastInp.label || lastInp.name || "").width + 32 : 0;
     return nw - pillW - 16 > labelW;
 }
 
@@ -226,7 +229,7 @@ app.registerExtension({
             const pillH = 15;
             const textW = ctx.measureText(text).width;
             const pillW = Math.min(nw - 16, Math.ceil(textW + padX * 2));
-            const inside = canDrawInsideBottomRight(this, ctx, nw, pillW);
+            const inside = canDrawInsideBottomRight(this, ctx, nw, nh, pillW, pillH);
             const x = inside ? Math.max(8, nw - pillW - 8) : Math.max(0, Math.round((nw - pillW) * 0.5));
             const y = inside ? nh - pillH - 4 : nh + 3;
 
