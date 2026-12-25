@@ -80,17 +80,19 @@ Slow processing nodes report live execution progress via ComfyUI's native `comfy
 - **`MaskPrepFast` & `MaskVideoPreviewFast`:** Tracks CUDA chunks / CPU frames and streamed `ffmpeg` preview chunks.
 - **`MiniMaxH3StreamDecodeSave`:** Tracks decoded VAE frame blocks through audio/metadata muxing.
 
-## UI Preview Controls
+## UI Controls & Status Indicators
 
-All five preview-capable nodes (`LoadVideoFast`, `MaskVideoPreviewFast`, `MiniMaxH3StreamDecodeSave`, `VideoCompareFilesFast`, `VideoSaveFast`) load a lightweight frontend extension (`web/js/preview_toggle.js`) via `WEB_DIRECTORY = "./web"`:
+Frontend extensions under `web/js/` (loaded via `WEB_DIRECTORY = "./web"`):
 
-- **Reset-to-0 widget buttons (`LoadVideoFast`):** VHS-style circular reset icons beside `frame_load_cap` and `skip_first_frames` reset non-zero values to `0` in one click.
-
-- **Hide / Show preview:** Right-click menu toggles and persists `node.properties.hidePreview`, hiding async-created DOM previews and shrinking node height.
-- **Resizable previews:** Caps preview `computeLayoutSize` min-height to `60 px` with `object-fit: contain` so you can drag-resize nodes freely.
-- **Default preview volume:** Initializes `<video>` preview volume to `15%` (`0.15`) once per element without overriding manual slider adjustments.
-- **Layout placeholders:** Right-click **Show / Hide layout placeholder** (or **Show all / Clear all layout placeholders**) overlays a non-serialized `768×1344` (`1536×1344` for `VideoCompareFilesFast`) box for arranging workflows before running.
-- **Node status indicators (`v3.2.0`, `web/js/status_ui.js`):** Non-video nodes (`MaskPrepFast`, `MiniMaxH3ReferenceToVideoFast`) show a bottom-right canvas pill (`28% masked • 0.4s • rmk`, amber `EMPTY 0%` / `FULL 100%` warnings, `vae hit • qwen 1.2s`, OOM tiling fallback warnings); all 5 video-preview nodes render a non-occluding 1-line status bar **below** the video player (`768×1344 • 141f (124+17p) • 24fps`, codec/size/duration).
+- **Classic canvas `Show Advanced` toggle (`v3.0.1`, `web/js/advanced_canvas.js`):** Collapses unlinked `advanced=True` widgets on classic LiteGraph canvases behind a non-serialized `Show Advanced (N)` toggle while keeping linked sockets visible and deferring to native Vue advanced toggles in Vue Nodes 2.0.
+- **Mask disk cache pill & right-click clear (`v3.1.0`, `web/js/mask_cache_ui.js`):** Shows cache hit/miss/off pills on the 5 cached mask nodes and adds **Clear mask cache (this node)**, **Clear all mask caches**, and **Mask cache info...** to their context menu (backed by `GET /minimax_h3_fast/mask_cache/stats` and `POST /minimax_h3_fast/mask_cache/clear`).
+- **Node status indicators (`v3.2.0`, `web/js/status_ui.js`):** Non-video nodes (`MaskPrepFast`, `MiniMaxH3ReferenceToVideoFast`) show a bottom-right canvas pill (`28% masked • 0.4s • rmk`, amber `EMPTY 0%` / `FULL 100%` warnings, `vae hit • qwen 1.2s`, OOM tiling fallback warnings); all 5 video-preview nodes render a non-occluding 22 px status bar **below** the video player (`768×1344 • 141f (124+17p) • 24fps`, codec/size/duration).
+- **Preview controls (`web/js/preview_toggle.js`, all 5 preview nodes: `LoadVideoFast`, `MaskVideoPreviewFast`, `MiniMaxH3StreamDecodeSave`, `VideoCompareFilesFast`, `VideoSaveFast`):**
+  - **Reset-to-0 widget buttons (`LoadVideoFast`):** VHS-style circular reset icons beside `frame_load_cap` and `skip_first_frames` reset non-zero values to `0` in one click.
+  - **Hide / Show preview:** Right-click menu toggles and persists `node.properties.hidePreview`, hiding async-created DOM previews and shrinking node height.
+  - **Resizable previews:** Caps preview `computeLayoutSize` min-height to `60 px` with `object-fit: contain` so you can drag-resize nodes freely.
+  - **Default preview volume:** Initializes `<video>` preview volume to `15%` (`0.15`) once per element without overriding manual slider adjustments.
+  - **Layout placeholders:** Right-click **Show / Hide layout placeholder** (or **Show all / Clear all layout placeholders**) overlays a non-serialized `768×1344` (`1536×1344` for `VideoCompareFilesFast`) box for arranging workflows before running.
 
 ## Installation
 
