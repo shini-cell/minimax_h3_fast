@@ -773,6 +773,23 @@ _RAW_MASK_HEADER = struct.Struct("<4sIII")
 _MASK_FILE_STATE: dict[str, tuple[str, int]] = {}
 
 
+def _is_valid_rmk_file(path: str) -> bool:
+    """Return True iff path is an RMK1 file matching its header-declared byte length."""
+    if not path:
+        return False
+    try:
+        with open(path, "rb") as f:
+            hdr = f.read(_RAW_MASK_HEADER.size)
+            if len(hdr) != _RAW_MASK_HEADER.size:
+                return False
+            magic, n, h, w = _RAW_MASK_HEADER.unpack(hdr)
+            if magic != _RAW_MASK_MAGIC:
+                return False
+            return os.fstat(f.fileno()).st_size == _RAW_MASK_HEADER.size + n * h * w
+    except OSError:
+        return False
+
+
 def write_raw_mask_u8(mask: torch.Tensor, path: str, chunk_size: int = 16) -> str:
     """Atomically write a [N, H, W] float mask tensor to disk as raw uint8 with a 16-byte header."""
     m3 = _to_3d_mask(mask)
@@ -855,19 +872,23 @@ class MaskPrepFast(io.ComfyNode):
     """Single-channel mask resize, threshold, grow/erode, blur, invert, and tail padding."""
 
     @classmethod
-    def _node_key(cls) -> str:
+    def _node_key(cls) -> str | None:
         hidden = getattr(cls, "hidden", None)
-        return str(getattr(hidden, "unique_id", None) or "_default")
+        uid = getattr(hidden, "unique_id", None)
+        s = str(uid) if uid is not None else ""
+        return s or None
 
     @classmethod
     def fingerprint_inputs(cls, save_mask_path: bool = True, **kwargs) -> int:
         if not save_mask_path:
             return 0
         key = cls._node_key()
+        if key is None:
+            return 0
         prev = _MASK_FILE_STATE.get(key)
         if prev is not None:
             path, gen = prev
-            if path and os.path.isfile(path) and os.path.getsize(path) >= _RAW_MASK_HEADER.size:
+            if _is_valid_rmk_file(path):
                 return gen
             next_gen = gen + 1
             _MASK_FILE_STATE[key] = (path, next_gen)
@@ -1098,18 +1119,19 @@ class MaskPrepFast(io.ComfyNode):
         if save_mask_path:
             tmp_dir = folder_paths.get_temp_directory()
             node_key = cls._node_key()
-            safe_id = re.sub(r"[^A-Za-z0-9_-]", "_", node_key)
+            safe_id = re.sub(r"[^A-Za-z0-9_-]", "_", node_key) if node_key is not None else "anon"
             mask_path = os.path.join(tmp_dir, f"minimax_mask_{safe_id}_{time.time_ns()}.rmk")
             write_raw_mask_u8(out_mask, mask_path)
-            prev = _MASK_FILE_STATE.get(node_key)
-            prev_path = prev[0] if prev is not None else ""
-            gen = prev[1] if prev is not None else 1
-            _MASK_FILE_STATE[node_key] = (mask_path, gen)
-            if prev_path and prev_path != mask_path and os.path.isfile(prev_path):
-                try:
-                    os.unlink(prev_path)
-                except OSError:
-                    pass
+            if node_key is not None:
+                prev = _MASK_FILE_STATE.get(node_key)
+                prev_path = prev[0] if prev is not None else ""
+                gen = prev[1] if prev is not None else 1
+                _MASK_FILE_STATE[node_key] = (mask_path, gen)
+                if prev_path and prev_path != mask_path and os.path.isfile(prev_path):
+                    try:
+                        os.unlink(prev_path)
+                    except OSError:
+                        pass
         return io.NodeOutput(out_mask, mask_path)
 
 

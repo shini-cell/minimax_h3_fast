@@ -706,6 +706,20 @@ def test_maskprep_rmk_fingerprint_regenerates_when_deleted(tmp_path: Path, monke
     assert os.path.isfile(path3)
     assert not os.path.exists(path2)
 
+    # Truncating .rmk past header size (>= 16 bytes, < full payload) still busts fingerprint
+    with open(path3, "r+b") as f:
+        f.truncate(20)
+    g3 = MaskPrepFast.fingerprint_inputs(save_mask_path=True)
+    assert g3 == g2 + 1
+
+    # Missing unique_id must not collide in _MASK_FILE_STATE or unlink another anonymous run's .rmk
+    monkeypatch.setattr(MaskPrepFast, "hidden", SimpleNamespace(unique_id=None))
+    assert MaskPrepFast.fingerprint_inputs(save_mask_path=True) == 0
+    _, anon1 = MaskPrepFast.execute(mask=msk, save_mask_path=True)
+    _, anon2 = MaskPrepFast.execute(mask=msk, grow=1, save_mask_path=True)
+    assert os.path.isfile(anon1) and os.path.isfile(anon2)
+    assert "_default" not in mask_nodes._MASK_FILE_STATE
+
 
 def test_mask_preview_defaults_and_visibility():
     schema = MaskVideoPreviewFast.define_schema()
