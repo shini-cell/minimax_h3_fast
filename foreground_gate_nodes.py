@@ -307,7 +307,7 @@ class ForegroundGateFast(io.ComfyNode):
                 io.Int.Input("frame_load_cap", default=0, min=0, max=100000, optional=True),
                 io.Boolean.Input(
                     "disk_cache",
-                    default=False,
+                    default=True,
                     optional=True,
                     tooltip="Cache bit-packed SAM 3.1 masks on disk (PMK1) before upsample/feather to skip reruns on res/feather/MaskPrep changes",
                 ),
@@ -334,7 +334,7 @@ class ForegroundGateFast(io.ComfyNode):
         target_fps: float = 0.0,
         skip_first_frames: int = 0,
         frame_load_cap: int = 0,
-        disk_cache: bool = False,
+        disk_cache: bool = True,
     ) -> io.NodeOutput:
         use_path = bool(source_video_path and str(source_video_path).strip())
         src_path = str(source_video_path).strip() if use_path else ""

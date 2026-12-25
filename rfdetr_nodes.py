@@ -319,7 +319,7 @@ class RFDetrAccessoryFast(io.ComfyNode):
                 ),
                 io.Boolean.Input(
                     "disk_cache",
-                    default=False,
+                    default=True,
                     optional=True,
                     tooltip="Cache native-res binary mask on disk (1-bit packed PMK1) to skip reruns on res/MaskPrep/prompt changes",
                 ),
@@ -366,7 +366,7 @@ class RFDetrAccessoryFast(io.ComfyNode):
         active_frames: int = 0,
         output_native_res: bool = False,
         keep_model_cached: bool = False,
-        disk_cache: bool = False,
+        disk_cache: bool = True,
         source_video_path: str | None = None,
         target_fps: float = 0.0,
         skip_first_frames: int = 0,

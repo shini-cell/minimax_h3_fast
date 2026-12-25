@@ -50,7 +50,7 @@ Disk-to-disk `ffmpeg hstack` side-by-side comparison normalizing fps, resolution
 
 ## Per-Node Mask Disk Cache (`disk_cache=True`)
 
-`Sapiens2SegFast`, `RFDetrAccessoryFast`, `SegFormerClothesFast`, and `ForegroundGateFast` support optional `disk_cache=True` (default `False`), storing lossless 1-bit-packed `PMK1` masks (or raw `uint8` SAM 3.1 packed masks) under `<comfy_temp_dir>/minimax_mask_cache/<node>/<sha256>.pmk` with atomic writes and LRU pruning (`2 GiB` cap).
+`Sapiens2SegFast`, `RFDetrAccessoryFast`, `SegFormerClothesFast`, and `ForegroundGateFast` support optional `disk_cache=True` (default `True`), storing lossless 1-bit-packed `PMK1` masks (or raw `uint8` SAM 3.1 packed masks) under `<comfy_temp_dir>/minimax_mask_cache/<node>/<sha256>.pmk` with atomic writes and LRU pruning (`2 GiB` cap).
 
 - To survive target-resolution changes (`megapixels` / `width` / `height`), wire `LoadVideoFast.video_path` → `source_video_path`, `fps` → `target_fps`, `skip_first_frames` → `skip_first_frames`, and `orig_frames` → `frame_load_cap` (or `active_frames`).
 - Excluded from cache key (no rerun): `batch_size`, `output_native_res`, `keep_model_cached`, and `feather_px` on `ForegroundGateFast`.

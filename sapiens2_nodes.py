@@ -572,7 +572,7 @@ class Sapiens2SegFast(io.ComfyNode):
                 ),
                 io.Boolean.Input(
                     "disk_cache",
-                    default=False,
+                    default=True,
                     optional=True,
                     tooltip="Cache native-res binary masks on disk (1-bit packed PMK1) to skip reruns on res/MaskPrep/prompt changes",
                 ),
@@ -625,7 +625,7 @@ class Sapiens2SegFast(io.ComfyNode):
         protect_legs: bool = True,
         protect_feet: bool = True,
         keep_model_cached: bool = False,
-        disk_cache: bool = False,
+        disk_cache: bool = True,
         source_video_path: str | None = None,
         target_fps: float = 0.0,
         skip_first_frames: int = 0,
