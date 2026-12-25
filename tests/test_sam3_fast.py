@@ -100,6 +100,7 @@ def _install_fallback_stubs() -> None:
     _pkg("comfy.ldm.sam3")
     _mod("comfy.ldm.sam3.detector").box_cxcywh_to_xyxy = lambda x: x
     _mod("comfy.ldm.sam3.sam").rope_2d = lambda *a, **kw: None
+    _mod("comfy.ldm.sam3.tracker")
 
     _pkg("comfy.text_encoders")
     _mod("comfy.text_encoders.llama").apply_rope = lambda *a, **kw: (None, None)
@@ -376,6 +377,8 @@ def test_sam3_fast_cache_hits_on_megapixels_change_and_invalidates(monkeypatch):
         frame_stride=2,
         detect_size="672",
         active_frames=6,
+        keep_mask_cached=True,
+        disk_cache=False,
     )[0]
     assert called_frames == [0, 2, 4, 5]
     assert len(gpu_loads) == 1
@@ -396,6 +399,8 @@ def test_sam3_fast_cache_hits_on_megapixels_change_and_invalidates(monkeypatch):
         frame_stride=2,
         detect_size="672",
         active_frames=6,
+        keep_mask_cached=True,
+        disk_cache=False,
     )[0]
     assert called_frames == []
     assert len(gpu_loads) == 1  # did not even load model onto GPU
@@ -416,6 +421,8 @@ def test_sam3_fast_cache_hits_on_megapixels_change_and_invalidates(monkeypatch):
         frame_stride=2,
         detect_size="672",
         active_frames=6,
+        keep_mask_cached=True,
+        disk_cache=False,
     )
     assert called_frames == [0, 2, 4, 5]
     assert len(gpu_loads) == 2
@@ -434,8 +441,108 @@ def test_sam3_fast_cache_hits_on_megapixels_change_and_invalidates(monkeypatch):
         frame_stride=2,
         detect_size="672",
         active_frames=6,
+        keep_mask_cached=True,
+        disk_cache=False,
     )
     assert called_frames == [0, 2, 4, 5]
     assert len(gpu_loads) == 3
 
     plugin._SAM3_MASK_CACHE = None
+
+
+def test_sam3_fast_disk_cache(tmp_path, monkeypatch):
+    plugin = _load_plugin()
+    plugin._SAM3_MASK_CACHE = None
+    monkeypatch.setattr(plugin, "get_cache_root", lambda base_dir=None: str(tmp_path))
+
+    schema = plugin.SAM3_DetectFast.define_schema()
+    dc_inp = next(inp for inp in schema.inputs if inp.id == "disk_cache")
+    assert dc_inp.default is True
+
+    vid = tmp_path / "clip.mp4"
+    vid.write_bytes(b"fake-video-bytes")
+
+    called_frames: list[int] = []
+    gpu_loads: list[object] = []
+    model = _build_mock_sam3(called_frames)
+    monkeypatch.setattr(plugin.comfy.model_management, "load_model_gpu", lambda m: gpu_loads.append(m))
+
+    cond_val = [1.0]
+    monkeypatch.setattr(
+        plugin,
+        "_extract_text_prompts",
+        lambda cond, device, dtype: [(torch.full((1, 2, 8), cond_val[0], device=device, dtype=dtype), None, 5)],
+    )
+
+    img1 = _encode_frame_indices(6, 64, 64)
+    out1 = plugin.SAM3_DetectFast.execute(
+        model=model,
+        image=img1,
+        conditioning=["p1"],
+        threshold=0.5,
+        batch_size=2,
+        frame_stride=2,
+        detect_size="672",
+        active_frames=4,
+        source_video_path=str(vid),
+    )[0]
+    assert called_frames == [0, 2, 3]
+    assert len(gpu_loads) == 1
+    assert out1.shape == (6, 64, 64)
+    assert list((tmp_path / "SAM3_DetectFast").glob("*.pmk"))
+
+    # Warm hit across RAM-cache reset + different input res/batch_size
+    called_frames.clear()
+    plugin._SAM3_MASK_CACHE = None
+    img2 = _encode_frame_indices(6, 96, 96)
+    out2 = plugin.SAM3_DetectFast.execute(
+        model=model,
+        image=img2,
+        conditioning=["p1"],
+        threshold=0.5,
+        batch_size=4,
+        frame_stride=2,
+        detect_size="672",
+        active_frames=4,
+        source_video_path=str(vid),
+    )[0]
+    assert called_frames == []
+    assert len(gpu_loads) == 1
+    assert out2.shape == (6, 96, 96)
+    assert torch.equal(out2[4], out2[3])
+    assert torch.equal(out2[5], out2[3])
+
+    # Same res warm hit equals out1 exactly
+    out1_hit = plugin.SAM3_DetectFast.execute(
+        model=model,
+        image=img1,
+        conditioning=["p1"],
+        threshold=0.5,
+        batch_size=4,
+        frame_stride=2,
+        detect_size="672",
+        active_frames=4,
+        source_video_path=str(vid),
+    )[0]
+    assert called_frames == []
+    assert torch.equal(out1_hit, out1)
+
+    # Changing conditioning, threshold, or skip_first_frames invalidates cache
+    cond_val[0] = 2.0
+    plugin.SAM3_DetectFast.execute(
+        model=model, image=img1, conditioning=["p2"], threshold=0.5, frame_stride=2,
+        detect_size="672", active_frames=4, source_video_path=str(vid),
+    )
+    assert len(gpu_loads) == 2
+
+    plugin.SAM3_DetectFast.execute(
+        model=model, image=img1, conditioning=["p2"], threshold=0.6, frame_stride=2,
+        detect_size="672", active_frames=4, source_video_path=str(vid),
+    )
+    assert len(gpu_loads) == 3
+
+    plugin.SAM3_DetectFast.execute(
+        model=model, image=img1, conditioning=["p2"], threshold=0.6, frame_stride=2,
+        detect_size="672", active_frames=4, source_video_path=str(vid), skip_first_frames=5,
+    )
+    assert len(gpu_loads) == 4
