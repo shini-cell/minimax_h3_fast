@@ -109,25 +109,48 @@ def test_segformer_node_schema_and_empty_selection():
     schema = SegFormerClothesFast.define_schema()
     assert schema.node_id == "SegFormerClothesFast"
     assert [o.display_name for o in schema.outputs] == ["mask", "protect_mask"]
+    inputs = {i.id: i for i in schema.inputs}
+
+    assert inputs["model"].default == "fashn-ai/fashn-human-parser"
+    assert inputs["infer_size"].default == "640"
+    assert inputs["output_native_res"].default is True
+    assert inputs["include_classes"].io_type == "COMBO" and inputs["include_classes"].chip is True
+    assert inputs["include_classes"].default == ["upper_clothes", "dress", "skirt", "pants", "belt", "scarf"]
+    assert inputs["protect_regions"].io_type == "COMBO" and inputs["protect_regions"].chip is True
+    assert inputs["protect_regions"].default == ["protect_arms", "protect_hands", "protect_legs", "protect_feet"]
+
+    old_bools = {
+        "upper_clothes", "dress", "skirt", "pants", "belt", "scarf", "trim_details", "arms", "legs",
+        "protect_arms", "protect_hands", "protect_legs", "protect_feet",
+    }
+    assert old_bools.isdisjoint(inputs.keys())
+
+    visible = {"image", "model", "infer_size", "include_classes", "protect_regions", "source_video_path"}
+    assert {k for k, v in inputs.items() if not getattr(v, "advanced", False)} == visible
+    assert all(getattr(inputs[k], "advanced", False) is True for k in inputs if k not in visible)
 
     images = torch.rand((2, 16, 16, 3), dtype=torch.float32)
     out, prot = SegFormerClothesFast.execute(
         image=images,
         model="sayeed99/segformer-b3-fashion",
-        upper_clothes=False,
-        dress=False,
-        skirt=False,
-        pants=False,
-        belt=False,
-        scarf=False,
-        trim_details=False,
-        arms=False,
-        legs=False,
+        include_classes=[],
+        protect_regions=[],
     )
-    assert out.shape == (2, 16, 16)
-    assert prot.shape == (2, 16, 16)
+    assert out.shape == (2, 640, 640)
+    assert prot.shape == (2, 640, 640)
     assert float(out.sum()) == 0.0
     assert float(prot.sum()) == 0.0
+
+    out_full, prot_full = SegFormerClothesFast.execute(
+        image=images,
+        model="fashn-ai/fashn-human-parser",
+        include_classes=["bogus"],
+        protect_regions=["bogus"],
+        output_native_res=False,
+    )
+    assert out_full.shape == (2, 16, 16)
+    assert float(out_full.sum()) == 0.0
+    assert float(prot_full.sum()) == 0.0
 
 
 def test_resolve_protect_class_ids():
@@ -195,7 +218,8 @@ def test_segformer_cache_hit_and_dual_mask_invalidation(tmp_path, monkeypatch):
         image=img1,
         model="fashn-ai/fashn-human-parser",
         infer_size="64",
-        protect_arms=True,
+        include_classes=["upper_clothes", "dress"],
+        protect_regions=["protect_arms"],
         active_frames=3,
         output_native_res=True,
         disk_cache=True,
@@ -218,7 +242,8 @@ def test_segformer_cache_hit_and_dual_mask_invalidation(tmp_path, monkeypatch):
         model="fashn-ai/fashn-human-parser",
         infer_size="64",
         batch_size=2,
-        protect_arms=True,
+        include_classes=["upper_clothes", "dress"],
+        protect_regions=["protect_arms"],
         active_frames=3,
         output_native_res=False,
         keep_model_cached=True,
@@ -230,13 +255,14 @@ def test_segformer_cache_hit_and_dual_mask_invalidation(tmp_path, monkeypatch):
     assert torch.equal(m2[3], m2[2])
     assert torch.equal(p2[3], p2[2])
 
-    # Toggling protect_arms / dress / infer_size invalidates cache
+    # Toggling protect_regions / dress / infer_size invalidates cache
     monkeypatch.setattr(segformer_nodes, "_load_segformer_model", _fake_load)
     m3, p3 = SegFormerClothesFast.execute(
         image=img2,
         model="fashn-ai/fashn-human-parser",
         infer_size="64",
-        protect_arms=False,
+        include_classes=["upper_clothes", "dress"],
+        protect_regions=[],
         active_frames=3,
         disk_cache=True,
         source_video_path=str(vid),
@@ -248,8 +274,8 @@ def test_segformer_cache_hit_and_dual_mask_invalidation(tmp_path, monkeypatch):
         image=img2,
         model="fashn-ai/fashn-human-parser",
         infer_size="64",
-        dress=False,
-        protect_arms=False,
+        include_classes=["upper_clothes"],
+        protect_regions=[],
         active_frames=3,
         disk_cache=True,
         source_video_path=str(vid),
@@ -260,8 +286,8 @@ def test_segformer_cache_hit_and_dual_mask_invalidation(tmp_path, monkeypatch):
         image=img2,
         model="fashn-ai/fashn-human-parser",
         infer_size="128",
-        dress=False,
-        protect_arms=False,
+        include_classes=["upper_clothes"],
+        protect_regions=[],
         active_frames=3,
         disk_cache=True,
         source_video_path=str(vid),
@@ -289,10 +315,8 @@ def test_segformer_cache_protect_only_selection(tmp_path, monkeypatch):
         image=img,
         model="fashn-ai/fashn-human-parser",
         infer_size="32",
-        upper_clothes=False,
-        dress=False,
-        trim_details=False,
-        protect_arms=True,
+        include_classes=[],
+        protect_regions=["protect_arms"],
         output_native_res=True,
         disk_cache=True,
         source_video_path=str(vid),
@@ -306,13 +330,59 @@ def test_segformer_cache_protect_only_selection(tmp_path, monkeypatch):
         image=img,
         model="fashn-ai/fashn-human-parser",
         infer_size="32",
-        upper_clothes=False,
-        dress=False,
-        trim_details=False,
-        protect_arms=True,
+        include_classes=[],
+        protect_regions=["protect_arms"],
         output_native_res=True,
         disk_cache=True,
         source_video_path=str(vid),
     )
     assert torch.equal(m1, m2)
     assert torch.equal(p1, p2)
+
+
+def test_segformer_include_wins_over_protect_and_cache_key(tmp_path, monkeypatch):
+    import folder_paths
+    import segformer_nodes
+
+    vid = tmp_path / "clip.mp4"
+    vid.write_bytes(b"video-bytes-overlap")
+    monkeypatch.setattr(folder_paths, "get_temp_directory", lambda: str(tmp_path / "cache"))
+
+    calls = {"load": 0}
+
+    def _fake_load(model_name):
+        calls["load"] += 1
+        return _FakeSegFormerModel(num_labels=18, pred_class_left=3, pred_class_right=12)
+
+    monkeypatch.setattr(segformer_nodes, "_load_segformer_model", _fake_load)
+    img = torch.rand((2, 32, 32, 3), dtype=torch.float32)
+
+    # First run: upper_clothes only, protect arms+hands -> right half (class 12) in protect_mask
+    m_base, p_base = SegFormerClothesFast.execute(
+        image=img,
+        model="fashn-ai/fashn-human-parser",
+        infer_size="32",
+        include_classes=["upper_clothes"],
+        protect_regions=["protect_arms", "protect_hands"],
+        output_native_res=True,
+        disk_cache=True,
+        source_video_path=str(vid),
+    )
+    assert calls["load"] == 1
+    assert float(m_base[:, :, 24:].mean()) == 0.0
+    assert float(p_base[:, :, 24:].mean()) == 1.0
+
+    # Second run: add arms to include_classes -> include wins (class 12 moves to mask, dropped from protect_mask), cache misses
+    m_ov, p_ov = SegFormerClothesFast.execute(
+        image=img,
+        model="fashn-ai/fashn-human-parser",
+        infer_size="32",
+        include_classes=["upper_clothes", "arms"],
+        protect_regions=["protect_arms", "protect_hands"],
+        output_native_res=True,
+        disk_cache=True,
+        source_video_path=str(vid),
+    )
+    assert calls["load"] == 2
+    assert float(m_ov[:, :, 24:].mean()) == 1.0
+    assert float(p_ov[:, :, 24:].mean()) == 0.0

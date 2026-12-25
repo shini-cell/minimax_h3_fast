@@ -32,11 +32,42 @@ except ImportError:
     )
 
 SEGFORMER_MODELS = [
+    "fashn-ai/fashn-human-parser",
     "sayeed99/segformer-b3-fashion",
     "sayeed99/segformer_b3_clothes",
     "mattmdjaga/segformer_b2_clothes",
-    "fashn-ai/fashn-human-parser",
 ]
+
+DEFAULT_SEGFORMER_MODEL = "fashn-ai/fashn-human-parser"
+DEFAULT_SEGFORMER_INFER_SIZE = "640"
+
+SEGFORMER_INCLUDE_OPTIONS: list[str] = [
+    "upper_clothes",
+    "dress",
+    "skirt",
+    "pants",
+    "belt",
+    "scarf",
+    "trim_details",
+    "arms",
+    "legs",
+]
+DEFAULT_SEGFORMER_INCLUDE: list[str] = [
+    "upper_clothes",
+    "dress",
+    "skirt",
+    "pants",
+    "belt",
+    "scarf",
+]
+
+SEGFORMER_PROTECT_OPTIONS: list[str] = [
+    "protect_arms",
+    "protect_hands",
+    "protect_legs",
+    "protect_feet",
+]
+DEFAULT_SEGFORMER_PROTECT: list[str] = list(SEGFORMER_PROTECT_OPTIONS)
 
 _CLOTHES_MAP: dict[str, tuple[int, ...]] = {
     "upper_clothes": (4,),
@@ -288,35 +319,56 @@ class SegFormerClothesFast(io.ComfyNode):
             category="mask/minimax",
             search_aliases=["segformer", "clothes", "garment", "fashion", "segment"],
             inputs=[
-                io.Image.Input("image"),
-                io.Combo.Input("model", options=SEGFORMER_MODELS, default="sayeed99/segformer-b3-fashion"),
+                io.Image.Input("image", tooltip="Video frames to parse into clothing and body parts."),
+                io.Combo.Input(
+                    "model",
+                    options=SEGFORMER_MODELS,
+                    default=DEFAULT_SEGFORMER_MODEL,
+                    tooltip="Clothing parser checkpoint. 'fashn-ai/fashn-human-parser' is the recommended default.",
+                ),
                 io.Combo.Input(
                     "infer_size",
                     options=["512", "640", "768", "1024"],
-                    default="512",
-                    tooltip="Inference resolution (512 fastest, 768/1024 sharper on fine details)",
+                    default=DEFAULT_SEGFORMER_INFER_SIZE,
+                    tooltip="Working square size in pixels. 640 is fast and balanced for FASHN; higher is sharper on fine details.",
                 ),
-                io.Int.Input("batch_size", default=8, min=1, max=32),
-                io.Boolean.Input("upper_clothes", default=True),
-                io.Boolean.Input("dress", default=True),
-                io.Boolean.Input("skirt", default=False),
-                io.Boolean.Input("pants", default=False),
-                io.Boolean.Input("belt", default=False),
-                io.Boolean.Input("scarf", default=False),
-                io.Boolean.Input(
-                    "trim_details",
-                    default=True,
-                    tooltip="Fashion model only: ribbons, fringes, tassels, bows, ruffles, zippers, buckles",
+                io.MultiCombo.Input(
+                    "include_classes",
+                    options=SEGFORMER_INCLUDE_OPTIONS,
+                    default=list(DEFAULT_SEGFORMER_INCLUDE),
+                    chip=True,
+                    placeholder="None (empty mask)",
+                    tooltip=(
+                        "Clothing items to include in mask. 'trim_details' only works with segformer-b3-fashion. "
+                        "'arms' and 'legs' work with FASHN and b2/b3 clothes models. If selected here and in "
+                        "protect_regions, include_classes wins inside this node."
+                    ),
                 ),
-                io.Boolean.Input(
-                    "arms",
-                    default=False,
-                    tooltip="Clothes models only (b2/b3_clothes): include left/right arms",
+                io.MultiCombo.Input(
+                    "protect_regions",
+                    options=SEGFORMER_PROTECT_OPTIONS,
+                    default=list(DEFAULT_SEGFORMER_PROTECT),
+                    chip=True,
+                    placeholder="None (nothing protected)",
+                    tooltip=(
+                        "Limbs to keep unchanged in protect_mask (computed in the same pass). "
+                        "'protect_hands' and 'protect_feet' are FASHN only. Tip: if this output is wired to "
+                        "Prep Mask protect_mask_2, it can still lock arms even if Sapiens2 tries to edit them."
+                    ),
                 ),
-                io.Boolean.Input(
-                    "legs",
-                    default=False,
-                    tooltip="Clothes models only (b2/b3_clothes): include left/right legs",
+                io.String.Input(
+                    "source_video_path",
+                    force_input=True,
+                    optional=True,
+                    tooltip="Optional video file path from Load Video (Fast). Lets the disk cache stay valid when you change video resolution.",
+                ),
+                io.Int.Input(
+                    "batch_size",
+                    default=8,
+                    min=1,
+                    max=32,
+                    advanced=True,
+                    tooltip="How many frames to process at once. Higher is faster but uses more GPU memory.",
                 ),
                 io.Int.Input(
                     "active_frames",
@@ -324,63 +376,62 @@ class SegFormerClothesFast(io.ComfyNode):
                     min=0,
                     max=100000,
                     optional=True,
-                    tooltip="Only segment first N frames; tail frames copy last active mask (0 = all frames)",
+                    advanced=True,
+                    tooltip="Only process the first N frames; later padded frames copy the last mask (0 = all frames).",
                 ),
                 io.Boolean.Input(
                     "output_native_res",
-                    default=False,
+                    default=True,
                     optional=True,
-                    tooltip="Emit masks at infer_size x infer_size instead of input HxW (~2.5x less RAM at 640; MaskPrepFast upsamples per chunk)",
+                    advanced=True,
+                    tooltip="Return masks at infer_size x infer_size to save RAM. Prep Mask (Fast) scales them back up automatically.",
                 ),
                 io.Boolean.Input(
                     "keep_model_cached",
                     default=False,
                     optional=True,
-                    tooltip="Keep SegFormer weights cached in RAM across runs (False frees RAM before sampling)",
-                ),
-                io.Boolean.Input(
-                    "protect_arms",
-                    default=False,
-                    optional=True,
-                    tooltip="Emit arms in protect_mask from the same pass (FASHN/clothes models)",
-                ),
-                io.Boolean.Input(
-                    "protect_hands",
-                    default=False,
-                    optional=True,
-                    tooltip="Emit hands in protect_mask from the same pass (FASHN only)",
-                ),
-                io.Boolean.Input(
-                    "protect_legs",
-                    default=False,
-                    optional=True,
-                    tooltip="Emit legs in protect_mask from the same pass (FASHN/clothes models)",
-                ),
-                io.Boolean.Input(
-                    "protect_feet",
-                    default=False,
-                    optional=True,
-                    tooltip="Emit feet in protect_mask from the same pass (FASHN only)",
+                    advanced=True,
+                    tooltip="Keep model weights in RAM between runs for faster repeats. Turn off to free RAM before generation.",
                 ),
                 io.Boolean.Input(
                     "disk_cache",
                     default=True,
                     optional=True,
-                    tooltip="Cache native-res binary masks on disk (1-bit packed PMK1) to skip reruns on res/MaskPrep/prompt changes",
+                    advanced=True,
+                    tooltip="Save masks to disk so reruns skip this node when you only change the prompt, mask prep, or resolution.",
                 ),
-                io.String.Input(
-                    "source_video_path",
-                    force_input=True,
+                io.Float.Input(
+                    "target_fps",
+                    default=0.0,
+                    min=0.0,
+                    max=120.0,
+                    step=0.5,
                     optional=True,
-                    tooltip="Optional LoadVideoFast.video_path for resolution-independent disk cache key",
+                    advanced=True,
+                    tooltip="Connect Load Video (Fast) fps so the disk cache knows which clip timing was used (0 = unset).",
                 ),
-                io.Float.Input("target_fps", default=0.0, min=0.0, max=120.0, step=0.5, optional=True),
-                io.Int.Input("skip_first_frames", default=0, min=0, max=100000, optional=True),
-                io.Int.Input("frame_load_cap", default=0, min=0, max=100000, optional=True),
+                io.Int.Input(
+                    "skip_first_frames",
+                    default=0,
+                    min=0,
+                    max=100000,
+                    optional=True,
+                    advanced=True,
+                    tooltip="Connect Load Video (Fast) skip_first_frames so the disk cache matches the trimmed start frame.",
+                ),
+                io.Int.Input(
+                    "frame_load_cap",
+                    default=0,
+                    min=0,
+                    max=100000,
+                    optional=True,
+                    advanced=True,
+                    tooltip="Optional clip length cap for the disk cache key (0 = full clip).",
+                ),
             ],
             outputs=[
-                io.Mask.Output(display_name="mask"),
-                io.Mask.Output(display_name="protect_mask"),
+                io.Mask.Output(display_name="mask", tooltip="Edit mask for selected clothing items."),
+                io.Mask.Output(display_name="protect_mask", tooltip="Protected limb mask from the same pass (wire to Prep Mask protect_mask_2)."),
             ],
         )
 
@@ -388,50 +439,26 @@ class SegFormerClothesFast(io.ComfyNode):
     def execute(
         cls,
         image: torch.Tensor,
-        model: str = "sayeed99/segformer-b3-fashion",
-        infer_size: str = "512",
+        model: str = DEFAULT_SEGFORMER_MODEL,
+        infer_size: str = DEFAULT_SEGFORMER_INFER_SIZE,
+        include_classes: list[str] | None = None,
+        protect_regions: list[str] | None = None,
         batch_size: int = 8,
-        upper_clothes: bool = True,
-        dress: bool = True,
-        skirt: bool = False,
-        pants: bool = False,
-        belt: bool = False,
-        scarf: bool = False,
-        trim_details: bool = True,
-        arms: bool = False,
-        legs: bool = False,
         active_frames: int = 0,
-        output_native_res: bool = False,
+        output_native_res: bool = True,
         keep_model_cached: bool = False,
-        protect_arms: bool = False,
-        protect_hands: bool = False,
-        protect_legs: bool = False,
-        protect_feet: bool = False,
         disk_cache: bool = True,
         source_video_path: str | None = None,
         target_fps: float = 0.0,
         skip_first_frames: int = 0,
         frame_load_cap: int = 0,
     ) -> io.NodeOutput:
-        class_ids = resolve_selected_class_ids(
-            model,
-            upper_clothes=upper_clothes,
-            dress=dress,
-            skirt=skirt,
-            pants=pants,
-            belt=belt,
-            scarf=scarf,
-            trim_details=trim_details,
-            arms=arms,
-            legs=legs,
-        )
-        protect_class_ids = resolve_protect_class_ids(
-            model,
-            protect_arms=protect_arms,
-            protect_hands=protect_hands,
-            protect_legs=protect_legs,
-            protect_feet=protect_feet,
-        )
+        inc_set = set(DEFAULT_SEGFORMER_INCLUDE) if include_classes is None else set(include_classes)
+        prot_set = set(DEFAULT_SEGFORMER_PROTECT) if protect_regions is None else set(protect_regions)
+        class_ids = resolve_selected_class_ids(model, **{k: (k in inc_set) for k in SEGFORMER_INCLUDE_OPTIONS})
+        protect_class_ids = resolve_protect_class_ids(model, **{k: (k in prot_set) for k in SEGFORMER_PROTECT_OPTIONS})
+        if class_ids and protect_class_ids:
+            protect_class_ids = [i for i in protect_class_ids if i not in class_ids]
         sz = int(infer_size)
         b, h, w = int(image.shape[0]), int(image.shape[1]), int(image.shape[2])
         oh, ow = (sz, sz) if output_native_res else (h, w)
