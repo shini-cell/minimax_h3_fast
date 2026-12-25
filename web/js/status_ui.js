@@ -13,6 +13,8 @@ const VIDEO_STATUS_NODES = new Set([
     "VideoSaveFast",
 ]);
 
+const STATUS_WIDGET_NAME = "minimax_status_bar";
+
 const TONE_STYLES = {
     ok: {
         bg: "rgba(22, 101, 52, 0.82)",
@@ -35,6 +37,98 @@ function styleForTone(tone) {
     return TONE_STYLES[tone] || TONE_STYLES.info;
 }
 
+function isPreviewWidget(w) {
+    if (!w || w.name === STATUS_WIDGET_NAME) return false;
+    const name = (w.name || "").toLowerCase();
+    if (name === "$$canvas-image-preview" || name === "videopreview" || name.includes("preview")) {
+        return true;
+    }
+    if (w.type === "preview" || w.type === "IMAGE_PREVIEW") {
+        return true;
+    }
+    if (w.element && typeof w.element.querySelector === "function") {
+        return Boolean(w.element.querySelector("video, img"));
+    }
+    return false;
+}
+
+function placeBeforePreview(node) {
+    if (!Array.isArray(node?.widgets)) return;
+    const curIdx = node.widgets.findIndex((w) => w?.name === STATUS_WIDGET_NAME);
+    if (curIdx === -1) return;
+    const prevIdx = node.widgets.findIndex((w) => isPreviewWidget(w));
+    const targetIdx = prevIdx === -1 ? node.widgets.length - 1 : prevIdx;
+    if (curIdx !== targetIdx && curIdx !== targetIdx - 1) {
+        const [w] = node.widgets.splice(curIdx, 1);
+        const newPrevIdx = node.widgets.findIndex((x) => isPreviewWidget(x));
+        const insIdx = newPrevIdx === -1 ? node.widgets.length : newPrevIdx;
+        node.widgets.splice(insIdx, 0, w);
+    }
+}
+
+function updateVideoStatusBar(node, entry) {
+    if (!entry?.text) return;
+    let w = node.widgets?.find((x) => x?.name === STATUS_WIDGET_NAME);
+    if (!w) {
+        w = node.addCustomWidget({
+            name: STATUS_WIDGET_NAME,
+            type: "minimax.status_bar",
+            value: entry.text,
+            options: { serialize: false, canvasOnly: true, hideInPanel: true },
+            serialize: false,
+            _entry: entry,
+            computeSize(width) {
+                return [width, 18];
+            },
+            draw(ctx, _node, widgetWidth, y, H) {
+                const LG = globalThis.LiteGraph;
+                const scale = app.canvas?.ds?.scale ?? 1;
+                if (
+                    LG?.vueNodesMode ||
+                    scale < (app.canvas?.low_quality_zoom_threshold ?? 0.5)
+                ) {
+                    return;
+                }
+                const cur = this._entry;
+                if (!cur?.text) return;
+                const style = styleForTone(cur.tone);
+                const margin = 10;
+                const pillW = Math.max(40, widgetWidth - margin * 2);
+                const pillH = Math.max(14, H - 2);
+                const py = y + (H - pillH) * 0.5;
+
+                ctx.save();
+                ctx.fillStyle = style.bg;
+                ctx.strokeStyle = style.border;
+                ctx.lineWidth = 0.75;
+                ctx.beginPath();
+                if (ctx.roundRect) {
+                    ctx.roundRect(margin, py, pillW, pillH, 4);
+                } else {
+                    ctx.rect(margin, py, pillW, pillH);
+                }
+                ctx.fill();
+                ctx.stroke();
+
+                ctx.font = "10px monospace";
+                ctx.fillStyle = style.fg;
+                ctx.textAlign = "center";
+                ctx.textBaseline = "middle";
+                ctx.fillText(cur.text, margin + pillW * 0.5, py + pillH * 0.5 + 0.5, pillW - 10);
+                ctx.restore();
+            },
+        });
+        w.serialize = false;
+    } else {
+        w._entry = entry;
+        w.value = entry.text;
+    }
+
+    placeBeforePreview(node);
+    node.arrange?.();
+    node.setDirtyCanvas?.(true, true);
+}
+
 app.registerExtension({
     name: "minimax_h3_fast.status_ui",
     async beforeRegisterNodeDef(nodeType, nodeData) {
@@ -49,10 +143,33 @@ app.registerExtension({
             const entry = output?.minimax_status?.[0];
             if (entry && typeof entry === "object" && entry.text) {
                 this._minimaxNodeStatus = entry;
-                this.setDirtyCanvas?.(true, true);
+                if (isVideo) {
+                    updateVideoStatusBar(this, entry);
+                    requestAnimationFrame(() => {
+                        placeBeforePreview(this);
+                        this.arrange?.();
+                        this.setDirtyCanvas?.(true, true);
+                    });
+                } else {
+                    this.setDirtyCanvas?.(true, true);
+                }
             }
             return res;
         };
+
+        if (isVideo) {
+            const origAddDOM = nodeType.prototype.addDOMWidget;
+            if (typeof origAddDOM === "function") {
+                nodeType.prototype.addDOMWidget = function (...args) {
+                    const w = origAddDOM.apply(this, args);
+                    if (isPreviewWidget(w)) {
+                        placeBeforePreview(this);
+                    }
+                    return w;
+                };
+            }
+            return;
+        }
 
         const origDrawForeground = nodeType.prototype.onDrawForeground;
         nodeType.prototype.onDrawForeground = function (ctx, ...rest) {
@@ -78,12 +195,11 @@ app.registerExtension({
             ctx.save();
             ctx.font = "10px monospace";
             const padX = 6;
-            const pillH = isVideo ? 16 : 15;
+            const pillH = 15;
             const textW = ctx.measureText(text).width;
-            const maxW = isVideo ? nw : nw - 16;
-            const pillW = Math.min(maxW, Math.ceil(textW + padX * 2));
-            const x = isVideo ? Math.max(0, nw - pillW) : Math.max(8, nw - pillW - 8);
-            const y = isVideo ? nh + 4 : nh - pillH - 4;
+            const pillW = Math.min(nw - 16, Math.ceil(textW + padX * 2));
+            const x = Math.max(8, nw - pillW - 8);
+            const y = nh - pillH - 4;
 
             ctx.fillStyle = style.bg;
             ctx.strokeStyle = style.border;
