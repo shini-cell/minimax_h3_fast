@@ -17,6 +17,7 @@ import folder_paths
 from comfy_api.latest import io
 
 try:
+    from ._ffmpeg import trim_malloc
     from ._mask_cache import (
         build_cache_key,
         cache_path,
@@ -31,6 +32,7 @@ try:
         video_identity,
     )
 except ImportError:
+    from _ffmpeg import trim_malloc
     from _mask_cache import (
         build_cache_key,
         cache_path,
@@ -157,21 +159,24 @@ def filter_apparel_components(
     apparel = (cls_map == 1).astype(np.uint8)
     if not apparel.any():
         return np.zeros(cls_map.shape, dtype=bool)
-    clothing = np.isin(cls_map, _CLOTHING_ANCHOR_IDS).astype(np.uint8)
+    clothing = ((cls_map == 13) | (cls_map == 23)).astype(np.uint8)
     anatomy = np.isin(cls_map, anchors).astype(np.uint8)
     r = max(1, int(touch_px))
     k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (r * 2 + 1, r * 2 + 1))
     cloth_dil = cv2.dilate(clothing, k) > 0
     anat_dil = cv2.dilate(anatomy, k) > 0
     num_labels, labels, stats, _ = cv2.connectedComponentsWithStats(apparel, connectivity=8)
-    moved = np.zeros(cls_map.shape, dtype=bool)
-    for cid in range(1, num_labels):
-        if int(stats[cid, cv2.CC_STAT_AREA]) < min_area:
-            continue
-        comp = labels == cid
-        if (not (comp & cloth_dil).any()) and (comp & anat_dil).any():
-            moved |= comp
-    return moved
+    if num_labels <= 1:
+        return np.zeros(cls_map.shape, dtype=bool)
+    touch_cloth = np.zeros(num_labels, dtype=bool)
+    touch_cloth[np.unique(labels[cloth_dil])] = True
+    touch_anat = np.zeros(num_labels, dtype=bool)
+    touch_anat[np.unique(labels[anat_dil])] = True
+    keep_moved = (~touch_cloth) & touch_anat & (stats[:, cv2.CC_STAT_AREA] >= min_area)
+    keep_moved[0] = False
+    if not keep_moved.any():
+        return np.zeros(cls_map.shape, dtype=bool)
+    return keep_moved[labels]
 
 _MODEL_CACHE: tuple[str, nn.Module] | None = None
 
@@ -231,8 +236,14 @@ class _RopePositionEmbedding(nn.Module):
         self.dtype = dtype
         periods = base ** (2 * torch.arange(d_head // 4, dtype=dtype) / (d_head // 2))
         self.register_buffer("periods", periods, persistent=True)
+        self._cache: tuple[tuple[int, int, torch.device, torch.dtype], tuple[torch.Tensor, torch.Tensor]] | None = None
 
-    def forward(self, h: int, w: int) -> tuple[torch.Tensor, torch.Tensor]:
+    def forward(self, h: int, w: int, dtype: torch.dtype | None = None) -> tuple[torch.Tensor, torch.Tensor]:
+        out_dtype = dtype if dtype is not None else self.periods.dtype
+        key = (h, w, self.periods.device, out_dtype)
+        cached = self._cache
+        if cached is not None and cached[0] == key:
+            return cached[1]
         dd = {"device": self.periods.device, "dtype": self.periods.dtype}
         if self.normalize_coords == "max":
             m = max(h, w)
@@ -248,7 +259,9 @@ class _RopePositionEmbedding(nn.Module):
         coords = torch.stack(torch.meshgrid(ch, cw, indexing="ij"), dim=-1).flatten(0, 1)
         coords = 2.0 * coords - 1.0
         angles = (2.0 * torch.pi * coords[:, :, None] / self.periods[None, None, :]).flatten(1, 2).tile(2)
-        return torch.sin(angles), torch.cos(angles)
+        res = (torch.sin(angles).to(out_dtype), torch.cos(angles).to(out_dtype))
+        self._cache = (key, res)
+        return res
 
 
 class _GroupedQueryAttention(nn.Module):
@@ -278,18 +291,28 @@ class _GroupedQueryAttention(nn.Module):
         v = self.wv(x).view(b, n, self.num_kv_heads, self.head_dim).permute(0, 2, 1, 3)
         q = self.q_norm(q)
         k = self.k_norm(k)
-        if self.num_kv_heads != self.num_heads:
-            factor = self.num_heads // self.num_kv_heads
-            k = k.repeat_interleave(factor, dim=1)
-            v = v.repeat_interleave(factor, dim=1)
         sin, cos = rope
         prefix = n - sin.shape[-2]
-        q_dt, k_dt = q.dtype, k.dtype
-        q_f = q.to(sin.dtype)
-        k_f = k.to(sin.dtype)
-        q = torch.cat([q_f[:, :, :prefix, :], self._rope_apply(q_f[:, :, prefix:, :], sin, cos)], dim=-2).to(q_dt)
-        k = torch.cat([k_f[:, :, :prefix, :], self._rope_apply(k_f[:, :, prefix:, :], sin, cos)], dim=-2).to(k_dt)
-        out = F.scaled_dot_product_attention(q, k, v, dropout_p=0.0)
+        if q.dtype == sin.dtype:
+            q = torch.cat([q[:, :, :prefix, :], self._rope_apply(q[:, :, prefix:, :], sin, cos)], dim=-2)
+            k = torch.cat([k[:, :, :prefix, :], self._rope_apply(k[:, :, prefix:, :], sin, cos)], dim=-2)
+        else:
+            q_dt, k_dt = q.dtype, k.dtype
+            q_f = q.to(sin.dtype)
+            k_f = k.to(sin.dtype)
+            q = torch.cat([q_f[:, :, :prefix, :], self._rope_apply(q_f[:, :, prefix:, :], sin, cos)], dim=-2).to(q_dt)
+            k = torch.cat([k_f[:, :, :prefix, :], self._rope_apply(k_f[:, :, prefix:, :], sin, cos)], dim=-2).to(k_dt)
+        is_gqa = self.num_kv_heads != self.num_heads
+        if is_gqa:
+            try:
+                out = F.scaled_dot_product_attention(q, k, v, dropout_p=0.0, enable_gqa=True)
+            except TypeError:
+                factor = self.num_heads // self.num_kv_heads
+                out = F.scaled_dot_product_attention(
+                    q, k.repeat_interleave(factor, dim=1), v.repeat_interleave(factor, dim=1), dropout_p=0.0
+                )
+        else:
+            out = F.scaled_dot_product_attention(q, k, v, dropout_p=0.0)
         out = out.permute(0, 2, 1, 3).reshape(b, n, self.embed_dims)
         return self.gamma(self.proj(out))
 
@@ -358,7 +381,7 @@ class _Sapiens2Backbone(nn.Module):
         b = x.shape[0]
         x, (ph, pw) = self.patch_embed(x)
         x = torch.cat([self.cls_token.expand(b, -1, -1), self.storage_tokens.expand(b, -1, -1), x], dim=1)
-        rope = self.rope_embed(ph, pw)
+        rope = self.rope_embed(ph, pw, dtype=x.dtype)
         for blk in self.blocks:
             x = blk(x, rope)
         x = self.ln1(x)[:, self.num_extra_tokens :]
@@ -414,9 +437,11 @@ def _load_sapiens2_model(model_name: str) -> nn.Module:
         raise FileNotFoundError(f"Sapiens2 checkpoint not found: {path}")
 
     cfg = _SAPIENS2_ARCH[model_name]
-    model = Sapiens2SegModel(cfg)
+    with torch.device("meta"):
+        model = Sapiens2SegModel(cfg)
     sd = comfy.utils.load_torch_file(path, safe_load=True)
-    missing, unexpected = model.load_state_dict(sd, strict=True)
+    missing, unexpected = model.load_state_dict(sd, strict=True, assign=True)
+    del sd
     if missing or unexpected:
         raise RuntimeError(f"Sapiens2 state_dict mismatch: missing={missing}, unexpected={unexpected}")
     model.eval()
@@ -449,6 +474,7 @@ def run_sapiens2_masks(
     output_native_res: bool = False,
     skin_protect_ids: list[int] | None = None,
     anatomy_anchor_ids: np.ndarray | None = None,
+    offload_to_cpu: bool = True,
 ) -> torch.Tensor | tuple[torch.Tensor, ...]:
     b, h, w = int(image.shape[0]), int(image.shape[1]), int(image.shape[2])
     out_h, out_w = (infer_h, infer_w) if output_native_res else (h, w)
@@ -483,42 +509,65 @@ def run_sapiens2_masks(
     pbar = comfy.utils.ProgressBar(eff_b)
     model.to(device=run_device, dtype=run_dtype)
     try:
-        with torch.inference_mode():
-            for start in range(0, eff_b, max(1, int(batch_size))):
-                comfy.model_management.throw_exception_if_processing_interrupted()
-                end = min(start + max(1, int(batch_size)), eff_b)
-                chunk = image[start:end, :, :, :3].to(device=run_device, dtype=torch.float32).movedim(-1, 1)
-                if (int(chunk.shape[2]), int(chunk.shape[3])) != (infer_h, infer_w):
-                    chunk = F.interpolate(chunk, size=(infer_h, infer_w), mode="bilinear", align_corners=False)
-                chunk = ((chunk - mean) / std).to(dtype=run_dtype)
-                logits = model(chunk)
-                del chunk
-                if (int(logits.shape[2]), int(logits.shape[3])) != (out_h, out_w):
-                    logits = F.interpolate(logits.float(), size=(out_h, out_w), mode="bilinear", align_corners=False)
-                preds = logits.argmax(dim=1)
-                del logits
-                m_chunk = lut[preds].float().to(idev)
-                s_chunk = skin_lut[preds].float().to(idev) if (skin_out is not None and skin_lut is not None) else None
-                if do_cc:
-                    preds_np = preds.to(torch.uint8).cpu().numpy()
-                    for bi in range(preds_np.shape[0]):
-                        moved = filter_apparel_components(
-                            preds_np[bi], touch_px=cc_touch_px, anatomy_anchor_ids=anchors
-                        )
-                        if moved.any():
-                            mt = torch.from_numpy(moved).to(idev)
-                            m_chunk[bi].masked_fill_(mt, 0.0)
-                            if s_chunk is not None:
-                                s_chunk[bi].masked_fill_(mt, 1.0)
-                            if moved_out is not None:
-                                moved_out[start + bi].masked_fill_(mt, 1.0)
-                out[start:end] = m_chunk
-                if skin_out is not None and s_chunk is not None:
-                    skin_out[start:end] = s_chunk
-                pbar.update(end - start)
+        from concurrent.futures import ThreadPoolExecutor
+
+        cc_pool = ThreadPoolExecutor(max_workers=1) if do_cc else None
+        pending_cc = None
+
+        def _apply_cc(start_i: int, end_i: int, m_c: torch.Tensor, s_c: torch.Tensor | None, p_np: np.ndarray) -> None:
+            with torch.inference_mode():
+                for bi in range(p_np.shape[0]):
+                    moved = filter_apparel_components(
+                        p_np[bi], touch_px=cc_touch_px, anatomy_anchor_ids=anchors
+                    )
+                    if moved.any():
+                        mt = torch.from_numpy(moved).to(idev)
+                        m_c[bi].masked_fill_(mt, 0.0)
+                        if s_c is not None:
+                            s_c[bi].masked_fill_(mt, 1.0)
+                        if moved_out is not None:
+                            moved_out[start_i + bi].masked_fill_(mt, 1.0)
+                out[start_i:end_i] = m_c
+                if skin_out is not None and s_c is not None:
+                    skin_out[start_i:end_i] = s_c
+
+        try:
+            with torch.inference_mode():
+                for start in range(0, eff_b, max(1, int(batch_size))):
+                    comfy.model_management.throw_exception_if_processing_interrupted()
+                    end = min(start + max(1, int(batch_size)), eff_b)
+                    chunk = image[start:end, :, :, :3].to(device=run_device, dtype=torch.float32).movedim(-1, 1)
+                    if (int(chunk.shape[2]), int(chunk.shape[3])) != (infer_h, infer_w):
+                        chunk = F.interpolate(chunk, size=(infer_h, infer_w), mode="bilinear", align_corners=False)
+                    chunk = ((chunk - mean) / std).to(dtype=run_dtype)
+                    logits = model(chunk)
+                    del chunk
+                    if (int(logits.shape[2]), int(logits.shape[3])) != (out_h, out_w):
+                        logits = F.interpolate(logits.float(), size=(out_h, out_w), mode="bilinear", align_corners=False)
+                    preds = logits.argmax(dim=1)
+                    del logits
+                    m_chunk = lut[preds].float().to(idev)
+                    s_chunk = skin_lut[preds].float().to(idev) if (skin_out is not None and skin_lut is not None) else None
+                    if do_cc and cc_pool is not None:
+                        preds_np = preds.to(torch.uint8).cpu().numpy()
+                        if pending_cc is not None:
+                            pending_cc.result()
+                        pending_cc = cc_pool.submit(_apply_cc, start, end, m_chunk, s_chunk, preds_np)
+                    else:
+                        out[start:end] = m_chunk
+                        if skin_out is not None and s_chunk is not None:
+                            skin_out[start:end] = s_chunk
+                    pbar.update(end - start)
+            if pending_cc is not None:
+                pending_cc.result()
+                pending_cc = None
+        finally:
+            if cc_pool is not None:
+                cc_pool.shutdown(wait=True)
     finally:
-        # Keep cached weights in run_dtype on CPU (~0.8 GB vs ~1.6 GB fp32).
-        model.to(device="cpu")
+        if offload_to_cpu:
+            # Keep cached weights in run_dtype on CPU (~0.8 GB vs ~1.6 GB fp32).
+            model.to(device="cpu")
         if run_device.type == "cuda":
             comfy.model_management.soft_empty_cache()
 
@@ -769,6 +818,7 @@ class Sapiens2SegFast(io.ComfyNode):
                 output_native_res=infer_native,
                 skin_protect_ids=skin_protect_ids,
                 anatomy_anchor_ids=anchor_ids,
+                offload_to_cpu=keep_model_cached,
             )
         finally:
             if not keep_model_cached:
@@ -776,6 +826,7 @@ class Sapiens2SegFast(io.ComfyNode):
                 del seg_model
                 import gc
                 gc.collect()
+                trim_malloc()
                 if torch.cuda.is_available():
                     torch.cuda.empty_cache()
 

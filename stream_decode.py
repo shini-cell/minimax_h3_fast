@@ -174,28 +174,40 @@ from comfy_api.latest import io, ui
 if __package__:
     from ._ffmpeg import (
         FfmpegFrameReader,
+        _encode_audio_f32le,
+        bt709_color_tags,
         bt709_input_args,
         bt709_output_vf_args,
+        bt709_yuv_input_args,
         check_interrupted,
+        encoder_yuv_pix_fmt,
         expand_filename_prefix,
         find_ffmpeg,
         mux_audio_and_metadata,
+        rgb_to_yuv_bytes,
         video_encoder_args,
         wait_process_cancellable,
+        write_ffmetadata_file,
         write_metadata_png,
     )
     from ._mask_cache import file_size_safe, format_bytes_short, format_duration_short, preview_with_status
 else:
     from _ffmpeg import (
         FfmpegFrameReader,
+        _encode_audio_f32le,
+        bt709_color_tags,
         bt709_input_args,
         bt709_output_vf_args,
+        bt709_yuv_input_args,
         check_interrupted,
+        encoder_yuv_pix_fmt,
         expand_filename_prefix,
         find_ffmpeg,
         mux_audio_and_metadata,
+        rgb_to_yuv_bytes,
         video_encoder_args,
         wait_process_cancellable,
+        write_ffmetadata_file,
         write_metadata_png,
     )
     from _mask_cache import file_size_safe, format_bytes_short, format_duration_short, preview_with_status
@@ -408,8 +420,6 @@ def match_color_unmasked(
     unmasked = (mask < unmasked_thresh).unsqueeze(-1)
     n_unmasked = unmasked.sum(dim=(1, 2), keepdim=True)
     valid = n_unmasked >= min_px
-    if not bool(valid.any()):
-        return blk
 
     w_mask = unmasked.float()
     denom = n_unmasked.clamp(min=1.0)
@@ -444,33 +454,39 @@ def vit16_seam_lift_torch(
     r = max(1, min(p // 2, int(radius)))
     inv_tau2 = 1.0 / max(1e-8, float(tau) ** 2)
     x = images.to(torch.float32).clone()
-    ramp = torch.linspace(1.0, 0.0, r + 1, device=x.device, dtype=torch.float32)[:r]
+    ramp = [1.0 - d / float(r) for d in range(r)]
+    smooth_w = float(seam_smooth)
 
-    def _lift_w(arr: torch.Tensor) -> torch.Tensor:
-        w = arr.shape[2]
-        b = torch.arange(p, w - 1, p, device=arr.device)
-        if b.numel() == 0:
-            return arr
-        pl2, pl1, pr1, pr2 = arr[:, :, b - 2, :], arr[:, :, b - 1, :], arr[:, :, b, :], arr[:, :, b + 1, :]
+    def _lift_w(arr: torch.Tensor) -> None:
+        w = int(arr.shape[2])
+        n_b = (w - 2) // p
+        if n_b <= 0:
+            return
+        last_b = n_b * p
+        pl2 = arr[:, :, p - 2 : last_b - 1 : p, :]
+        pl1 = arr[:, :, p - 1 : last_b : p, :]
+        pr1 = arr[:, :, p : last_b + 1 : p, :]
+        pr2 = arr[:, :, p + 1 : last_b + 2 : p, :]
         step = pr1 - pl1
         excess = step - 0.5 * ((pl1 - pl2) + (pr2 - pr1))
         gate = torch.exp(-step.abs().amax(dim=-1, keepdim=True).square() * inv_tau2)
         corr = 0.5 * gate * excess
-        for d in range(r):
-            weight = float(ramp[d].item())
-            arr[:, :, b - 1 - d, :] = arr[:, :, b - 1 - d, :] + weight * corr
-            arr[:, :, b + d, :] = arr[:, :, b + d, :] - weight * corr
-        if seam_smooth > 0.0:
-            sl = 0.25 * arr[:, :, b - 2, :] + 0.50 * arr[:, :, b - 1, :] + 0.25 * arr[:, :, b, :]
-            sr = 0.25 * arr[:, :, b - 1, :] + 0.50 * arr[:, :, b, :] + 0.25 * arr[:, :, b + 1, :]
-            alpha = float(seam_smooth) * gate
-            arr[:, :, b - 1, :] = arr[:, :, b - 1, :] + alpha * (sl - arr[:, :, b - 1, :])
-            arr[:, :, b, :] = arr[:, :, b, :] + alpha * (sr - arr[:, :, b, :])
-        return arr
+        for d, weight in enumerate(ramp):
+            arr[:, :, p - 1 - d : last_b - d : p, :].add_(corr, alpha=weight)
+            arr[:, :, p + d : last_b + d + 1 : p, :].sub_(corr, alpha=weight)
+        if smooth_w > 0.0:
+            sl = 0.25 * pl2 + 0.50 * pl1 + 0.25 * pr1
+            sr = 0.25 * pl1 + 0.50 * pr1 + 0.25 * pr2
+            alpha = smooth_w * gate
+            dl = alpha * (sl - pl1)
+            dr = alpha * (sr - pr1)
+            pl1.add_(dl)
+            pr1.add_(dr)
 
+    x_t = x.transpose(1, 2)
     for _ in range(max(1, int(passes))):
-        x = _lift_w(x)
-        x = _lift_w(x.transpose(1, 2)).transpose(1, 2).contiguous()
+        _lift_w(x)
+        _lift_w(x_t)
     return x.clamp_(0.0, 1.0).to(images.dtype)
 
 
@@ -533,7 +549,14 @@ def stream_decode_composite_save(
     out_dir = os.path.dirname(os.path.abspath(out_path))
     if out_dir:
         os.makedirs(out_dir, exist_ok=True)
+    has_audio = _encode_audio_f32le(audio) is not None
+    single_pass = not has_audio
     tmp_mp4 = f"{out_path}.raw.tmp.mp4"
+    meta_path: str | None = (
+        write_ffmetadata_file(prompt, extra_pnginfo)
+        if single_pass and save_metadata and (prompt or extra_pnginfo)
+        else None
+    )
     est_frames = _estimate_decode_frames(vae, latent, orig_frames)
     pbar = comfy.utils.ProgressBar(est_frames)
 
@@ -547,6 +570,7 @@ def stream_decode_composite_save(
     first_frame_u8: np.ndarray | None = None
     broken_pipe = False
     sub_chunk = 4
+    yuv_fmt: str | None = None
 
     t_total0 = time.perf_counter()
     t_dec = t_src = t_comp = t_enc = t_mux = 0.0
@@ -593,14 +617,23 @@ def stream_decode_composite_save(
 
                 if proc is None:
                     pix_fmt, codec_args = video_encoder_args(codec, crf, w, h, use_gpu=use_gpu_codec)
-                    cmd = [
-                        find_ffmpeg(),
-                        *bt709_input_args(w, h, fps, pix_fmt),
-                        *bt709_output_vf_args(),
-                        *codec_args,
-                        "-y",
-                        tmp_mp4,
-                    ]
+                    yuv_fmt = encoder_yuv_pix_fmt(codec_args) if (w % 2 == 0 and h % 2 == 0) else None
+                    if yuv_fmt is not None:
+                        in_args = bt709_yuv_input_args(w, h, fps, yuv_fmt)
+                        out_color_args = bt709_color_tags()
+                    else:
+                        in_args = bt709_input_args(w, h, fps, pix_fmt)
+                        out_color_args = bt709_output_vf_args()
+                    cmd = [find_ffmpeg(), *in_args]
+                    if single_pass and meta_path is not None:
+                        cmd.extend(["-f", "ffmetadata", "-i", meta_path, "-map", "0:v", "-map_metadata", "1"])
+                    cmd.extend([*out_color_args, *codec_args])
+                    if single_pass:
+                        cmd.extend([
+                            "-movflags",
+                            "+faststart+use_metadata_tags" if meta_path is not None else "+faststart",
+                        ])
+                    cmd.extend(["-y", str(out_path) if single_pass else tmp_mp4])
                     proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stderr=stderr_file)
                     assert proc.stdin is not None
                     pipe_writer = _PipeWriter(proc.stdin, qsize=2)
@@ -667,7 +700,9 @@ def stream_decode_composite_save(
                     if save_metadata and first_frame_u8 is None:
                         first_frame_u8 = (clamped[0] * 255.0).round().to(torch.uint8).cpu().numpy()
 
-                    if codec == "h265-10bit":
+                    if yuv_fmt is not None:
+                        arr = rgb_to_yuv_bytes(clamped, yuv_fmt)
+                    elif codec == "h265-10bit":
                         arr = clamped.mul_(65535.0).round_().to(torch.uint16).cpu().numpy().astype("<u2", copy=False)
                     else:
                         arr = clamped.mul_(255.0).round_().to(torch.uint8).cpu().numpy()
@@ -705,14 +740,15 @@ def stream_decode_composite_save(
             raise RuntimeError(f"ffmpeg stream encode failed ({rc}): {err}")
 
         t_m0 = time.perf_counter()
-        mux_audio_and_metadata(
-            tmp_mp4,
-            out_path,
-            audio,
-            written / float(fps),
-            prompt if save_metadata else None,
-            extra_pnginfo if save_metadata else None,
-        )
+        if not single_pass:
+            mux_audio_and_metadata(
+                tmp_mp4,
+                out_path,
+                audio,
+                written / float(fps),
+                prompt if save_metadata else None,
+                extra_pnginfo if save_metadata else None,
+            )
         if save_metadata and (prompt or extra_pnginfo) and first_frame_u8 is not None:
             png_path = os.path.splitext(out_path)[0] + ".png"
             write_metadata_png(first_frame_u8, png_path, prompt, extra_pnginfo)
@@ -723,6 +759,13 @@ def stream_decode_composite_save(
         )
         pbar.update_absolute(written, total=written)
         return str(out_path), written
+    except BaseException:
+        if single_pass and os.path.exists(out_path):
+            try:
+                os.unlink(out_path)
+            except OSError:
+                pass
+        raise
     finally:
         if prefetch is not None:
             prefetch.close()
@@ -741,6 +784,8 @@ def stream_decode_composite_save(
             proc.kill()
             proc.wait()
         stderr_file.close()
+        if meta_path is not None and os.path.exists(meta_path):
+            os.unlink(meta_path)
         if os.path.exists(tmp_mp4):
             os.unlink(tmp_mp4)
 

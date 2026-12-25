@@ -215,19 +215,44 @@ def load_packed_masks(
             need_bytes = (numel + 7) // 8
             if len(chunk) != need_bytes:
                 return None
-            arr = np.unpackbits(np.frombuffer(chunk, dtype=np.uint8), count=numel).reshape(shape)
-            t = torch.from_numpy(arr.astype(np.float32, copy=True))
             if len(shape) == 3:
-                saved_n = shape[0]
+                saved_n, sh, sw = shape
                 if target_frames > 0 and target_frames < saved_n:
                     return None
-                if out_size is not None and (shape[1], shape[2]) != (int(out_size[0]), int(out_size[1])):
-                    t = resize_mask_chunked(t, out_size)
-                if target_frames > saved_n:
-                    padded = torch.empty((target_frames, t.shape[1], t.shape[2]), dtype=torch.float32, device=t.device)
-                    padded[:saved_n] = t
-                    padded[saved_n:] = t[saved_n - 1]
-                    t = padded
+                final_n = target_frames if target_frames > saved_n else saved_n
+                oh, ow = (int(out_size[0]), int(out_size[1])) if out_size is not None else (sh, sw)
+                need_resize = (sh, sw) != (oh, ow)
+                t = torch.empty((final_n, oh, ow), dtype=torch.float32)
+                frame_px = sh * sw
+                packed_u8 = np.frombuffer(chunk, dtype=np.uint8)
+                if frame_px % 8 == 0:
+                    frame_bytes = frame_px // 8
+                    for s in range(0, saved_n, 16):
+                        e = min(s + 16, saved_n)
+                        sub = np.unpackbits(
+                            packed_u8[s * frame_bytes : e * frame_bytes]
+                        ).reshape(e - s, sh, sw)
+                        ct = torch.from_numpy(sub).to(dtype=torch.float32)
+                        if need_resize:
+                            ct = F.interpolate(
+                                ct.unsqueeze(1), size=(oh, ow), mode="bilinear", align_corners=False
+                            )[:, 0]
+                        t[s:e].copy_(ct)
+                else:
+                    arr_all = np.unpackbits(packed_u8, count=numel).reshape(shape)
+                    for s in range(0, saved_n, 16):
+                        e = min(s + 16, saved_n)
+                        ct = torch.from_numpy(arr_all[s:e]).to(dtype=torch.float32)
+                        if need_resize:
+                            ct = F.interpolate(
+                                ct.unsqueeze(1), size=(oh, ow), mode="bilinear", align_corners=False
+                            )[:, 0]
+                        t[s:e].copy_(ct)
+                if final_n > saved_n:
+                    t[saved_n:] = t[saved_n - 1]
+            else:
+                arr = np.unpackbits(np.frombuffer(chunk, dtype=np.uint8), count=numel).reshape(shape)
+                t = torch.from_numpy(arr.astype(np.float32, copy=True))
         if device is not None:
             t = t.to(device=device)
         result[name] = t

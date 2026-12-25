@@ -16,39 +16,51 @@ from comfy_api.latest import io, ui
 
 try:
     from ._ffmpeg import (
+        _encode_audio_f32le,
+        bt709_color_tags,
         bt709_input_args,
         bt709_output_vf_args,
+        bt709_yuv_input_args,
         build_decode_video_cmd,
         check_interrupted,
         compute_target_size,
+        encoder_yuv_pix_fmt,
         expand_filename_prefix,
         find_ffmpeg,
         mux_audio_and_metadata,
         pad_17k5,
         probe_video,
         read_exact_into,
+        rgb_to_yuv_bytes,
         run_cancellable_subprocess,
         video_encoder_args,
         wait_process_cancellable,
+        write_ffmetadata_file,
         write_metadata_png,
     )
     from ._mask_cache import file_size_safe, format_bytes_short, format_duration_short, preview_with_status
 except ImportError:
     from _ffmpeg import (
+        _encode_audio_f32le,
+        bt709_color_tags,
         bt709_input_args,
         bt709_output_vf_args,
+        bt709_yuv_input_args,
         build_decode_video_cmd,
         check_interrupted,
         compute_target_size,
+        encoder_yuv_pix_fmt,
         expand_filename_prefix,
         find_ffmpeg,
         mux_audio_and_metadata,
         pad_17k5,
         probe_video,
         read_exact_into,
+        rgb_to_yuv_bytes,
         run_cancellable_subprocess,
         video_encoder_args,
         wait_process_cancellable,
+        write_ffmetadata_file,
         write_metadata_png,
     )
     from _mask_cache import file_size_safe, format_bytes_short, format_duration_short, preview_with_status
@@ -159,10 +171,11 @@ def load_video_frames_padded(
         pix_fmt=pix_fmt,
     )
 
-    raw_buf = bytearray(frame_bytes)
+    chunk_frames = 4
+    raw_buf = bytearray(frame_bytes * chunk_frames)
     mv = memoryview(raw_buf)
-    u8_view = np.frombuffer(raw_buf, dtype=np.uint8).reshape(frame_shape)
-    frame_t = torch.from_numpy(u8_view)
+    u8_view = np.frombuffer(raw_buf, dtype=np.uint8).reshape(chunk_frames, *frame_shape)
+    chunk_t = torch.from_numpy(u8_view)
 
     overflow: list[torch.Tensor] = []
     actual = 0
@@ -175,15 +188,23 @@ def load_video_frames_padded(
             got = read_exact_into(proc.stdout, mv)
             if got == 0:
                 break
-            if got != frame_bytes:
-                truncated_len = got
+            got_f = got // frame_bytes
+            rem = got % frame_bytes
+            if got_f > 0:
+                fit = min(got_f, max(0, est_pad - actual))
+                if fit > 0:
+                    buf[actual : actual + fit].copy_(chunk_t[:fit]).div_(255.0)
+                if fit < got_f:
+                    for i in range(fit, got_f):
+                        overflow.append(chunk_t[i].clone())
+                for k in range(1, got_f + 1):
+                    pbar.update_absolute(actual + k, total=max(est_frames, actual + k))
+                actual += got_f
+            if rem != 0:
+                truncated_len = rem
                 break
-            if actual < est_pad:
-                buf[actual].copy_(frame_t).div_(255.0)
-            else:
-                overflow.append(frame_t.clone())
-            actual += 1
-            pbar.update_absolute(actual, total=max(est_frames, actual))
+            if got < len(mv):
+                break
         proc.stdout.close()
         stderr_bytes = proc.stderr.read()
         proc.stderr.close()
@@ -440,10 +461,12 @@ def compare_video_files(
     skip_first_frames: int = 0,
     crf: int = 23,
     use_gpu_codec: bool = True,
+    out_info: dict | None = None,
 ) -> str:
     """Normalize source to output fps/size/SAR and encode side-by-side hstack MP4."""
     check_interrupted()
-    out_info = probe_video(output_path)
+    if out_info is None:
+        out_info = probe_video(output_path)
     out_w = int(out_info["width"])
     out_h = int(out_info["height"])
     out_fps = float(out_info["fps"] or 24.0)
@@ -572,6 +595,7 @@ class VideoCompareFilesFast(io.ComfyNode):
             skip_first_frames=skip_first_frames,
             crf=crf,
             use_gpu_codec=use_gpu_codec,
+            out_info=out_info,
         )
         dur = format_duration_short(time.perf_counter() - t0)
         sz = format_bytes_short(file_size_safe(dest_path))
@@ -608,18 +632,33 @@ def save_video_fast(
     parent = os.path.dirname(os.path.abspath(out_path))
     if parent:
         os.makedirs(parent, exist_ok=True)
+    has_audio = _encode_audio_f32le(audio) is not None
+    single_pass = not has_audio
     tmp_mp4 = out_path + ".tmp.mp4"
+    meta_path: str | None = (
+        write_ffmetadata_file(prompt, extra_pnginfo)
+        if single_pass and save_metadata and (prompt or extra_pnginfo)
+        else None
+    )
+    yuv_fmt = encoder_yuv_pix_fmt(enc_args) if (w % 2 == 0 and h % 2 == 0) else None
+    if yuv_fmt is not None:
+        in_args = bt709_yuv_input_args(w, h, fps, yuv_fmt)
+        out_color_args = bt709_color_tags()
+    else:
+        in_args = bt709_input_args(w, h, fps, pix_fmt)
+        out_color_args = bt709_output_vf_args()
 
-    cmd = [
-        find_ffmpeg(),
-        *bt709_input_args(w, h, fps, pix_fmt),
-        *bt709_output_vf_args(),
+    cmd = [find_ffmpeg(), *in_args]
+    if single_pass and meta_path is not None:
+        cmd.extend(["-f", "ffmetadata", "-i", meta_path, "-map", "0:v", "-map_metadata", "1"])
+    cmd.extend([
+        *out_color_args,
         *enc_args,
         "-movflags",
-        "+faststart",
+        "+faststart+use_metadata_tags" if (single_pass and meta_path is not None) else "+faststart",
         "-y",
-        tmp_mp4,
-    ]
+        str(out_path) if single_pass else tmp_mp4,
+    ])
 
     pbar = comfy.utils.ProgressBar(n)
     check_interrupted()
@@ -628,26 +667,30 @@ def save_video_fast(
     broken_pipe = False
     first_frame_u8: np.ndarray | None = None
     step = max(1, int(chunk_size))
+    conv_dev = torch.device("cuda") if torch.cuda.is_available() else torch.device("cpu")
     try:
-        for start in range(0, n, step):
-            check_interrupted()
-            end = min(start + step, n)
-            chunk = images[start:end, :, :, :3].float().clamp(0.0, 1.0)
-            if chunk.shape[-1] == 1:
-                chunk = chunk.expand(-1, -1, -1, 3)
-            if save_metadata and first_frame_u8 is None and (prompt or extra_pnginfo):
-                first_frame_u8 = (chunk[0] * 255.0).round().to(torch.uint8).cpu().numpy()
-            if codec == "h265-10bit":
-                arr = chunk.mul_(65535.0).round_().to(torch.uint16).cpu().numpy().astype("<u2", copy=False)
-            else:
-                arr = chunk.mul_(255.0).round_().to(torch.uint8).cpu().numpy()
-            try:
-                assert proc.stdin is not None
-                proc.stdin.write(memoryview(np.ascontiguousarray(arr)))
-            except BrokenPipeError:
-                broken_pipe = True
-                break
-            pbar.update_absolute(end, total=n)
+        with torch.no_grad():
+            for start in range(0, n, step):
+                check_interrupted()
+                end = min(start + step, n)
+                chunk = images[start:end, :, :, :3].to(device=conv_dev, dtype=torch.float32).clamp_(0.0, 1.0)
+                if chunk.shape[-1] == 1:
+                    chunk = chunk.expand(-1, -1, -1, 3)
+                if save_metadata and first_frame_u8 is None and (prompt or extra_pnginfo):
+                    first_frame_u8 = (chunk[0] * 255.0).round().to(torch.uint8).cpu().numpy()
+                if yuv_fmt is not None:
+                    arr = rgb_to_yuv_bytes(chunk, yuv_fmt)
+                elif codec == "h265-10bit":
+                    arr = chunk.mul_(65535.0).round_().to(torch.uint16).cpu().numpy().astype("<u2", copy=False)
+                else:
+                    arr = chunk.mul_(255.0).round_().to(torch.uint8).cpu().numpy()
+                try:
+                    assert proc.stdin is not None
+                    proc.stdin.write(memoryview(np.ascontiguousarray(arr)))
+                except BrokenPipeError:
+                    broken_pipe = True
+                    break
+                pbar.update_absolute(end, total=n)
 
         if proc.stdin is not None and not proc.stdin.closed:
             proc.stdin.close()
@@ -658,18 +701,26 @@ def save_video_fast(
             err = stderr_data.decode(errors="replace").strip()
             raise RuntimeError(f"ffmpeg save video failed ({rc}): {err}")
 
-        mux_audio_and_metadata(
-            tmp_mp4,
-            out_path,
-            audio,
-            n / float(fps),
-            prompt if save_metadata else None,
-            extra_pnginfo if save_metadata else None,
-        )
+        if not single_pass:
+            mux_audio_and_metadata(
+                tmp_mp4,
+                out_path,
+                audio,
+                n / float(fps),
+                prompt if save_metadata else None,
+                extra_pnginfo if save_metadata else None,
+            )
         if save_metadata and (prompt or extra_pnginfo) and first_frame_u8 is not None:
             write_metadata_png(first_frame_u8, os.path.splitext(out_path)[0] + ".png", prompt, extra_pnginfo)
         pbar.update_absolute(n, total=n)
         return str(out_path)
+    except BaseException:
+        if single_pass and os.path.exists(out_path):
+            try:
+                os.unlink(out_path)
+            except OSError:
+                pass
+        raise
     finally:
         if proc.poll() is None:
             if proc.stdin is not None and not proc.stdin.closed:
@@ -680,6 +731,8 @@ def save_video_fast(
             proc.kill()
             proc.wait()
         stderr_file.close()
+        if meta_path is not None and os.path.exists(meta_path):
+            os.unlink(meta_path)
         if os.path.exists(tmp_mp4):
             os.unlink(tmp_mp4)
 

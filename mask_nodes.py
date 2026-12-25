@@ -84,6 +84,80 @@ def _make_diamond_kernel(radius: int, device: torch.device, dtype: torch.dtype) 
     return (yy.abs() + xx.abs() <= radius).to(dtype).view(1, 1, size, size)
 
 
+def _make_gaussian_1d(blur: int, device: torch.device) -> tuple[torch.Tensor, torch.Tensor]:
+    ksize = blur * 2 + 1
+    g = torch.tensor(cv2.getGaussianKernel(ksize, 0).reshape(-1), device=device, dtype=torch.float32)
+    return g.view(1, 1, 1, ksize), g.view(1, 1, ksize, 1)
+
+
+def _gpu_dilate_blur_4d(x: torch.Tensor, radius: int, blur: int) -> torch.Tensor:
+    """Grayscale octagonal dilation (exact 8-direction circle radius) + separable Gaussian blur on [M, 1, H, W]."""
+    r = int(radius)
+    b = int(blur)
+    if r > 0:
+        # Decompose into a box steps (L_inf) + b cross steps (L_1) with a = round(r * (sqrt(2) - 1))
+        # so axis radius = a + b = r and 45-deg diagonal radius = (2a + b) / sqrt(2) ~= r.
+        a = int(round(r * 0.41421356))
+        c = r - a
+        if a > 0:
+            x = F.max_pool2d(x, kernel_size=a * 2 + 1, stride=1, padding=a)
+        for _ in range(c):
+            xp = F.pad(x, (1, 1, 1, 1), mode="replicate")
+            m = torch.maximum(x, xp[:, :, :-2, 1:-1])
+            torch.maximum(m, xp[:, :, 2:, 1:-1], out=m)
+            torch.maximum(m, xp[:, :, 1:-1, :-2], out=m)
+            torch.maximum(m, xp[:, :, 1:-1, 2:], out=m)
+            x = m
+        x = x.clamp_(0.0, 1.0)
+    if b > 0:
+        gh, gv = _make_gaussian_1d(b, x.device)
+        xp = F.pad(x, (b, b, b, b), mode="reflect")
+        x = F.conv2d(F.conv2d(xp, gh), gv)
+    return x
+
+
+def _build_protect_chunk(
+    s: int,
+    e: int,
+    out_h: int,
+    out_w: int,
+    threshold: float,
+    device: torch.device,
+    *,
+    skin_ext: torch.Tensor | None = None,
+    prot_ext: torch.Tensor | None = None,
+    prot2_ext: torch.Tensor | None = None,
+    moved_ext: torch.Tensor | None = None,
+    extra_override_ext: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Build [e - s, out_h, out_w] bool protect mask for frames [s:e] directly on `device`."""
+    p_chunk = torch.zeros((e - s, out_h, out_w), dtype=torch.bool, device=device)
+    moved_bin = None
+    if moved_ext is not None and int(moved_ext.shape[0]) > 0:
+        idx = torch.arange(s, e, dtype=torch.long).clamp_(max=int(moved_ext.shape[0]) - 1)
+        moved_bin = _align_chunk_float(moved_ext, idx, out_h, out_w, device) > threshold
+    if skin_ext is not None and int(skin_ext.shape[0]) > 0:
+        idx = torch.arange(s, e, dtype=torch.long).clamp_(max=int(skin_ext.shape[0]) - 1)
+        skin_bin = _align_chunk_float(skin_ext, idx, out_h, out_w, device) > threshold
+        if extra_override_ext is not None and int(extra_override_ext.shape[0]) > 0:
+            eidx = torch.arange(s, e, dtype=torch.long).clamp_(max=int(extra_override_ext.shape[0]) - 1)
+            extra_bin = _align_chunk_float(extra_override_ext, eidx, out_h, out_w, device) > threshold
+            if moved_bin is not None:
+                skin_bin &= ~(extra_bin & ~moved_bin)
+            else:
+                skin_bin &= ~extra_bin
+        p_chunk |= skin_bin
+    if moved_bin is not None:
+        p_chunk |= moved_bin
+    if prot_ext is not None and int(prot_ext.shape[0]) > 0:
+        idx = torch.arange(s, e, dtype=torch.long).clamp_(max=int(prot_ext.shape[0]) - 1)
+        p_chunk |= _align_chunk_float(prot_ext, idx, out_h, out_w, device) > threshold
+    if prot2_ext is not None and int(prot2_ext.shape[0]) > 0:
+        idx = torch.arange(s, e, dtype=torch.long).clamp_(max=int(prot2_ext.shape[0]) - 1)
+        p_chunk |= _align_chunk_float(prot2_ext, idx, out_h, out_w, device) > threshold
+    return p_chunk
+
+
 def _prep_frame_cpu(
     frame: torch.Tensor,
     src_h: int,
@@ -257,29 +331,74 @@ def _prep_mask_cuda(
     pbar: comfy.utils.ProgressBar | None = None,
     *,
     extra_ext: torch.Tensor | None = None,
-    prot: torch.Tensor | None = None,
+    prot_inputs: dict[str, torch.Tensor | None] | None = None,
     subtract_before: bool = False,
+    subtract_after: bool = False,
     tmax_r: int = 0,
-) -> None:
+    gate_ext: torch.Tensor | None = None,
+    gate_grow: int = 0,
+    gate_blur: int = 0,
+    post_subtract_grow: int = 0,
+    post_subtract_blur: int = 0,
+    rmk_file=None,
+) -> float:
     device = torch.device("cuda")
     frame_px = max(1, out_h * out_w)
-    chunk = max(1, min(64, copy_n, 67_000_000 // frame_px))
-    dk2_base = _make_diamond_kernel(2, device, torch.float16) if abs(grow) >= 2 else None
-    dk1_base = _make_diamond_kernel(1, device, torch.float16) if (abs(grow) % 2) == 1 else None
-    if blur > 0:
-        ksize = blur * 2 + 1
-        g = torch.tensor(cv2.getGaussianKernel(ksize, 0).reshape(-1), device=device, dtype=torch.float32)
-        gh_base = g.view(1, 1, 1, ksize)
-        gv_base = g.view(1, 1, ksize, 1)
+    chunk = max(1, min(32, copy_n, 32_000_000 // frame_px))
+    abs_grow = abs(grow)
+    dk2 = _make_diamond_kernel(2, device, torch.float16) if abs_grow >= 2 else None
+    dk1 = _make_diamond_kernel(1, device, torch.float16) if (abs_grow % 2) == 1 else None
+    gh, gv = _make_gaussian_1d(blur, device) if blur > 0 else (None, None)
+
+    has_prot = bool(prot_inputs) and (subtract_before or subtract_after)
+    has_gate = gate_ext is not None and int(gate_ext.shape[0]) > 0
+    has_post = post_subtract_grow > 0 or post_subtract_blur > 0
+    mask_sum_t = torch.zeros((), dtype=torch.int64, device=device)
+    mask_px = 0
 
     with torch.no_grad():
         for s in range(0, copy_n, chunk):
             check_interrupted()
             e = min(s + chunk, copy_n)
-            m = e - s
-            t = _read_pre_chunk_with_tmax(
-                src, s, e, copy_n, src_h, src_w, extra_ext, prot, subtract_before, tmax_r, device
-            ).unsqueeze(0)
+            ws = max(0, s - tmax_r) if (tmax_r > 0 and copy_n > 1) else s
+            we = min(copy_n, e + tmax_r) if (tmax_r > 0 and copy_n > 1) else e
+
+            prot_win: torch.Tensor | None = None
+            if has_prot:
+                assert prot_inputs is not None
+                prot_win = _build_protect_chunk(
+                    ws, we, src_h, src_w, threshold, device, **prot_inputs
+                )
+
+            # Read src[ws:we] on GPU with fused extra_mask union + Pass 1 protect subtract
+            win = src[ws:we].to(device=device, dtype=torch.float32)
+            if (extra_ext is not None or (prot_win is not None and subtract_before)) and win.data_ptr() == src[ws:we].data_ptr():
+                win = win.clone()
+            if extra_ext is not None and int(extra_ext.shape[0]) > 0:
+                idx = torch.arange(ws, we, dtype=torch.long).clamp_(max=int(extra_ext.shape[0]) - 1)
+                torch.maximum(win, _align_chunk_float(extra_ext, idx, src_h, src_w, device), out=win)
+            if prot_win is not None and subtract_before:
+                win.masked_fill_(prot_win, 0.0)
+
+            if tmax_r > 0 and copy_n > 1:
+                chunk_len = e - s
+                t_chunk = win[s - ws : e - ws].clone()
+                for d in range(-tmax_r, tmax_r + 1):
+                    if d == 0:
+                        continue
+                    dst_s = max(0, ws - s - d)
+                    dst_e = min(chunk_len, we - s - d)
+                    if dst_s < dst_e:
+                        src_s = (s - ws) + dst_s + d
+                        src_e = (s - ws) + dst_e + d
+                        torch.maximum(t_chunk[dst_s:dst_e], win[src_s:src_e], out=t_chunk[dst_s:dst_e])
+            else:
+                t_chunk = win
+
+            prot_chunk = prot_win[s - ws : e - ws] if (prot_win is not None and subtract_after) else None
+            del win, prot_win
+
+            t = t_chunk.unsqueeze(1)  # [M, 1, src_h, src_w]
             if (src_h, src_w) != (out_h, out_w):
                 t = F.interpolate(t, size=(out_h, out_w), mode="bilinear", align_corners=False)
             b = t > threshold
@@ -287,35 +406,66 @@ def _prep_mask_cuda(
                 if grow < 0:
                     b = ~b
                 tf = b.to(torch.float16)
-                rem = abs(grow)
+                rem = abs_grow
                 if rem >= 2:
-                    assert dk2_base is not None
-                    dk2 = dk2_base.expand(m, 1, 5, 5).contiguous() if m > 1 else dk2_base
+                    assert dk2 is not None
                     while rem >= 2:
-                        tf = (F.conv2d(tf, dk2, padding=2, groups=m) > 0.5).to(torch.float16)
+                        tf = (F.conv2d(tf, dk2, padding=2) > 0.5).to(torch.float16)
                         rem -= 2
                 if rem == 1:
-                    assert dk1_base is not None
-                    dk1 = dk1_base.expand(m, 1, 3, 3).contiguous() if m > 1 else dk1_base
-                    tf = (F.conv2d(tf, dk1, padding=1, groups=m) > 0.5).to(torch.float16)
+                    assert dk1 is not None
+                    tf = (F.conv2d(tf, dk1, padding=1) > 0.5).to(torch.float16)
                 if grow < 0:
                     tf = 1.0 - tf
             else:
                 tf = b
 
             if blur > 0:
+                assert gh is not None and gv is not None
                 tp = F.pad(tf.float(), (blur, blur, blur, blur), mode="reflect")
-                gh = gh_base.expand(m, 1, 1, ksize).contiguous() if m > 1 else gh_base
-                gv = gv_base.expand(m, 1, ksize, 1).contiguous() if m > 1 else gv_base
-                tf = F.conv2d(F.conv2d(tp, gh, groups=m), gv, groups=m)
+                tf = F.conv2d(F.conv2d(tp, gh), gv)
 
             if invert:
                 tf = 1.0 - tf.float()
             elif tf.dtype != torch.float32:
                 tf = tf.float()
-            out[s:e].copy_(tf.squeeze(0))
+
+            if has_gate:
+                assert gate_ext is not None
+                g_idx = torch.arange(s, e, dtype=torch.long).clamp_(max=int(gate_ext.shape[0]) - 1)
+                g = _align_chunk_float(gate_ext, g_idx, out_h, out_w, device).unsqueeze(1)
+                if gate_grow > 0 or gate_blur > 0:
+                    g = _gpu_dilate_blur_4d(g, gate_grow, gate_blur)
+                tf.mul_(g)
+                del g
+
+            if prot_chunk is not None:
+                if (src_h, src_w) == (out_h, out_w):
+                    p_up = prot_chunk.unsqueeze(1)
+                else:
+                    p_up = (
+                        F.interpolate(
+                            prot_chunk.float().unsqueeze(1), size=(out_h, out_w), mode="bilinear", align_corners=False
+                        )
+                        > 0.5
+                    )
+                tf.masked_fill_(p_up, 0.0)
+                del p_up, prot_chunk
+
+            if has_post:
+                tf = _gpu_dilate_blur_4d(tf, post_subtract_grow, post_subtract_blur)
+
+            tf3 = tf.squeeze(1)  # [M, out_h, out_w]
+            out[s:e].copy_(tf3)
+            if rmk_file is not None:
+                u8 = tf3.clamp(0.0, 1.0).mul_(255.0).round_().to(torch.uint8)
+                mask_sum_t += (u8 > 127).sum()
+                mask_px += int(u8.numel())
+                rmk_file.write(memoryview(u8.cpu().contiguous().numpy()))
             if pbar is not None:
                 pbar.update_absolute(e, total=copy_n)
+
+    return (float(mask_sum_t.item()) / mask_px * 100.0) if mask_px > 0 else -1.0
 
 
 def _apply_temporal_max(src: torch.Tensor, window: int, *, inplace: bool = False) -> torch.Tensor:
@@ -467,6 +617,9 @@ def prep_mask_single_channel(
     gate_mask: torch.Tensor | None = None,
     gate_grow: int = 0,
     gate_blur: int = 0,
+    *,
+    _rmk_out_path: str | None = None,
+    _pct_out: list[float] | None = None,
 ) -> torch.Tensor:
     """Resize, union, protect-subtract (before/after), temporal-max, morph, blur, post-grow/blur, and tail-pad."""
     src = _to_3d_mask(mask_or_image)
@@ -498,89 +651,185 @@ def prep_mask_single_channel(
         and gate_mask is None
         and not need_prot
     ):
+        if _rmk_out_path:
+            write_raw_mask_u8(src, _rmk_out_path)
         return src
 
     out = torch.empty((out_n, out_h, out_w), dtype=torch.float32)
     if src_n == 0 or out_n == 0:
         out.zero_()
+        if _rmk_out_path:
+            write_raw_mask_u8(out, _rmk_out_path)
         return out
 
     copy_n = min(src_n, out_n)
     extra_ext = _to_3d_mask(extra_mask) if extra_mask is not None else None
+    gate_ext = _to_3d_mask(gate_mask) if gate_mask is not None else None
     tmax_r = int(temporal_max) // 2 if temporal_max > 1 and copy_n > 1 else 0
 
-    prot: torch.Tensor | None = None
+    prot_inputs: dict[str, torch.Tensor | None] | None = None
     if need_prot:
-        prot = _build_protect_mask(
-            copy_n,
-            src_h,
-            src_w,
-            threshold,
-            skin_mask=skin_mask,
-            protect_mask=protect_mask,
-            protect_mask_2=protect_mask_2,
-            apparel_moved_mask=apparel_moved_mask,
-            extra_mask=extra_mask,
-            extra_overrides_skin=extra_overrides_skin,
-        )
+        prot_inputs = {
+            "skin_ext": _to_3d_mask(skin_mask) if skin_mask is not None else None,
+            "prot_ext": _to_3d_mask(protect_mask) if protect_mask is not None else None,
+            "prot2_ext": _to_3d_mask(protect_mask_2) if protect_mask_2 is not None else None,
+            "moved_ext": _to_3d_mask(apparel_moved_mask) if apparel_moved_mask is not None else None,
+            "extra_override_ext": extra_ext if extra_overrides_skin else None,
+        }
 
     pbar = comfy.utils.ProgressBar(copy_n)
-    pre_kw = {
-        "extra_ext": extra_ext,
-        "prot": prot,
-        "subtract_before": bool(subtract_before),
-        "tmax_r": tmax_r,
-    }
-    use_cuda = torch.cuda.is_available() and blur < min(out_h, out_w)
+    max_blur = max(blur, gate_blur if gate_ext is not None else 0, post_subtract_blur)
+    use_cuda = torch.cuda.is_available() and max_blur < min(out_h, out_w)
+    ran_cuda = False
+    rmk_written = False
+
     if use_cuda:
+        tmp_rmk: str | None = None
+        rmk_fh = None
         try:
-            _prep_mask_cuda(
-                src, out, copy_n, src_h, src_w, out_h, out_w, threshold, grow, blur, invert, pbar=pbar, **pre_kw
+            if _rmk_out_path:
+                parent = os.path.dirname(os.path.abspath(_rmk_out_path))
+                if parent:
+                    os.makedirs(parent, exist_ok=True)
+                tmp_rmk = f"{_rmk_out_path}.tmp.{os.getpid()}.{time.time_ns()}"
+                rmk_fh = open(tmp_rmk, "wb")
+                rmk_fh.write(_RAW_MASK_HEADER.pack(_RAW_MASK_MAGIC, out_n, out_h, out_w))
+
+            pct = _prep_mask_cuda(
+                src,
+                out,
+                copy_n,
+                src_h,
+                src_w,
+                out_h,
+                out_w,
+                threshold,
+                grow,
+                blur,
+                invert,
+                pbar=pbar,
+                extra_ext=extra_ext,
+                prot_inputs=prot_inputs,
+                subtract_before=bool(subtract_before),
+                subtract_after=bool(subtract_after),
+                tmax_r=tmax_r,
+                gate_ext=gate_ext,
+                gate_grow=gate_grow,
+                gate_blur=gate_blur,
+                post_subtract_grow=post_subtract_grow,
+                post_subtract_blur=post_subtract_blur,
+                rmk_file=rmk_fh,
             )
+            if rmk_fh is not None and tmp_rmk is not None and _rmk_out_path is not None:
+                if out_n > copy_n and copy_n > 0:
+                    last_u8 = (
+                        out[copy_n - 1]
+                        .clamp(0.0, 1.0)
+                        .mul(255.0)
+                        .round()
+                        .to(torch.uint8)
+                        .contiguous()
+                        .numpy()
+                    )
+                    mv_last = memoryview(last_u8)
+                    for _ in range(out_n - copy_n):
+                        rmk_fh.write(mv_last)
+                rmk_fh.close()
+                rmk_fh = None
+                os.replace(tmp_rmk, _rmk_out_path)
+                tmp_rmk = None
+                rmk_written = True
+            if _pct_out is not None and pct >= 0.0:
+                _pct_out.append(pct)
+            ran_cuda = True
         except RuntimeError as exc:
+            if rmk_fh is not None:
+                rmk_fh.close()
+                rmk_fh = None
+            if tmp_rmk and os.path.exists(tmp_rmk):
+                try:
+                    os.unlink(tmp_rmk)
+                except OSError:
+                    pass
             if "out of memory" not in str(exc).lower():
                 raise
             torch.cuda.empty_cache()
-            _prep_mask_cpu(
-                src, out, copy_n, src_h, src_w, out_h, out_w, threshold, grow, blur, invert, pbar=pbar, **pre_kw
+        except BaseException:
+            if rmk_fh is not None:
+                rmk_fh.close()
+            if tmp_rmk and os.path.exists(tmp_rmk):
+                try:
+                    os.unlink(tmp_rmk)
+                except OSError:
+                    pass
+            raise
+
+    if not ran_cuda:
+        prot: torch.Tensor | None = None
+        if need_prot:
+            prot = _build_protect_mask(
+                copy_n,
+                src_h,
+                src_w,
+                threshold,
+                skin_mask=skin_mask,
+                protect_mask=protect_mask,
+                protect_mask_2=protect_mask_2,
+                apparel_moved_mask=apparel_moved_mask,
+                extra_mask=extra_mask,
+                extra_overrides_skin=extra_overrides_skin,
             )
-    else:
         _prep_mask_cpu(
-            src, out, copy_n, src_h, src_w, out_h, out_w, threshold, grow, blur, invert, pbar=pbar, **pre_kw
+            src,
+            out,
+            copy_n,
+            src_h,
+            src_w,
+            out_h,
+            out_w,
+            threshold,
+            grow,
+            blur,
+            invert,
+            pbar=pbar,
+            extra_ext=extra_ext,
+            prot=prot,
+            subtract_before=bool(subtract_before),
+            tmax_r=tmax_r,
         )
 
-    if gate_mask is not None:
-        g_ext = _to_3d_mask(gate_mask)
-        if int(g_ext.shape[0]) > 0:
+        if gate_ext is not None and int(gate_ext.shape[0]) > 0:
             cpu = torch.device("cpu")
             for s in range(0, copy_n, 16):
                 e = min(s + 16, copy_n)
-                idx = torch.arange(s, e, dtype=torch.long).clamp_(max=int(g_ext.shape[0]) - 1)
-                g_chunk = _align_chunk_float(g_ext, idx, out_h, out_w, cpu)
+                idx = torch.arange(s, e, dtype=torch.long).clamp_(max=int(gate_ext.shape[0]) - 1)
+                g_chunk = _align_chunk_float(gate_ext, idx, out_h, out_w, cpu)
                 if gate_grow > 0 or gate_blur > 0:
                     g_chunk = g_chunk.clone()
                     _post_dilate_blur_frames(g_chunk, int(g_chunk.shape[0]), gate_grow, gate_blur)
                 out[s:e].mul_(g_chunk)
 
-    if prot is not None and subtract_after:
-        for s in range(0, copy_n, 16):
-            e = min(s + 16, copy_n)
-            if (src_h, src_w) == (out_h, out_w):
-                out[s:e].masked_fill_(prot[s:e], 0.0)
-            else:
-                p_up = (
-                    F.interpolate(
-                        prot[s:e].float().unsqueeze(1), size=(out_h, out_w), mode="bilinear", align_corners=False
-                    ).squeeze(1)
-                    > 0.5
-                )
-                out[s:e].masked_fill_(p_up, 0.0)
+        if prot is not None and subtract_after:
+            for s in range(0, copy_n, 16):
+                e = min(s + 16, copy_n)
+                if (src_h, src_w) == (out_h, out_w):
+                    out[s:e].masked_fill_(prot[s:e], 0.0)
+                else:
+                    p_up = (
+                        F.interpolate(
+                            prot[s:e].float().unsqueeze(1), size=(out_h, out_w), mode="bilinear", align_corners=False
+                        ).squeeze(1)
+                        > 0.5
+                    )
+                    out[s:e].masked_fill_(p_up, 0.0)
 
-    if post_subtract_grow > 0 or post_subtract_blur > 0:
-        _post_dilate_blur_frames(out, copy_n, post_subtract_grow, post_subtract_blur)
+        if post_subtract_grow > 0 or post_subtract_blur > 0:
+            _post_dilate_blur_frames(out, copy_n, post_subtract_grow, post_subtract_blur)
 
     if out_n > src_n and src_n > 0:
         out[src_n:out_n] = out[src_n - 1]
+    if _rmk_out_path and not rmk_written:
+        write_raw_mask_u8(out, _rmk_out_path)
     return out
 
 
@@ -1098,6 +1347,13 @@ class MaskPrepFast(io.ComfyNode):
         gate_blur: int = 0,
     ) -> io.NodeOutput:
         t0 = time.perf_counter()
+        mask_path = ""
+        node_key = cls._node_key() if save_mask_path else None
+        if save_mask_path:
+            tmp_dir = folder_paths.get_temp_directory()
+            safe_id = re.sub(r"[^A-Za-z0-9_-]", "_", node_key) if node_key is not None else "anon"
+            mask_path = os.path.join(tmp_dir, f"minimax_mask_{safe_id}_{time.time_ns()}.rmk")
+        pct_out: list[float] = []
         out_mask = prep_mask_single_channel(
             mask,
             target_width=target_width,
@@ -1121,30 +1377,28 @@ class MaskPrepFast(io.ComfyNode):
             gate_mask=gate_mask,
             gate_grow=gate_grow,
             gate_blur=gate_blur,
+            _rmk_out_path=mask_path or None,
+            _pct_out=pct_out,
         )
-        mask_path = ""
-        if save_mask_path:
-            tmp_dir = folder_paths.get_temp_directory()
-            node_key = cls._node_key()
-            safe_id = re.sub(r"[^A-Za-z0-9_-]", "_", node_key) if node_key is not None else "anon"
-            mask_path = os.path.join(tmp_dir, f"minimax_mask_{safe_id}_{time.time_ns()}.rmk")
-            write_raw_mask_u8(out_mask, mask_path)
-            if node_key is not None:
-                prev = _MASK_FILE_STATE.get(node_key)
-                prev_path = prev[0] if prev is not None else ""
-                gen = prev[1] if prev is not None else 1
-                _MASK_FILE_STATE[node_key] = (mask_path, gen)
-                if prev_path and prev_path != mask_path and os.path.isfile(prev_path):
-                    try:
-                        os.unlink(prev_path)
-                    except OSError:
-                        pass
-        n_m = int(out_mask.shape[0]) if out_mask.ndim >= 1 else 0
-        if n_m > 0:
-            step = max(1, n_m // 16)
-            pct = float((out_mask[::step] > 0.5).float().mean().item() * 100.0)
+        if save_mask_path and node_key is not None:
+            prev = _MASK_FILE_STATE.get(node_key)
+            prev_path = prev[0] if prev is not None else ""
+            gen = prev[1] if prev is not None else 1
+            _MASK_FILE_STATE[node_key] = (mask_path, gen)
+            if prev_path and prev_path != mask_path and os.path.isfile(prev_path):
+                try:
+                    os.unlink(prev_path)
+                except OSError:
+                    pass
+        if pct_out:
+            pct = pct_out[0]
         else:
-            pct = 0.0
+            n_m = int(out_mask.shape[0]) if out_mask.ndim >= 1 else 0
+            if n_m > 0:
+                step = max(1, n_m // 16)
+                pct = float((out_mask[::step] > 0.5).float().mean().item() * 100.0)
+            else:
+                pct = 0.0
         dur = format_duration_short(time.perf_counter() - t0)
         rmk_tag = " \u2022 rmk" if mask_path else ""
         if pct < 0.05:

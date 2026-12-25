@@ -2,20 +2,49 @@
 
 from __future__ import annotations
 
+import ctypes
 import json
 import math
 import os
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 from datetime import datetime
 from typing import Any
 
 import numpy as np
 import torch
+import torch.nn.functional as F
 from PIL import Image
 from PIL.PngImagePlugin import PngInfo
+
+_LIBC_MALLOC_TRIM: Any = None
+_LIBC_TRIED = False
+
+
+def trim_malloc() -> None:
+    """Ask glibc on Linux to return freed heap arenas to the OS/cgroup immediately."""
+    global _LIBC_MALLOC_TRIM, _LIBC_TRIED
+    if not sys.platform.startswith("linux"):
+        return
+    if not _LIBC_TRIED:
+        _LIBC_TRIED = True
+        try:
+            libc = ctypes.CDLL("libc.so.6")
+            fn = getattr(libc, "malloc_trim", None)
+            if fn is not None:
+                fn.argtypes = [ctypes.c_size_t]
+                fn.restype = ctypes.c_int
+                _LIBC_MALLOC_TRIM = fn
+        except OSError:
+            _LIBC_MALLOC_TRIM = None
+    if _LIBC_MALLOC_TRIM is not None:
+        try:
+            _LIBC_MALLOC_TRIM(0)
+        except Exception:
+            pass
 
 _DATE_TOKEN_MAP = {
     "yyyy": "%Y",
@@ -273,11 +302,9 @@ def bt709_input_args(w: int, h: int, fps: float, pix_fmt: str) -> list[str]:
     return args
 
 
-def bt709_output_vf_args() -> list[str]:
-    """Build RGB->YUV BT.709 TV-range filter and stream color tags."""
+def bt709_color_tags() -> list[str]:
+    """Build BT.709 TV-range stream color tags without invoking CPU libswscale."""
     return [
-        "-vf",
-        "scale=out_color_matrix=bt709",
         "-color_range",
         "tv",
         "-colorspace",
@@ -286,6 +313,82 @@ def bt709_output_vf_args() -> list[str]:
         "bt709",
         "-color_trc",
         "bt709",
+    ]
+
+
+def bt709_yuv_input_args(w: int, h: int, fps: float, pix_fmt: str) -> list[str]:
+    """Build rawvideo stdin input args for pre-converted BT.709 TV-range YUV frames."""
+    return [
+        "-f",
+        "rawvideo",
+        "-pix_fmt",
+        pix_fmt,
+        "-s",
+        f"{w}x{h}",
+        "-r",
+        f"{fps}",
+        *bt709_color_tags(),
+        "-i",
+        "-",
+    ]
+
+
+def encoder_yuv_pix_fmt(enc_args: list[str]) -> str | None:
+    """Extract target YUV pixel format ('yuv420p', 'yuv420p10le', 'p010le') from encoder args."""
+    for i in range(len(enc_args) - 1):
+        if enc_args[i] == "-pix_fmt":
+            fmt = enc_args[i + 1]
+            if fmt in ("yuv420p", "yuv420p10le", "p010le"):
+                return fmt
+    return None
+
+
+def rgb_to_yuv_bytes(clamped_rgb: torch.Tensor, pix_fmt: str) -> np.ndarray:
+    """Convert [N, H, W, 3] float32 RGB in [0, 1] to packed BT.709 TV-range YUV bytes on tensor's device."""
+    n = int(clamped_rgb.shape[0])
+    r = clamped_rgb[..., 0]
+    g = clamped_rgb[..., 1]
+    b = clamped_rgb[..., 2]
+    y_f = 0.2126 * r + 0.7152 * g + 0.0722 * b
+
+    rgb_half = F.avg_pool2d(clamped_rgb.permute(0, 3, 1, 2), kernel_size=2, stride=2)
+    rh, gh, bh = rgb_half[:, 0], rgb_half[:, 1], rgb_half[:, 2]
+    cb_f = -0.114572106 * rh - 0.385427894 * gh + 0.5 * bh
+    cr_f = 0.5 * rh - 0.454152908 * gh - 0.045847092 * bh
+
+    if pix_fmt == "yuv420p":
+        y8 = y_f.mul_(219.0).add_(16.0).round_().clamp_(16.0, 235.0).to(torch.uint8)
+        u8 = cb_f.mul_(224.0).add_(128.0).round_().clamp_(16.0, 240.0).to(torch.uint8)
+        v8 = cr_f.mul_(224.0).add_(128.0).round_().clamp_(16.0, 240.0).to(torch.uint8)
+        packed = torch.cat([y8.reshape(n, -1), u8.reshape(n, -1), v8.reshape(n, -1)], dim=1)
+        return packed.cpu().contiguous().numpy()
+
+    y10 = y_f.mul_(876.0).add_(64.0).round_().clamp_(64.0, 940.0).to(torch.int32)
+    u10 = cb_f.mul_(896.0).add_(512.0).round_().clamp_(64.0, 960.0).to(torch.int32)
+    v10 = cr_f.mul_(896.0).add_(512.0).round_().clamp_(64.0, 960.0).to(torch.int32)
+    if pix_fmt == "p010le":
+        y10 = y10.bitwise_left_shift_(6).to(torch.uint16)
+        uv10 = torch.stack(
+            [u10.bitwise_left_shift_(6).to(torch.uint16), v10.bitwise_left_shift_(6).to(torch.uint16)],
+            dim=-1,
+        )
+        packed = torch.cat([y10.reshape(n, -1), uv10.reshape(n, -1)], dim=1)
+        return packed.cpu().contiguous().numpy().astype("<u2", copy=False)
+    if pix_fmt == "yuv420p10le":
+        packed = torch.cat(
+            [y10.to(torch.uint16).reshape(n, -1), u10.to(torch.uint16).reshape(n, -1), v10.to(torch.uint16).reshape(n, -1)],
+            dim=1,
+        )
+        return packed.cpu().contiguous().numpy().astype("<u2", copy=False)
+    raise ValueError(f"Unsupported YUV pixel format: {pix_fmt!r}")
+
+
+def bt709_output_vf_args() -> list[str]:
+    """Build RGB->YUV BT.709 TV-range filter and stream color tags."""
+    return [
+        "-vf",
+        "scale=out_color_matrix=bt709",
+        *bt709_color_tags(),
     ]
 
 

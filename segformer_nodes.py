@@ -12,6 +12,7 @@ import folder_paths
 from comfy_api.latest import io
 
 try:
+    from ._ffmpeg import trim_malloc
     from ._mask_cache import (
         build_cache_key,
         cache_path,
@@ -26,6 +27,7 @@ try:
         video_identity,
     )
 except ImportError:
+    from _ffmpeg import trim_malloc
     from _mask_cache import (
         build_cache_key,
         cache_path,
@@ -225,12 +227,17 @@ def _load_segformer_model(model_name: str):
 
     from transformers import SegformerForSemanticSegmentation
 
+    load_dtype = torch.float16 if comfy.model_management.get_torch_device().type == "cuda" else torch.float32
     local_dir = _model_local_dir(model_name)
     if os.path.isdir(local_dir) and os.path.isfile(os.path.join(local_dir, "config.json")):
-        model = SegformerForSemanticSegmentation.from_pretrained(local_dir)
+        model = SegformerForSemanticSegmentation.from_pretrained(
+            local_dir, torch_dtype=load_dtype, low_cpu_mem_usage=True
+        )
     else:
         os.makedirs(local_dir, exist_ok=True)
-        model = SegformerForSemanticSegmentation.from_pretrained(model_name)
+        model = SegformerForSemanticSegmentation.from_pretrained(
+            model_name, torch_dtype=load_dtype, low_cpu_mem_usage=True
+        )
         model.save_pretrained(local_dir)
 
     model.eval()
@@ -249,6 +256,7 @@ def run_segformer_masks(
     active_frames: int = 0,
     device: torch.device | None = None,
     output_native_res: bool = False,
+    offload_to_cpu: bool = True,
 ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
     """Run batched SegFormer inference and return [B, H, W] float32 mask (or (mask, protect_mask))."""
     b, h, w = int(image.shape[0]), int(image.shape[1]), int(image.shape[2])
@@ -296,7 +304,7 @@ def run_segformer_masks(
                 logits = model(pixel_values=chunk).logits
                 del chunk
                 if (int(logits.shape[2]), int(logits.shape[3])) != (out_h, out_w):
-                    logits = F.interpolate(logits.float(), size=(out_h, out_w), mode="bilinear", align_corners=False)
+                    logits = F.interpolate(logits, size=(out_h, out_w), mode="bilinear", align_corners=False)
                 preds = logits.argmax(dim=1)
                 del logits
                 if class_ids:
@@ -305,8 +313,9 @@ def run_segformer_masks(
                     prot[start:end] = prot_lut[preds].float().to(idev)
                 pbar.update(end - start)
     finally:
-        # Keep cached weights in run_dtype on CPU (~2x less RAM vs fp32).
-        model.to(device="cpu")
+        if offload_to_cpu:
+            # Keep cached weights in run_dtype on CPU (~2x less RAM vs fp32).
+            model.to(device="cpu")
         if run_device.type == "cuda":
             comfy.model_management.soft_empty_cache()
 
@@ -527,6 +536,7 @@ class SegFormerClothesFast(io.ComfyNode):
                 batch_size=batch_size,
                 active_frames=active_frames,
                 output_native_res=infer_native,
+                offload_to_cpu=keep_model_cached,
             )
             if protect_class_ids:
                 masks, protect_mask = res
@@ -540,6 +550,7 @@ class SegFormerClothesFast(io.ComfyNode):
                 del seg_model
                 import gc
                 gc.collect()
+                trim_malloc()
                 if torch.cuda.is_available():
                     torch.cuda.empty_cache()
 

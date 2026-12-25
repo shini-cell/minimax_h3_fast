@@ -10,6 +10,7 @@ Follows minimax_h3_fast RAM optimizations without forking ComfyUI core:
 from __future__ import annotations
 
 import contextlib
+import math
 import os
 import subprocess
 import tempfile
@@ -29,7 +30,7 @@ from comfy_api.latest import io
 from comfy.ldm.sam3 import tracker as sam3_tracker
 
 try:
-    from ._ffmpeg import build_decode_video_cmd, check_interrupted, probe_video, read_exact_into
+    from ._ffmpeg import build_decode_video_cmd, check_interrupted, probe_video, read_exact_into, trim_malloc
     from ._mask_cache import (
         build_cache_key,
         cache_path,
@@ -42,7 +43,7 @@ try:
         video_identity,
     )
 except ImportError:
-    from _ffmpeg import build_decode_video_cmd, check_interrupted, probe_video, read_exact_into
+    from _ffmpeg import build_decode_video_cmd, check_interrupted, probe_video, read_exact_into, trim_malloc
     from _mask_cache import (
         build_cache_key,
         cache_path,
@@ -151,20 +152,46 @@ def _capped_dims(w: int, h: int, max_dim: int = _MAX_DECODE_DIM) -> tuple[int, i
     return nw, nh
 
 
-def _load_video_u8(
+def _estimate_u8_frames(
+    probe: dict[str, Any],
+    target_fps: float,
+    skip_first_frames: int,
+    frame_load_cap: int,
+) -> int:
+    out_fps = float(target_fps) if target_fps and target_fps > 0 else float(probe.get("fps") or 24.0)
+    dur = float(probe.get("duration") or 0.0)
+    if dur > 0.0:
+        est_total = int(math.ceil(dur * out_fps))
+    elif probe.get("nb_frames"):
+        src_fps = float(probe.get("fps") or out_fps)
+        est_total = int(math.ceil(float(probe["nb_frames"]) * out_fps / max(src_fps, 1e-6)))
+    else:
+        est_total = frame_load_cap if frame_load_cap > 0 else 1
+    est = max(1, est_total - max(0, int(skip_first_frames)))
+    if frame_load_cap > 0:
+        est = min(est, int(frame_load_cap))
+    return max(1, est)
+
+
+def _load_video_u8_counted(
     path: str,
     target_fps: float = 0.0,
     skip_first_frames: int = 0,
     frame_load_cap: int = 0,
     max_dim: int = _MAX_DECODE_DIM,
-) -> np.ndarray:
-    """Decode uint8 RGB frames via LoadVideoFast's exact ffmpeg filterchain (fps -> trim -> frames:v)."""
+    frame_stride: int = 1,
+) -> tuple[np.ndarray, int]:
+    """Decode uint8 RGB frames into a pre-allocated buffer (zero np.stack 2x spike), dropping strided frames in-flight."""
     if not os.path.exists(path):
         raise FileNotFoundError(f"Could not open video: {path}")
     probe = probe_video(path)
     w, h = _capped_dims(int(probe["width"]), int(probe["height"]), max_dim=max_dim)
     if w <= 0 or h <= 0:
         raise ValueError(f"Invalid video dimensions ({w}x{h}) for {path}")
+    stride = max(1, int(frame_stride))
+    est_total = _estimate_u8_frames(probe, target_fps, skip_first_frames, frame_load_cap)
+    est_kept = max(1, (est_total + stride - 1) // stride)
+
     cmd = build_decode_video_cmd(
         path,
         w,
@@ -175,22 +202,42 @@ def _load_video_u8(
         pix_fmt="rgb24",
     )
     frame_bytes = h * w * 3
-    raw_buf = bytearray(frame_bytes)
-    mv = memoryview(raw_buf)
-    frame_view = np.frombuffer(raw_buf, dtype=np.uint8).reshape(h, w, 3)
-    frames_list: list[np.ndarray] = []
+    buf = np.empty((est_kept, h, w, 3), dtype=np.uint8)
+    scratch = bytearray(frame_bytes)
+    scratch_mv = memoryview(scratch)
+    scratch_view = np.frombuffer(scratch, dtype=np.uint8).reshape(h, w, 3)
+    overflow: list[np.ndarray] = []
+    kept = 0
+    total = 0
     stderr_file = tempfile.TemporaryFile()
     proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=stderr_file)
     try:
         assert proc.stdout is not None
         while True:
             check_interrupted()
-            got = read_exact_into(proc.stdout, mv)
-            if got == 0:
-                break
-            if got != frame_bytes:
-                raise RuntimeError(f"ffmpeg emitted truncated frame ({got} != {frame_bytes} bytes)")
-            frames_list.append(frame_view.copy())
+            if (total % stride) == 0:
+                if kept < est_kept:
+                    dst_mv = memoryview(buf[kept]).cast("B")
+                    try:
+                        got = read_exact_into(proc.stdout, dst_mv)
+                    finally:
+                        dst_mv.release()
+                else:
+                    got = read_exact_into(proc.stdout, scratch_mv)
+                    if got == frame_bytes:
+                        overflow.append(scratch_view.copy())
+                if got == 0:
+                    break
+                if got != frame_bytes:
+                    raise RuntimeError(f"ffmpeg emitted truncated frame ({got} != {frame_bytes} bytes)")
+                kept += 1
+            else:
+                got = read_exact_into(proc.stdout, scratch_mv)
+                if got == 0:
+                    break
+                if got != frame_bytes:
+                    raise RuntimeError(f"ffmpeg emitted truncated frame ({got} != {frame_bytes} bytes)")
+            total += 1
         proc.stdout.close()
         rc = proc.wait()
         if rc != 0:
@@ -205,11 +252,45 @@ def _load_video_u8(
         proc.wait()
         raise
     finally:
-        mv.release()
+        scratch_mv.release()
         stderr_file.close()
-    if not frames_list:
+    if total == 0 or kept == 0:
         raise ValueError(f"No frames decoded from video: {path}")
-    return np.stack(frames_list, axis=0)
+    if overflow:
+        out = np.empty((kept, h, w, 3), dtype=np.uint8)
+        out[:est_kept] = buf
+        for i, ov in enumerate(overflow):
+            out[est_kept + i] = ov
+        return out, total
+    if kept < est_kept:
+        # Copy only when significantly over-estimated to release excess pages.
+        if (est_kept - kept) > max(4, est_kept // 10):
+            return buf[:kept].copy(), total
+        return buf[:kept], total
+    return buf, total
+
+
+def _default_load_video_u8(
+    path: str,
+    target_fps: float = 0.0,
+    skip_first_frames: int = 0,
+    frame_load_cap: int = 0,
+    max_dim: int = _MAX_DECODE_DIM,
+    frame_stride: int = 1,
+) -> np.ndarray:
+    """Decode uint8 RGB frames via LoadVideoFast's exact ffmpeg filterchain (fps -> trim -> frames:v)."""
+    frames, _ = _load_video_u8_counted(
+        path,
+        target_fps=target_fps,
+        skip_first_frames=skip_first_frames,
+        frame_load_cap=frame_load_cap,
+        max_dim=max_dim,
+        frame_stride=frame_stride,
+    )
+    return frames
+
+
+_load_video_u8 = _default_load_video_u8
 
 
 def _unpack_packed_to_mask_chunked(
@@ -497,18 +578,31 @@ class ForegroundGateFast(io.ComfyNode):
                                 ui=make_cache_ui("hit", (time.perf_counter() - t0) * 1000.0, file_size_safe(cpath)),
                             )
 
+        frames_are_strided = False
         if use_path:
-            frames_u8 = _load_video_u8(
-                src_path,
-                target_fps=float(target_fps),
-                skip_first_frames=int(skip_first_frames),
-                frame_load_cap=int(frame_load_cap),
-            )
+            if stride > 1 and _load_video_u8 is _default_load_video_u8:
+                frames_u8, n = _load_video_u8_counted(
+                    src_path,
+                    target_fps=float(target_fps),
+                    skip_first_frames=int(skip_first_frames),
+                    frame_load_cap=int(frame_load_cap),
+                    frame_stride=stride,
+                )
+                frames_are_strided = True
+            else:
+                frames_u8 = _load_video_u8(
+                    src_path,
+                    target_fps=float(target_fps),
+                    skip_first_frames=int(skip_first_frames),
+                    frame_load_cap=int(frame_load_cap),
+                )
+                n = int(frames_u8.shape[0])
         else:
             # Slice to required frames before uint8 conversion so tail-pad frames are never tracked
             frames_u8 = (src_img[..., :3].detach().cpu().clamp(0.0, 1.0).numpy() * 255.0).round().astype(np.uint8)
+            n = int(frames_u8.shape[0])
 
-        n, h, w = int(frames_u8.shape[0]), int(frames_u8.shape[1]), int(frames_u8.shape[2])
+        h, w = int(frames_u8.shape[1]), int(frames_u8.shape[2])
 
         # 1) YOLO11l on f0 only
         ypath = _resolve_yolo_path(yolo_model)
@@ -516,6 +610,9 @@ class ForegroundGateFast(io.ComfyNode):
         f0_mask = _yolo_f0_person_mask(ym, frames_u8[0], imgsz=int(yolo_imgsz), conf=float(yolo_conf))
         if not keep_model_cached:
             del ym
+            import gc
+            gc.collect()
+            trim_malloc()
             if torch.cuda.is_available():
                 torch.cuda.empty_cache()
 
@@ -536,7 +633,7 @@ class ForegroundGateFast(io.ComfyNode):
         init_t = torch.from_numpy(f0_mask.astype(np.float32)).unsqueeze(0).unsqueeze(1).to(device=device, dtype=dtype)
         fwd_indices = np.arange(0, n, stride, dtype=np.int64)
         n_fwd = len(fwd_indices)
-        view_fwd = _Uint8CHWView(frames_u8, indices=fwd_indices if stride > 1 else None)
+        view_fwd = _Uint8CHWView(frames_u8, indices=None if (frames_are_strided or stride == 1) else fwd_indices)
         rev_len_est = min(max(1, int(backward_fix_frames) // stride), n_fwd) if backward_fix_frames > 0 else 0
         pbar = comfy.utils.ProgressBar(n_fwd + (rev_len_est if rev_len_est > 1 else 0))
 
@@ -561,7 +658,11 @@ class ForegroundGateFast(io.ComfyNode):
                 seed_idx = rev_len - 1
                 seed_bin = unpack_masks(packed[seed_idx : seed_idx + 1, 0]).unsqueeze(1).float()
                 seed_mask = F.interpolate(seed_bin, size=(h, w), mode="nearest").to(device=device, dtype=dtype)
-                rev_indices = fwd_indices[:rev_len][::-1].copy()
+                rev_indices = (
+                    np.arange(rev_len - 1, -1, -1, dtype=np.int64)
+                    if frames_are_strided
+                    else fwd_indices[:rev_len][::-1].copy()
+                )
                 view_rev = _Uint8CHWView(frames_u8, indices=rev_indices)
                 tr_rev = sam3_model.forward_video(
                     images=view_rev,

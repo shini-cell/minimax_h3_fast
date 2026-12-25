@@ -12,9 +12,11 @@ import cv2
 import folder_paths
 import numpy as np
 import torch
+import torch.nn.functional as F
 from comfy_api.latest import io
 
 try:
+    from ._ffmpeg import trim_malloc
     from ._mask_cache import (
         build_cache_key,
         cache_path,
@@ -29,6 +31,7 @@ try:
         video_identity,
     )
 except ImportError:
+    from _ffmpeg import trim_malloc
     from _mask_cache import (
         build_cache_key,
         cache_path,
@@ -200,6 +203,7 @@ def run_rfdetr_accessory_masks(
     active_frames: int = 0,
     device: torch.device | None = None,
     output_native_res: bool = False,
+    offload_to_cpu: bool = True,
 ) -> torch.Tensor:
     """Run batched RF-DETR-Seg inference and return [B, out_h, out_w] float32 accessory protection mask."""
     b, h, w = int(image.shape[0]), int(image.shape[1]), int(image.shape[2])
@@ -215,6 +219,7 @@ def run_rfdetr_accessory_masks(
     glove_raw: list[np.ndarray | None] = [None] * eff_b
     glove_flags = [False] * eff_b
     always_np = np.zeros((eff_b, out_h, out_w), dtype=bool)
+    pre_resize = output_native_res and (h, w) != (out_h, out_w)
 
     pbar = comfy.utils.ProgressBar(eff_b)
     _set_predictor_device(predictor, run_device)
@@ -223,12 +228,24 @@ def run_rfdetr_accessory_masks(
             for start in range(0, eff_b, bs):
                 comfy.model_management.throw_exception_if_processing_interrupted()
                 end = min(start + bs, eff_b)
-                chunk_u8 = (
-                    (image[start:end, :, :, :3].detach().cpu().float().clamp_(0.0, 1.0) * 255.0)
-                    .round()
-                    .to(torch.uint8)
-                    .numpy()
-                )
+                if pre_resize:
+                    chunk = image[start:end, :, :, :3].to(device=run_device, dtype=torch.float32).movedim(-1, 1)
+                    chunk = F.interpolate(chunk, size=(out_h, out_w), mode="bilinear", align_corners=False)
+                    chunk_u8 = (
+                        chunk.clamp_(0.0, 1.0).mul_(255.0).round_().to(torch.uint8).movedim(1, -1).cpu().contiguous().numpy()
+                    )
+                else:
+                    chunk_u8 = (
+                        image[start:end, :, :, :3]
+                        .to(device=run_device, dtype=torch.float32)
+                        .clamp_(0.0, 1.0)
+                        .mul_(255.0)
+                        .round_()
+                        .to(torch.uint8)
+                        .cpu()
+                        .contiguous()
+                        .numpy()
+                    )
                 frames = [chunk_u8[k] for k in range(chunk_u8.shape[0])]
                 batch_out = predictor.predict(frames, threshold=float(threshold), include_source_image=False)
                 if not isinstance(batch_out, list):
@@ -258,7 +275,8 @@ def run_rfdetr_accessory_masks(
                         glove_flags[fidx] = True
                 pbar.update(end - start)
     finally:
-        _set_predictor_device(predictor, "cpu")
+        if offload_to_cpu:
+            _set_predictor_device(predictor, "cpu")
         if run_device.type == "cuda":
             comfy.model_management.soft_empty_cache()
 
@@ -484,6 +502,7 @@ class RFDetrAccessoryFast(io.ComfyNode):
                 active_frames=active_frames,
                 device=run_device,
                 output_native_res=infer_native,
+                offload_to_cpu=keep_model_cached,
             )
         finally:
             if not keep_model_cached:
@@ -491,6 +510,7 @@ class RFDetrAccessoryFast(io.ComfyNode):
                 del predictor
                 import gc
                 gc.collect()
+                trim_malloc()
                 if torch.cuda.is_available():
                     torch.cuda.empty_cache()
 
