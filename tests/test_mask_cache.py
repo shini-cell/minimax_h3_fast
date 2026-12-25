@@ -10,11 +10,18 @@ import pytest
 import torch
 
 from _mask_cache import (
+    CACHED_MASK_NODES,
     CACHE_MAGIC,
     build_cache_key,
     cache_path,
+    clear_cache,
+    get_cache_epoch,
+    get_cache_stats,
     load_packed_masks,
+    make_cache_ui,
     prune_cache_dir,
+    register_clear_hook,
+    register_mask_cache_routes,
     save_packed_masks,
     video_identity,
 )
@@ -129,3 +136,150 @@ def test_prune_cache_dir_lru(tmp_path):
     assert freed == 100
     assert not (d / "0.pmk").exists()
     assert (d / "1.pmk").exists() and (d / "2.pmk").exists()
+
+
+def test_stats_and_clear_single_and_all(tmp_path):
+    p_sap = cache_path("Sapiens2SegFast", "1" * 64, base_dir=str(tmp_path))
+    p_rfd = cache_path("RFDetrAccessoryFast", "2" * 64, base_dir=str(tmp_path))
+    save_packed_masks(p_sap, {"m": torch.zeros(2, 8, 8)})
+    save_packed_masks(p_rfd, {"m": torch.ones(2, 8, 8)})
+    stray = tmp_path / "Sapiens2SegFast" / "keep.txt"
+    stray.write_text("keep")
+
+    st = get_cache_stats(base_dir=str(tmp_path))
+    assert st["total_files"] == 2
+    assert st["nodes"]["Sapiens2SegFast"]["files"] == 1
+    assert st["nodes"]["RFDetrAccessoryFast"]["files"] == 1
+    assert st["total_bytes"] == os.path.getsize(p_sap) + os.path.getsize(p_rfd)
+
+    ep_sap0 = get_cache_epoch("Sapiens2SegFast")
+    ep_rfd0 = get_cache_epoch("RFDetrAccessoryFast")
+
+    res1 = clear_cache("Sapiens2SegFast", base_dir=str(tmp_path))
+    assert res1["scope"] == "Sapiens2SegFast"
+    assert res1["cleared_files"] == 1
+    assert not os.path.exists(p_sap)
+    assert stray.exists()
+    assert os.path.exists(p_rfd)
+    assert get_cache_epoch("Sapiens2SegFast") == ep_sap0 + 1
+    assert get_cache_epoch("RFDetrAccessoryFast") == ep_rfd0
+
+    res2 = clear_cache(None, base_dir=str(tmp_path))
+    assert res2["scope"] == "all"
+    assert res2["cleared_files"] == 1
+    assert not os.path.exists(p_rfd)
+    assert get_cache_epoch("RFDetrAccessoryFast") == ep_rfd0 + 1
+    assert get_cache_stats(base_dir=str(tmp_path))["total_files"] == 0
+
+
+def test_stats_and_clear_reject_invalid_node_and_missing_dir(tmp_path):
+    missing = str(tmp_path / "does_not_exist")
+    assert get_cache_stats(base_dir=missing)["total_files"] == 0
+    assert clear_cache(base_dir=missing)["cleared_files"] == 0
+
+    for bad in ("../escape", "UnknownNode"):
+        with pytest.raises(ValueError):
+            get_cache_stats(bad, base_dir=str(tmp_path))
+        with pytest.raises(ValueError):
+            clear_cache(bad, base_dir=str(tmp_path))
+
+
+def test_clear_cache_invokes_registered_hook(tmp_path):
+    calls: list[int] = []
+    hook = lambda: calls.append(1)
+    register_clear_hook("SAM3_DetectFast", hook)
+    clear_cache("RFDetrAccessoryFast", base_dir=str(tmp_path))
+    assert len(calls) == 0
+    clear_cache("SAM3_DetectFast", base_dir=str(tmp_path))
+    assert len(calls) == 1
+    clear_cache(None, base_dir=str(tmp_path))
+    assert len(calls) == 2
+
+
+def test_make_cache_ui_and_routes_guard():
+    assert set(CACHED_MASK_NODES) == {
+        "SAM3_DetectFast",
+        "ForegroundGateFast",
+        "Sapiens2SegFast",
+        "RFDetrAccessoryFast",
+        "SegFormerClothesFast",
+    }
+    assert make_cache_ui("hit", 12.345, 4096) == {
+        "minimax_cache": [{"status": "hit", "elapsed_ms": 12.3, "bytes": 4096}]
+    }
+    assert register_mask_cache_routes() is False
+
+
+def test_five_nodes_schema_and_fingerprint_epoch(tmp_path):
+    import foreground_gate_nodes
+    import rfdetr_nodes
+    import sapiens2_nodes
+    import segformer_nodes
+
+    for node_id, cls in [
+        ("ForegroundGateFast", foreground_gate_nodes.ForegroundGateFast),
+        ("Sapiens2SegFast", sapiens2_nodes.Sapiens2SegFast),
+        ("RFDetrAccessoryFast", rfdetr_nodes.RFDetrAccessoryFast),
+        ("SegFormerClothesFast", segformer_nodes.SegFormerClothesFast),
+    ]:
+        schema = cls.define_schema()
+        assert schema.has_intermediate_output is True
+        ep0 = cls.fingerprint_inputs()
+        assert isinstance(ep0, int)
+        clear_cache(node_id, base_dir=str(tmp_path))
+        assert cls.fingerprint_inputs() == ep0 + 1
+
+
+def test_sam3_schema_epoch_and_ram_cache_clear_hook(tmp_path):
+    import importlib
+    import sys
+
+    if "minimax_h3_fast" not in sys.modules:
+        pytest.skip("minimax_h3_fast package not loaded")
+    pkg = importlib.import_module("minimax_h3_fast")
+    pkg_cache = importlib.import_module("minimax_h3_fast._mask_cache")
+
+    cls = pkg.SAM3_DetectFast
+    assert cls.define_schema().has_intermediate_output is True
+    ep0 = cls.fingerprint_inputs()
+    pkg._SAM3_MASK_CACHE = (("dummy",), torch.zeros((1, 2, 2), dtype=torch.bool))
+    pkg_cache.clear_cache("SAM3_DetectFast", base_dir=str(tmp_path))
+    assert cls.fingerprint_inputs() == ep0 + 1
+    assert pkg._SAM3_MASK_CACHE is None
+
+
+def test_segformer_node_emits_cache_ui_miss_hit_off(tmp_path, monkeypatch):
+    import segformer_nodes
+
+    monkeypatch.setattr(segformer_nodes, "get_cache_root", lambda base_dir=None: str(tmp_path))
+    monkeypatch.setattr(segformer_nodes, "cache_path", lambda n, k: cache_path(n, k, base_dir=str(tmp_path)))
+    monkeypatch.setattr(segformer_nodes, "_load_segformer_model", lambda model: object())
+
+    calls = {"n": 0}
+
+    def fake_run(seg_model, image, class_ids, **kwargs):
+        calls["n"] += 1
+        b = int(image.shape[0])
+        sz = int(kwargs.get("infer_size", 640))
+        m = torch.ones((b, sz, sz), dtype=torch.float32)
+        if kwargs.get("protect_class_ids"):
+            return m, torch.zeros((b, sz, sz), dtype=torch.float32)
+        return m
+
+    monkeypatch.setattr(segformer_nodes, "run_segformer_masks", fake_run)
+    img = torch.zeros((2, 16, 16, 3), dtype=torch.float32)
+
+    out_miss = segformer_nodes.SegFormerClothesFast.execute(image=img, infer_size="512", disk_cache=True)
+    assert calls["n"] == 1
+    assert out_miss.ui["minimax_cache"][0]["status"] == "miss"
+    assert out_miss.ui["minimax_cache"][0]["bytes"] > 0
+
+    out_hit = segformer_nodes.SegFormerClothesFast.execute(image=img, infer_size="512", disk_cache=True)
+    assert calls["n"] == 1
+    assert out_hit.ui["minimax_cache"][0]["status"] == "hit"
+    assert out_hit.ui["minimax_cache"][0]["bytes"] > 0
+
+    out_off = segformer_nodes.SegFormerClothesFast.execute(image=img, infer_size="512", disk_cache=False)
+    assert calls["n"] == 2
+    assert out_off.ui["minimax_cache"][0]["status"] == "off"
+    assert out_off.ui["minimax_cache"][0]["bytes"] == 0

@@ -3,6 +3,7 @@
 from typing_extensions import override
 
 import hashlib
+import time
 import torch
 import torch.nn.functional as F
 import comfy.model_management
@@ -15,7 +16,19 @@ from comfy_extras.nodes_sam3 import (
     _extract_text_prompts,
     _refine_mask,
 )
-from ._mask_cache import build_cache_key, cache_path, get_cache_root, load_packed_masks, save_packed_masks, video_identity
+from ._mask_cache import (
+    build_cache_key,
+    cache_path,
+    file_size_safe,
+    get_cache_epoch,
+    get_cache_root,
+    load_packed_masks,
+    make_cache_ui,
+    register_clear_hook,
+    register_mask_cache_routes,
+    save_packed_masks,
+    video_identity,
+)
 from .foreground_gate_nodes import _sam3_model_signature
 
 
@@ -37,6 +50,14 @@ def _hash_cond_list(cond_list) -> bytes:
 _SAM3_MASK_CACHE: tuple[tuple, torch.Tensor] | None = None
 
 
+def _clear_sam3_ram_cache() -> None:
+    global _SAM3_MASK_CACHE
+    _SAM3_MASK_CACHE = None
+
+
+register_clear_hook("SAM3_DetectFast", _clear_sam3_ram_cache)
+
+
 class SAM3_DetectFast(io.ComfyNode):
     """Optimized native SAM 3.1 text detector."""
 
@@ -46,6 +67,7 @@ class SAM3_DetectFast(io.ComfyNode):
             node_id="SAM3_DetectFast",
             display_name="SAM3 Detect (Fast)",
             category="image/detection",
+            has_intermediate_output=True,
             search_aliases=["sam3", "sam3 fast", "detect", "segment"],
             inputs=[
                 io.Model.Input("model", display_name="model", tooltip="Loaded SAM 3.1 model."),
@@ -167,6 +189,10 @@ class SAM3_DetectFast(io.ComfyNode):
         )
 
     @classmethod
+    def fingerprint_inputs(cls, **kwargs):
+        return get_cache_epoch("SAM3_DetectFast")
+
+    @classmethod
     def execute(
         cls,
         model,
@@ -187,17 +213,18 @@ class SAM3_DetectFast(io.ComfyNode):
         frame_load_cap=0,
     ) -> io.NodeOutput:
         global _SAM3_MASK_CACHE
+        t0 = time.perf_counter()
         B, H, W, _ = image.shape
         idev = comfy.model_management.intermediate_device()
         sz = int(detect_size)
         eff_b = B if not active_frames or active_frames <= 0 else min(active_frames, B)
         out = torch.zeros((B, H, W), dtype=torch.float32, device=idev)
         if eff_b == 0:
-            return io.NodeOutput(out)
+            return io.NodeOutput(out, ui=make_cache_ui("off", (time.perf_counter() - t0) * 1000.0))
 
         cond_list_cpu = _extract_text_prompts(conditioning, torch.device("cpu"), torch.float32) if conditioning else []
         if not cond_list_cpu:
-            return io.NodeOutput(out)
+            return io.NodeOutput(out, ui=make_cache_ui("off", (time.perf_counter() - t0) * 1000.0))
 
         sam3_model = model.model.diffusion_model
         cond_hash = _hash_cond_list(cond_list_cpu)
@@ -229,7 +256,7 @@ class SAM3_DetectFast(io.ComfyNode):
                         out[start:end] = (up > 0.5).to(dtype=torch.float32, device=idev)
                 if 0 < eff_b < B:
                     out[eff_b:] = out[eff_b - 1]
-                return io.NodeOutput(out)
+                return io.NodeOutput(out, ui=make_cache_ui("ram_hit", (time.perf_counter() - t0) * 1000.0))
 
         cpath: str | None = None
         if disk_cache:
@@ -262,7 +289,10 @@ class SAM3_DetectFast(io.ComfyNode):
                 if loaded is not None:
                     got, _ = loaded
                     if "masks" in got:
-                        return io.NodeOutput((got["masks"] > 0.5).to(dtype=torch.float32, device=idev))
+                        return io.NodeOutput(
+                            (got["masks"] > 0.5).to(dtype=torch.float32, device=idev),
+                            ui=make_cache_ui("hit", (time.perf_counter() - t0) * 1000.0, file_size_safe(cpath)),
+                        )
 
         comfy.model_management.load_model_gpu(model)
         device = comfy.model_management.get_torch_device()
@@ -454,7 +484,11 @@ class SAM3_DetectFast(io.ComfyNode):
         if 0 < eff_b < B:
             out[eff_b:] = out[eff_b - 1]
 
-        return io.NodeOutput(out)
+        status = "miss" if cpath is not None else "off"
+        return io.NodeOutput(
+            out,
+            ui=make_cache_ui(status, (time.perf_counter() - t0) * 1000.0, file_size_safe(cpath) if cpath else 0),
+        )
 
 
 from .minimax_fast_ref import MiniMaxH3ReferenceToVideoFast
@@ -468,6 +502,7 @@ from .stream_decode import MiniMaxH3StreamDecodeSave
 
 
 WEB_DIRECTORY = "./web"
+register_mask_cache_routes()
 
 class MiniMaxH3FastExtension(ComfyExtension):
     @override

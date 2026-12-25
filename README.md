@@ -68,6 +68,7 @@ Disk-to-disk `ffmpeg hstack` side-by-side comparison normalizing fps, resolution
 - Excluded from cache key (no rerun): `batch_size`, `output_native_res`, `keep_model_cached`, and `feather_px` on `ForegroundGateFast`.
 - `Sapiens2SegFast` `cc_touch_px` is evaluated directly at `infer_size` (independent of input resolution).
 - `ForegroundGateFast` caps `source_video_path` decode to `max_dim=1008` (aspect-preserving, even dims; matches SAM 3.1's `1008×1008` tracker size and cuts 4K decode RAM ~14.5×).
+- **UI cache visibility & clear (`v3.1.0`, `web/js/mask_cache_ui.js`):** Each cached mask node shows a compact bottom-right canvas pill after execution (`cache hit • 14ms`, `ram hit`, `ran 2.4s • cached`, or `cache off`) and adds right-click **Clear mask cache (this node)**, **Clear all mask caches** (bumping per-node `fingerprint_inputs` epochs + clearing `SAM3_DetectFast` RAM cache so the next Queue actually reruns), and **Mask cache info...** (on-demand `/minimax_h3_fast/mask_cache/stats` toast).
 
 ## Node Progress Bars
 

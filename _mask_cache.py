@@ -7,6 +7,8 @@ import json
 import os
 import struct
 import tempfile
+import threading
+from collections.abc import Callable
 from typing import Any
 
 import numpy as np
@@ -267,3 +269,178 @@ def prune_cache_dir(base_dir: str, max_bytes: int = DEFAULT_MAX_CACHE_BYTES) -> 
         except OSError:
             continue
     return freed
+
+
+CACHED_MASK_NODES: tuple[str, ...] = (
+    "SAM3_DetectFast",
+    "ForegroundGateFast",
+    "Sapiens2SegFast",
+    "RFDetrAccessoryFast",
+    "SegFormerClothesFast",
+)
+
+_CACHE_STATE_LOCK = threading.Lock()
+_CACHE_EPOCHS: dict[str, int] = {name: 0 for name in CACHED_MASK_NODES}
+_CLEAR_HOOKS: dict[str, list[Callable[[], None]]] = {}
+_ROUTES_REGISTERED: bool = False
+
+
+def _normalize_node_name(node_name: str | None) -> str | None:
+    if node_name is None:
+        return None
+    name = str(node_name).strip()
+    if not name:
+        return None
+    if name not in CACHED_MASK_NODES:
+        raise ValueError(f"Unknown cached mask node: {node_name!r}")
+    return name
+
+
+def register_clear_hook(node_name: str, fn: Callable[[], None]) -> None:
+    name = _normalize_node_name(node_name)
+    assert name is not None
+    with _CACHE_STATE_LOCK:
+        hooks = _CLEAR_HOOKS.setdefault(name, [])
+        if fn not in hooks:
+            hooks.append(fn)
+
+
+def get_cache_epoch(node_name: str) -> int:
+    name = _normalize_node_name(node_name)
+    assert name is not None
+    with _CACHE_STATE_LOCK:
+        return int(_CACHE_EPOCHS.get(name, 0))
+
+
+def file_size_safe(path: str | None) -> int:
+    if not path:
+        return 0
+    try:
+        return int(os.path.getsize(path))
+    except OSError:
+        return 0
+
+
+def make_cache_ui(status: str, elapsed_ms: float, cache_bytes: int = 0) -> dict[str, list[dict[str, Any]]]:
+    return {
+        "minimax_cache": [
+            {
+                "status": str(status),
+                "elapsed_ms": round(max(0.0, float(elapsed_ms)), 1),
+                "bytes": max(0, int(cache_bytes)),
+            }
+        ]
+    }
+
+
+def get_cache_stats(node_name: str | None = None, base_dir: str | None = None) -> dict[str, Any]:
+    target = _normalize_node_name(node_name)
+    targets = (target,) if target is not None else CACHED_MASK_NODES
+    root = get_cache_root(base_dir)
+    nodes: dict[str, dict[str, int]] = {}
+    total_files = 0
+    total_bytes = 0
+    for name in targets:
+        d = os.path.join(root, name)
+        n_files = 0
+        n_bytes = 0
+        if os.path.isdir(d):
+            try:
+                with os.scandir(d) as it:
+                    for entry in it:
+                        if not entry.name.endswith(".pmk") or not entry.is_file():
+                            continue
+                        try:
+                            st = entry.stat()
+                        except OSError:
+                            continue
+                        n_files += 1
+                        n_bytes += int(st.st_size)
+            except OSError:
+                pass
+        nodes[name] = {"files": n_files, "bytes": n_bytes}
+        total_files += n_files
+        total_bytes += n_bytes
+    return {"total_files": total_files, "total_bytes": total_bytes, "nodes": nodes}
+
+
+def clear_cache(node_name: str | None = None, base_dir: str | None = None) -> dict[str, Any]:
+    target = _normalize_node_name(node_name)
+    targets = (target,) if target is not None else CACHED_MASK_NODES
+    root = get_cache_root(base_dir)
+    cleared_files = 0
+    freed_bytes = 0
+    for name in targets:
+        d = os.path.join(root, name)
+        if os.path.isdir(d):
+            try:
+                with os.scandir(d) as it:
+                    for entry in it:
+                        if not entry.name.endswith(".pmk") or not entry.is_file():
+                            continue
+                        try:
+                            size = int(entry.stat().st_size)
+                        except OSError:
+                            size = 0
+                        try:
+                            os.unlink(entry.path)
+                            cleared_files += 1
+                            freed_bytes += size
+                        except OSError:
+                            continue
+            except OSError:
+                pass
+        with _CACHE_STATE_LOCK:
+            _CACHE_EPOCHS[name] = int(_CACHE_EPOCHS.get(name, 0)) + 1
+            hooks = list(_CLEAR_HOOKS.get(name, ()))
+        for fn in hooks:
+            fn()
+    return {
+        "scope": target or "all",
+        "cleared_files": cleared_files,
+        "freed_bytes": freed_bytes,
+    }
+
+
+def register_mask_cache_routes() -> bool:
+    """Register ComfyUI PromptServer endpoints for mask cache stats and clearing."""
+    global _ROUTES_REGISTERED
+    if _ROUTES_REGISTERED:
+        return True
+    try:
+        from aiohttp import web
+        from server import PromptServer
+    except Exception:
+        return False
+
+    instance = getattr(PromptServer, "instance", None)
+    routes = getattr(instance, "routes", None)
+    if routes is None:
+        return False
+
+    @routes.get("/minimax_h3_fast/mask_cache/stats")
+    async def _minimax_mask_cache_stats(request):
+        node = request.query.get("node")
+        try:
+            data = get_cache_stats(node)
+        except ValueError as exc:
+            return web.json_response({"error": str(exc)}, status=400)
+        return web.json_response(data)
+
+    @routes.post("/minimax_h3_fast/mask_cache/clear")
+    async def _minimax_mask_cache_clear(request):
+        node = None
+        try:
+            body = await request.json()
+            if isinstance(body, dict):
+                node = body.get("node")
+        except Exception:
+            node = request.query.get("node")
+        try:
+            data = clear_cache(node)
+        except ValueError as exc:
+            return web.json_response({"error": str(exc)}, status=400)
+        return web.json_response(data)
+
+    _ROUTES_REGISTERED = True
+    return True

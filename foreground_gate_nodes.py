@@ -30,10 +30,30 @@ from comfy.ldm.sam3 import tracker as sam3_tracker
 
 try:
     from ._ffmpeg import build_decode_video_cmd, check_interrupted, probe_video, read_exact_into
-    from ._mask_cache import build_cache_key, cache_path, get_cache_root, load_packed_masks, save_packed_masks, video_identity
+    from ._mask_cache import (
+        build_cache_key,
+        cache_path,
+        file_size_safe,
+        get_cache_epoch,
+        get_cache_root,
+        load_packed_masks,
+        make_cache_ui,
+        save_packed_masks,
+        video_identity,
+    )
 except ImportError:
     from _ffmpeg import build_decode_video_cmd, check_interrupted, probe_video, read_exact_into
-    from _mask_cache import build_cache_key, cache_path, get_cache_root, load_packed_masks, save_packed_masks, video_identity
+    from _mask_cache import (
+        build_cache_key,
+        cache_path,
+        file_size_safe,
+        get_cache_epoch,
+        get_cache_root,
+        load_packed_masks,
+        make_cache_ui,
+        save_packed_masks,
+        video_identity,
+    )
 
 _YOLO_CACHE_LOCK = threading.Lock()
 _YOLO_CACHE: tuple[str, Any] | None = None
@@ -282,6 +302,7 @@ class ForegroundGateFast(io.ComfyNode):
             node_id="ForegroundGateFast",
             display_name="Foreground Gate (YOLO+SAM3.1 Fast)",
             category="mask/minimax",
+            has_intermediate_output=True,
             search_aliases=["foreground", "person gate", "sam3 track", "yolo11"],
             inputs=[
                 io.Model.Input("model", display_name="sam3_model", tooltip="Loaded SAM 3.1 model used to track the main person across frames."),
@@ -392,6 +413,10 @@ class ForegroundGateFast(io.ComfyNode):
         )
 
     @classmethod
+    def fingerprint_inputs(cls, **kwargs):
+        return get_cache_epoch("ForegroundGateFast")
+
+    @classmethod
     def execute(
         cls,
         model,
@@ -410,6 +435,7 @@ class ForegroundGateFast(io.ComfyNode):
         frame_load_cap: int = 0,
         disk_cache: bool = True,
     ) -> io.NodeOutput:
+        t0 = time.perf_counter()
         use_path = bool(source_video_path and str(source_video_path).strip())
         src_path = str(source_video_path).strip() if use_path else ""
         if not use_path and image is None:
@@ -458,11 +484,15 @@ class ForegroundGateFast(io.ComfyNode):
                             h_hit, w_hit = int(src_img.shape[1]), int(src_img.shape[2])
                         if meta.get("empty"):
                             idev = comfy.model_management.intermediate_device()
-                            return io.NodeOutput(torch.zeros((n_cached, h_hit, w_hit), dtype=torch.float32, device=idev))
+                            return io.NodeOutput(
+                                torch.zeros((n_cached, h_hit, w_hit), dtype=torch.float32, device=idev),
+                                ui=make_cache_ui("hit", (time.perf_counter() - t0) * 1000.0, file_size_safe(cpath)),
+                            )
                         if "packed" in got and "fwd_indices" in meta:
                             fwd_idx = np.asarray(meta["fwd_indices"], dtype=np.int64)
                             return io.NodeOutput(
-                                _materialize_packed_gate(got["packed"], fwd_idx, n_cached, h_hit, w_hit, int(feather_px))
+                                _materialize_packed_gate(got["packed"], fwd_idx, n_cached, h_hit, w_hit, int(feather_px)),
+                                ui=make_cache_ui("hit", (time.perf_counter() - t0) * 1000.0, file_size_safe(cpath)),
                             )
 
         if use_path:
@@ -490,7 +520,11 @@ class ForegroundGateFast(io.ComfyNode):
         if not f0_mask.any():
             if cpath is not None:
                 save_packed_masks(cpath, {}, meta={"empty": True, "n": n}, prune_base_dir=get_cache_root())
-            return io.NodeOutput(torch.zeros((n, h, w), dtype=torch.float32, device=comfy.model_management.intermediate_device()))
+            status = "miss" if cpath is not None else "off"
+            return io.NodeOutput(
+                torch.zeros((n, h, w), dtype=torch.float32, device=comfy.model_management.intermediate_device()),
+                ui=make_cache_ui(status, (time.perf_counter() - t0) * 1000.0, file_size_safe(cpath) if cpath else 0),
+            )
 
         # 2) Native SAM 3.1 forward + optional backward f0 fix (bit-packed splice)
         comfy.model_management.load_model_gpu(model)
@@ -557,4 +591,8 @@ class ForegroundGateFast(io.ComfyNode):
         out = _materialize_packed_gate(packed, fwd_indices, n, h, w, int(feather_px))
         if not keep_model_cached:
             comfy.model_management.soft_empty_cache()
-        return io.NodeOutput(out)
+        status = "miss" if cpath is not None else "off"
+        return io.NodeOutput(
+            out,
+            ui=make_cache_ui(status, (time.perf_counter() - t0) * 1000.0, file_size_safe(cpath) if cpath else 0),
+        )

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import time
 from typing import Literal
 
 import cv2
@@ -19,8 +20,11 @@ try:
     from ._mask_cache import (
         build_cache_key,
         cache_path,
+        file_size_safe,
+        get_cache_epoch,
         get_cache_root,
         load_packed_masks,
+        make_cache_ui,
         resize_mask_chunked,
         save_packed_masks,
         video_identity,
@@ -29,8 +33,11 @@ except ImportError:
     from _mask_cache import (
         build_cache_key,
         cache_path,
+        file_size_safe,
+        get_cache_epoch,
         get_cache_root,
         load_packed_masks,
+        make_cache_ui,
         resize_mask_chunked,
         save_packed_masks,
         video_identity,
@@ -533,6 +540,7 @@ class Sapiens2SegFast(io.ComfyNode):
             node_id="Sapiens2SegFast",
             display_name="Sapiens2 Body-Part Seg (Fast)",
             category="mask/minimax",
+            has_intermediate_output=True,
             search_aliases=["sapiens", "sapiens2", "body part", "clothes", "garment", "segment"],
             inputs=[
                 io.Image.Input("image", tooltip="Video frames to segment into clothing and body parts."),
@@ -675,6 +683,10 @@ class Sapiens2SegFast(io.ComfyNode):
         )
 
     @classmethod
+    def fingerprint_inputs(cls, **kwargs):
+        return get_cache_epoch("Sapiens2SegFast")
+
+    @classmethod
     def execute(
         cls,
         image: torch.Tensor,
@@ -694,6 +706,7 @@ class Sapiens2SegFast(io.ComfyNode):
         skip_first_frames: int = 0,
         frame_load_cap: int = 0,
     ) -> io.NodeOutput:
+        t0 = time.perf_counter()
         inc_set = set(DEFAULT_SAPIENS2_INCLUDE) if include_classes is None else set(include_classes)
         prot_set = set(DEFAULT_SAPIENS2_PROTECT) if protect_regions is None else set(protect_regions)
         class_ids = resolve_sapiens2_class_ids(**{k: (k in inc_set) for k in SAPIENS2_INCLUDE_OPTIONS})
@@ -703,7 +716,7 @@ class Sapiens2SegFast(io.ComfyNode):
         if not class_ids:
             oh, ow = (ih, iw) if output_native_res else (h, w)
             z = torch.zeros((b, oh, ow), dtype=torch.float32, device=comfy.model_management.intermediate_device())
-            return io.NodeOutput(z, z.clone(), z.clone())
+            return io.NodeOutput(z, z.clone(), z.clone(), ui=make_cache_ui("off", (time.perf_counter() - t0) * 1000.0))
 
         eff_b = b if not active_frames or active_frames <= 0 else min(int(active_frames), b)
         cpath: str | None = None
@@ -743,6 +756,7 @@ class Sapiens2SegFast(io.ComfyNode):
                             got["mask"].to(device=idev),
                             got["skin_mask"].to(device=idev),
                             got["apparel_moved_mask"].to(device=idev),
+                            ui=make_cache_ui("hit", (time.perf_counter() - t0) * 1000.0, file_size_safe(cpath)),
                         )
 
         global _MODEL_CACHE
@@ -789,4 +803,10 @@ class Sapiens2SegFast(io.ComfyNode):
                 masks = resize_mask_chunked(masks, (h, w))
                 skin_masks = resize_mask_chunked(skin_masks, (h, w))
                 moved_masks = resize_mask_chunked(moved_masks, (h, w))
-        return io.NodeOutput(masks, skin_masks, moved_masks)
+        status = "miss" if cpath is not None else "off"
+        return io.NodeOutput(
+            masks,
+            skin_masks,
+            moved_masks,
+            ui=make_cache_ui(status, (time.perf_counter() - t0) * 1000.0, file_size_safe(cpath) if cpath else 0),
+        )

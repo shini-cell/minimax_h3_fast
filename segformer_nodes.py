@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import time
 import torch
 import torch.nn.functional as F
 import comfy.model_management
@@ -14,8 +15,11 @@ try:
     from ._mask_cache import (
         build_cache_key,
         cache_path,
+        file_size_safe,
+        get_cache_epoch,
         get_cache_root,
         load_packed_masks,
+        make_cache_ui,
         resize_mask_chunked,
         save_packed_masks,
         video_identity,
@@ -24,8 +28,11 @@ except ImportError:
     from _mask_cache import (
         build_cache_key,
         cache_path,
+        file_size_safe,
+        get_cache_epoch,
         get_cache_root,
         load_packed_masks,
+        make_cache_ui,
         resize_mask_chunked,
         save_packed_masks,
         video_identity,
@@ -317,6 +324,7 @@ class SegFormerClothesFast(io.ComfyNode):
             node_id="SegFormerClothesFast",
             display_name="SegFormer Clothes (Fast)",
             category="mask/minimax",
+            has_intermediate_output=True,
             search_aliases=["segformer", "clothes", "garment", "fashion", "segment"],
             inputs=[
                 io.Image.Input("image", tooltip="Video frames to parse into clothing and body parts."),
@@ -436,6 +444,10 @@ class SegFormerClothesFast(io.ComfyNode):
         )
 
     @classmethod
+    def fingerprint_inputs(cls, **kwargs):
+        return get_cache_epoch("SegFormerClothesFast")
+
+    @classmethod
     def execute(
         cls,
         image: torch.Tensor,
@@ -453,6 +465,7 @@ class SegFormerClothesFast(io.ComfyNode):
         skip_first_frames: int = 0,
         frame_load_cap: int = 0,
     ) -> io.NodeOutput:
+        t0 = time.perf_counter()
         inc_set = set(DEFAULT_SEGFORMER_INCLUDE) if include_classes is None else set(include_classes)
         prot_set = set(DEFAULT_SEGFORMER_PROTECT) if protect_regions is None else set(protect_regions)
         class_ids = resolve_selected_class_ids(model, **{k: (k in inc_set) for k in SEGFORMER_INCLUDE_OPTIONS})
@@ -465,7 +478,7 @@ class SegFormerClothesFast(io.ComfyNode):
         idev = comfy.model_management.intermediate_device()
         if not class_ids and not protect_class_ids:
             zeros = torch.zeros((b, oh, ow), dtype=torch.float32, device=idev)
-            return io.NodeOutput(zeros, zeros.clone())
+            return io.NodeOutput(zeros, zeros.clone(), ui=make_cache_ui("off", (time.perf_counter() - t0) * 1000.0))
 
         eff_b = b if not active_frames or active_frames <= 0 else min(int(active_frames), b)
         cpath: str | None = None
@@ -504,7 +517,11 @@ class SegFormerClothesFast(io.ComfyNode):
                             if protect_class_ids
                             else torch.zeros((b, oh, ow), dtype=torch.float32, device=idev)
                         )
-                        return io.NodeOutput(m, pm)
+                        return io.NodeOutput(
+                            m,
+                            pm,
+                            ui=make_cache_ui("hit", (time.perf_counter() - t0) * 1000.0, file_size_safe(cpath)),
+                        )
 
         global _MODEL_CACHE
         seg_model = _load_segformer_model(model)
@@ -547,4 +564,9 @@ class SegFormerClothesFast(io.ComfyNode):
                     if protect_class_ids
                     else torch.zeros((b, h, w), dtype=torch.float32, device=idev)
                 )
-        return io.NodeOutput(masks, protect_mask)
+        status = "miss" if cpath is not None else "off"
+        return io.NodeOutput(
+            masks,
+            protect_mask,
+            ui=make_cache_ui(status, (time.perf_counter() - t0) * 1000.0, file_size_safe(cpath) if cpath else 0),
+        )
