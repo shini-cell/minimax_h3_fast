@@ -15,6 +15,8 @@ from comfy_extras.nodes_sam3 import (
     _extract_text_prompts,
     _refine_mask,
 )
+from ._mask_cache import build_cache_key, cache_path, get_cache_root, load_packed_masks, save_packed_masks, video_identity
+from .foreground_gate_nodes import _sam3_model_signature
 
 
 def _hash_cond_list(cond_list) -> bytes:
@@ -64,6 +66,21 @@ class SAM3_DetectFast(io.ComfyNode):
                              tooltip="Only run detection on the first N active frames; padded tail frames copy the last active mask (0 = all frames)"),
                 io.Boolean.Input("keep_mask_cached", display_name="keep_mask_cached", default=False, optional=True,
                                  tooltip="Keep SAM3 mask tensor cached in RAM across runs (False frees RAM before sampling)"),
+                io.Boolean.Input(
+                    "disk_cache",
+                    default=True,
+                    optional=True,
+                    tooltip="Cache native-res binary mask on disk (1-bit packed PMK1) to skip reruns on res/MaskPrep/prompt changes",
+                ),
+                io.String.Input(
+                    "source_video_path",
+                    force_input=True,
+                    optional=True,
+                    tooltip="Optional LoadVideoFast.video_path for resolution-independent disk cache key",
+                ),
+                io.Float.Input("target_fps", default=0.0, min=0.0, max=120.0, step=0.5, optional=True),
+                io.Int.Input("skip_first_frames", default=0, min=0, max=100000, optional=True),
+                io.Int.Input("frame_load_cap", default=0, min=0, max=100000, optional=True),
             ],
             outputs=[
                 io.Mask.Output("masks"),
@@ -84,6 +101,11 @@ class SAM3_DetectFast(io.ComfyNode):
         presence_gating=False,
         active_frames=0,
         keep_mask_cached=False,
+        disk_cache=True,
+        source_video_path=None,
+        target_fps=0.0,
+        skip_first_frames=0,
+        frame_load_cap=0,
     ) -> io.NodeOutput:
         global _SAM3_MASK_CACHE
         B, H, W, _ = image.shape
@@ -99,6 +121,7 @@ class SAM3_DetectFast(io.ComfyNode):
             return io.NodeOutput(out)
 
         sam3_model = model.model.diffusion_model
+        cond_hash = _hash_cond_list(cond_list_cpu)
         source_key = getattr(image, "_minimax_source_key", None)
         cache_key = None
         if source_key is not None and refine_iterations == 0:
@@ -111,7 +134,7 @@ class SAM3_DetectFast(io.ComfyNode):
                 bool(presence_gating),
                 id(sam3_model),
                 getattr(model, "patches_uuid", None),
-                _hash_cond_list(cond_list_cpu),
+                cond_hash,
             )
             cached = _SAM3_MASK_CACHE
             if cached is not None and cached[0] == cache_key:
@@ -128,6 +151,39 @@ class SAM3_DetectFast(io.ComfyNode):
                 if 0 < eff_b < B:
                     out[eff_b:] = out[eff_b - 1]
                 return io.NodeOutput(out)
+
+        cpath: str | None = None
+        if disk_cache:
+            vid_id = video_identity(
+                source_video_path,
+                image,
+                target_fps=target_fps,
+                skip_first_frames=skip_first_frames,
+                frame_load_cap=frame_load_cap,
+                active_frames=active_frames,
+            )
+            if vid_id is not None:
+                dkey = build_cache_key(
+                    "SAM3_DetectFast",
+                    {
+                        "vid": vid_id,
+                        "model": _sam3_model_signature(model),
+                        "patches_uuid": str(getattr(model, "patches_uuid", "") or ""),
+                        "cond": cond_hash.hex(),
+                        "detect_size": sz,
+                        "threshold": round(float(threshold), 6),
+                        "refine_iterations": int(refine_iterations),
+                        "frame_stride": int(frame_stride),
+                        "presence_gating": bool(presence_gating),
+                        "active_frames": int(active_frames),
+                    },
+                )
+                cpath = cache_path("SAM3_DetectFast", dkey)
+                loaded = load_packed_masks(cpath, out_size=(H, W), target_frames=B)
+                if loaded is not None:
+                    got, _ = loaded
+                    if "masks" in got:
+                        return io.NodeOutput((got["masks"] > 0.5).to(dtype=torch.float32, device=idev))
 
         comfy.model_management.load_model_gpu(model)
         device = comfy.model_management.get_torch_device()
@@ -294,7 +350,8 @@ class SAM3_DetectFast(io.ComfyNode):
                 if s1 - s0 > 1:
                     out[s0 + 1:s1] = torch.maximum(out[s0], out[s1])
 
-        if cache_key is not None and keep_mask_cached:
+        cached_buf = None
+        if (cache_key is not None and keep_mask_cached) or cpath is not None:
             active_masks = out[:eff_b].detach().cpu()
             if H > sz or W > sz:
                 cached_buf = torch.empty((eff_b, sz, sz), dtype=torch.bool)
@@ -306,6 +363,11 @@ class SAM3_DetectFast(io.ComfyNode):
                     cached_buf[start:end] = down > 0.5
             else:
                 cached_buf = (active_masks > 0.5).contiguous()
+
+        if cpath is not None and cached_buf is not None:
+            save_packed_masks(cpath, {"masks": cached_buf}, meta={"saved_n": eff_b}, prune_base_dir=get_cache_root())
+
+        if cache_key is not None and keep_mask_cached and cached_buf is not None:
             _SAM3_MASK_CACHE = (cache_key, cached_buf)
         elif not keep_mask_cached:
             _SAM3_MASK_CACHE = None
