@@ -50,35 +50,69 @@ function isPreviewWidget(w) {
     );
 }
 
+function isWidgetLinked(node, w) {
+    return Boolean(
+        node.inputs?.some(
+            (inp) => inp?.link != null && (inp.widget?.name === w.name || inp.name === w.name)
+        )
+    );
+}
+
+function isAdvancedWidget(w, advancedNames) {
+    return Boolean(w && w.name !== TOGGLE_WIDGET_NAME && (w.options?.advanced === true || advancedNames.has(w.name)));
+}
+
 function syncNodeSize(node) {
-    if (node.showAdvanced) {
-        node.expandToFitContent?.();
-    } else if (!PREVIEW_NODES.has(node.comfyClass || node.type)) {
-        const computed = node.computeSize?.();
-        if (computed) {
-            node.setSize([Math.max(node.size?.[0] ?? 0, computed[0]), computed[1]]);
+    node.arrange?.();
+    const computed = node.computeSize?.();
+    if (computed) {
+        const w = Math.max(node.size?.[0] ?? 0, computed[0]);
+        if (PREVIEW_NODES.has(node.comfyClass || node.type)) {
+            if (node.showAdvanced && computed[1] > (node.size?.[1] ?? 0)) {
+                node.setSize([w, computed[1]]);
+            }
+        } else {
+            node.setSize([w, computed[1]]);
         }
     }
+    node.arrange?.();
     node.setDirtyCanvas?.(true, true);
+}
+
+function applyHiddenState(node, advancedNames) {
+    if (!Array.isArray(node?.widgets)) return false;
+    const vueMode = Boolean(globalThis.LiteGraph?.vueNodesMode);
+    const show = Boolean(node.showAdvanced);
+    let changed = false;
+
+    for (const w of node.widgets) {
+        if (!isAdvancedWidget(w, advancedNames)) continue;
+        // Getter `w.advanced` is true when vueNode/panel is 'advanced' even if canvas is still 'shown'
+        if (w.visibility?.surfaces?.canvas !== "advanced") {
+            w.advanced = true;
+            changed = true;
+        }
+        // Classic LiteGraph getLayoutWidgets() ignores surfaces.canvas==='advanced' and reserves empty rows.
+        // Using w.hidden (suppression.byExtension, UI-only) collapses rows completely while keeping linked sockets visible.
+        const shouldHide = !vueMode && !show && !isWidgetLinked(node, w);
+        const isHidden = Boolean(w.visibility?.suppression?.byExtension);
+        if (isHidden !== shouldHide) {
+            w.hidden = shouldHide;
+            changed = true;
+        }
+    }
+    return changed;
 }
 
 function applyAdvancedCanvas(node, advancedNames) {
     if (!Array.isArray(node?.widgets)) return;
     let count = 0;
-    let changed = false;
     for (const w of node.widgets) {
-        if (!w || w.name === TOGGLE_WIDGET_NAME) continue;
-        const isAdv = w.options?.advanced === true || advancedNames.has(w.name);
-        if (isAdv) {
-            count += 1;
-            // Getter `w.advanced` is true when vueNode/panel is 'advanced' even if canvas is still 'shown'
-            if (w.visibility?.surfaces?.canvas !== "advanced") {
-                w.advanced = true;
-                changed = true;
-            }
-        }
+        if (isAdvancedWidget(w, advancedNames)) count += 1;
     }
     if (count === 0) return;
+
+    let changed = applyHiddenState(node, advancedNames);
 
     let toggle = node.widgets.find((w) => w?.name === TOGGLE_WIDGET_NAME);
     if (!toggle) {
@@ -91,6 +125,7 @@ function applyAdvancedCanvas(node, advancedNames) {
                 if (Boolean(node.showAdvanced) === show) return;
                 node.graph?.beforeChange?.();
                 node.showAdvanced = show;
+                applyHiddenState(node, advancedNames);
                 node.graph?.incrementVersion?.();
                 node.graph?.afterChange?.();
                 syncNodeSize(node);
@@ -111,18 +146,19 @@ function applyAdvancedCanvas(node, advancedNames) {
         toggle.label = `Show Advanced (${count})`;
     }
 
-    // Place toggle right before the first preview widget (or at end if no preview)
+    // Place toggle right before the first advanced widget (or before preview if earlier) so advanced rows expand downward.
     const curIdx = node.widgets.indexOf(toggle);
+    const firstAdvIdx = node.widgets.findIndex((w) => isAdvancedWidget(w, advancedNames));
     const previewIdx = node.widgets.findIndex((w) => isPreviewWidget(w));
-    const targetIdx = previewIdx === -1 ? node.widgets.length - 1 : previewIdx;
-    if (curIdx !== -1 && previewIdx !== -1 && curIdx > previewIdx) {
+    let targetIdx = firstAdvIdx === -1 ? node.widgets.length : firstAdvIdx;
+    if (previewIdx !== -1 && previewIdx < targetIdx) targetIdx = previewIdx;
+    if (curIdx !== -1 && curIdx !== targetIdx && curIdx !== targetIdx - 1) {
         node.widgets.splice(curIdx, 1);
-        const insIdx = node.widgets.findIndex((w) => isPreviewWidget(w));
+        const newAdvIdx = node.widgets.findIndex((w) => isAdvancedWidget(w, advancedNames));
+        const newPrevIdx = node.widgets.findIndex((w) => isPreviewWidget(w));
+        let insIdx = newAdvIdx === -1 ? node.widgets.length : newAdvIdx;
+        if (newPrevIdx !== -1 && newPrevIdx < insIdx) insIdx = newPrevIdx;
         node.widgets.splice(insIdx, 0, toggle);
-        changed = true;
-    } else if (curIdx !== -1 && previewIdx === -1 && curIdx !== targetIdx) {
-        node.widgets.splice(curIdx, 1);
-        node.widgets.push(toggle);
         changed = true;
     }
 
@@ -145,9 +181,20 @@ app.registerExtension({
                 if (toggle) {
                     toggle.value = Boolean(this.showAdvanced);
                 }
+                applyHiddenState(this, advancedNames);
+                syncNodeSize(this);
                 return res;
             };
         }
+
+        const origConnectionsChange = nodeType.prototype.onConnectionsChange;
+        nodeType.prototype.onConnectionsChange = function (...args) {
+            const res = origConnectionsChange?.apply(this, args);
+            if (applyHiddenState(this, advancedNames)) {
+                syncNodeSize(this);
+            }
+            return res;
+        };
 
         const origCreated = nodeType.prototype.onNodeCreated;
         nodeType.prototype.onNodeCreated = function (...args) {
