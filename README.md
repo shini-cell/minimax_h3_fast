@@ -90,6 +90,7 @@ All five preview-capable nodes (`LoadVideoFast`, `MaskVideoPreviewFast`, `MiniMa
 - **Resizable previews:** Caps preview `computeLayoutSize` min-height to `60 px` with `object-fit: contain` so you can drag-resize nodes freely.
 - **Default preview volume:** Initializes `<video>` preview volume to `15%` (`0.15`) once per element without overriding manual slider adjustments.
 - **Layout placeholders:** Right-click **Show / Hide layout placeholder** (or **Show all / Clear all layout placeholders**) overlays a non-serialized `768×1344` (`1536×1344` for `VideoCompareFilesFast`) box for arranging workflows before running.
+- **Node status indicators (`v3.2.0`, `web/js/status_ui.js`):** Non-video nodes (`MaskPrepFast`, `MiniMaxH3ReferenceToVideoFast`) show a bottom-right canvas pill (`28% masked • 0.4s • rmk`, amber `EMPTY 0%` / `FULL 100%` warnings, `vae hit • qwen 1.2s`, OOM tiling fallback warnings); all 5 video-preview nodes render a non-occluding 1-line status bar **below** the video player (`768×1344 • 141f (124+17p) • 24fps`, codec/size/duration).
 
 ## Installation
 

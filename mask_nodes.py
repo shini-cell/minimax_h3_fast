@@ -6,6 +6,7 @@ import os
 import re
 import subprocess
 import tempfile
+import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
 import comfy.utils
@@ -29,6 +30,7 @@ if __package__:
         write_ffmetadata_file,
         write_metadata_png,
     )
+    from ._mask_cache import file_size_safe, format_bytes_short, format_duration_short, make_status_ui, preview_with_status
 else:
     from _ffmpeg import (
         FfmpegFrameReader,
@@ -42,6 +44,7 @@ else:
         write_ffmetadata_file,
         write_metadata_png,
     )
+    from _mask_cache import file_size_safe, format_bytes_short, format_duration_short, make_status_ui, preview_with_status
 
 
 def _to_3d_mask(mask_or_image: torch.Tensor) -> torch.Tensor:
@@ -902,6 +905,7 @@ class MaskPrepFast(io.ComfyNode):
             node_id="MaskPrepFast",
             display_name="Prep Mask (Fast 1-ch)",
             category="mask/minimax",
+            has_intermediate_output=True,
             inputs=[
                 io.AnyType.Input("mask", tooltip="Main edit mask to prepare (e.g. from Sapiens2)."),
                 io.Int.Input(
@@ -1091,6 +1095,7 @@ class MaskPrepFast(io.ComfyNode):
         gate_grow: int = 0,
         gate_blur: int = 0,
     ) -> io.NodeOutput:
+        t0 = time.perf_counter()
         out_mask = prep_mask_single_channel(
             mask,
             target_width=target_width,
@@ -1132,7 +1137,21 @@ class MaskPrepFast(io.ComfyNode):
                         os.unlink(prev_path)
                     except OSError:
                         pass
-        return io.NodeOutput(out_mask, mask_path)
+        n_m = int(out_mask.shape[0]) if out_mask.ndim >= 1 else 0
+        if n_m > 0:
+            step = max(1, n_m // 16)
+            pct = float((out_mask[::step] > 0.5).float().mean().item() * 100.0)
+        else:
+            pct = 0.0
+        dur = format_duration_short(time.perf_counter() - t0)
+        rmk_tag = " \u2022 rmk" if mask_path else ""
+        if pct < 0.05:
+            st_text, st_tone = f"EMPTY 0% \u2022 {dur}{rmk_tag}", "warn"
+        elif pct > 99.5:
+            st_text, st_tone = f"FULL 100% \u2022 {dur}{rmk_tag}", "warn"
+        else:
+            st_text, st_tone = f"{pct:.0f}% masked \u2022 {dur}{rmk_tag}", "info"
+        return io.NodeOutput(out_mask, mask_path, ui=make_status_ui(st_text, st_tone))
 
 
 class MaskVideoPreviewFast(io.ComfyNode):
@@ -1262,6 +1281,7 @@ class MaskVideoPreviewFast(io.ComfyNode):
         min_dim: int = 512,
         frame_stride: int = 1,
     ) -> io.NodeOutput:
+        t0 = time.perf_counter()
         mask3 = _to_3d_mask(mask)
         use_path = bool(source_video_path and str(source_video_path).strip())
         if use_path:
@@ -1304,4 +1324,11 @@ class MaskVideoPreviewFast(io.ComfyNode):
             min_dim=min_dim,
             frame_stride=frame_stride,
         )
-        return io.NodeOutput(out_path, ui=ui.PreviewVideo([ui.SavedResult(file, subfolder, folder_type)]))
+        dur = format_duration_short(time.perf_counter() - t0)
+        sz = format_bytes_short(file_size_safe(out_path))
+        pv = preview_with_status(
+            ui.PreviewVideo([ui.SavedResult(file, subfolder, folder_type)]),
+            f"{w}\u00d7{h} \u2022 {sz} \u2022 {dur}",
+            "info",
+        )
+        return io.NodeOutput(out_path, ui=pv)

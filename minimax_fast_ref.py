@@ -1024,6 +1024,7 @@ class MiniMaxH3ReferenceToVideoFast(io.ComfyNode):
             description="Drop-in faster MiniMax H3 Reference to Video. Outputs reusable ref_video_latent to skip duplicate VAEEncode in inpaint workflows.",
             display_name="MiniMax H3 Reference to Video (Fast)",
             category="model/conditioning/minimax",
+            has_intermediate_output=True,
             inputs=[
                 io.Clip.Input("clip"),
                 io.Vae.Input("vae", optional=True, tooltip="Video VAE. Without it reference images/videos only condition the text encoder."),
@@ -1416,4 +1417,12 @@ class MiniMaxH3ReferenceToVideoFast(io.ComfyNode):
             stats["eff_mode"], stats["eff_batch"],
             t_vae - t0,
         )
-        return io.NodeOutput(cond, latent, ref_video_latent)
+        qwen_s = t_clip - t_prep
+        eff_mode = str(stats.get("eff_mode") or vae_tiling)
+        if cache_total > 0 and not has_vae_miss:
+            st_text, st_tone = f"vae hit \u2022 qwen {qwen_s:.1f}s", "ok"
+        elif has_vae_miss and eff_mode != vae_tiling:
+            st_text, st_tone = f"vae {vae_enc_s:.1f}s ({eff_mode}) \u2022 qwen {qwen_s:.1f}s", "warn"
+        else:
+            st_text, st_tone = f"vae {vae_enc_s:.1f}s ({eff_mode}) \u2022 qwen {qwen_s:.1f}s", "info"
+        return io.NodeOutput(cond, latent, ref_video_latent, ui={"minimax_status": [{"text": st_text, "tone": st_tone}]})

@@ -184,6 +184,7 @@ if __package__:
         wait_process_cancellable,
         write_metadata_png,
     )
+    from ._mask_cache import file_size_safe, format_bytes_short, format_duration_short, preview_with_status
 else:
     from _ffmpeg import (
         FfmpegFrameReader,
@@ -197,6 +198,7 @@ else:
         wait_process_cancellable,
         write_metadata_png,
     )
+    from _mask_cache import file_size_safe, format_bytes_short, format_duration_short, preview_with_status
 
 
 @contextlib.contextmanager
@@ -901,6 +903,7 @@ class MiniMaxH3StreamDecodeSave(io.ComfyNode):
         anti_brick: bool = True,
         mask_path: str | None = None,
     ) -> io.NodeOutput:
+        t0 = time.perf_counter()
         latent = _unwrap_video_latent(samples)
         upscale = getattr(vae, "upscale_ratio", 16)
         if isinstance(upscale, (tuple, list)):
@@ -949,4 +952,11 @@ class MiniMaxH3StreamDecodeSave(io.ComfyNode):
             anti_brick=anti_brick,
             mask_path=mask_path,
         )
-        return io.NodeOutput(out_path, ui=ui.PreviewVideo([ui.SavedResult(file, subfolder, folder_type)]))
+        dur = format_duration_short(time.perf_counter() - t0)
+        sz = format_bytes_short(file_size_safe(out_path))
+        pv = preview_with_status(
+            ui.PreviewVideo([ui.SavedResult(file, subfolder, folder_type)]),
+            f"{w}\u00d7{h} \u2022 {_written}f \u2022 {codec} \u2022 {sz} \u2022 {dur}",
+            "ok",
+        )
+        return io.NodeOutput(out_path, ui=pv)

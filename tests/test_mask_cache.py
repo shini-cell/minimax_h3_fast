@@ -341,3 +341,30 @@ def test_multicombo_wrapped_value_dict_unwraps_in_all_three_nodes(tmp_path, monk
     )
     assert out_s.ui["minimax_cache"][0]["status"] == "miss"
     assert float(out_s.args[0].sum()) > 0
+
+
+def test_mask_prep_and_preview_status_ui():
+    from comfy_api.latest import io, ui
+    from _mask_cache import preview_with_status
+    import mask_nodes
+
+    pv = preview_with_status(
+        ui.PreviewVideo([ui.SavedResult("clip.mp4", "", io.FolderType.temp)]),
+        "768×1344 • 141f • 24fps",
+        "info",
+    )
+    assert isinstance(pv, ui.PreviewVideo)
+    d = pv.as_dict()
+    assert d["images"][0]["filename"] == "clip.mp4"
+    assert d["minimax_status"] == [{"text": "768×1344 • 141f • 24fps", "tone": "info"}]
+
+    assert mask_nodes.MaskPrepFast.define_schema().has_intermediate_output is True
+    empty_out = mask_nodes.MaskPrepFast.execute(mask=torch.zeros((2, 8, 8)), save_mask_path=False)
+    assert empty_out.ui["minimax_status"][0]["tone"] == "warn"
+    assert "EMPTY 0%" in empty_out.ui["minimax_status"][0]["text"]
+
+    half = torch.zeros((2, 8, 8))
+    half[:, :4, :] = 1.0
+    half_out = mask_nodes.MaskPrepFast.execute(mask=half, save_mask_path=False)
+    assert half_out.ui["minimax_status"][0]["tone"] == "info"
+    assert "50% masked" in half_out.ui["minimax_status"][0]["text"]

@@ -346,6 +346,42 @@ def make_cache_ui(status: str, elapsed_ms: float, cache_bytes: int = 0) -> dict[
     }
 
 
+def format_duration_short(elapsed_s: float) -> str:
+    ms = max(0.0, float(elapsed_s) * 1000.0)
+    if ms < 1000.0:
+        return f"{round(ms)}ms"
+    return f"{ms / 1000.0:.1f}s"
+
+
+def format_bytes_short(nbytes: int) -> str:
+    n = max(0, int(nbytes))
+    if n < 1024:
+        return f"{n}B"
+    if n < 1024 * 1024:
+        return f"{n / 1024.0:.0f}KB"
+    if n < 1024 * 1024 * 1024:
+        return f"{n / (1024.0 * 1024.0):.1f}MB"
+    return f"{n / (1024.0 * 1024.0 * 1024.0):.2f}GB"
+
+
+def make_status_ui(text: str, tone: str = "info") -> dict[str, list[dict[str, str]]]:
+    return {"minimax_status": [{"text": str(text), "tone": str(tone)}]}
+
+
+def preview_with_status(preview: Any, text: str, tone: str = "info") -> Any:
+    """Attach minimax_status to a ui.PreviewVideo while preserving isinstance and as_dict()."""
+    orig_as_dict = preview.as_dict
+    entry = [{"text": str(text), "tone": str(tone)}]
+
+    def _as_dict() -> dict[str, Any]:
+        d = dict(orig_as_dict())
+        d["minimax_status"] = entry
+        return d
+
+    preview.as_dict = _as_dict
+    return preview
+
+
 def get_cache_stats(node_name: str | None = None, base_dir: str | None = None) -> dict[str, Any]:
     target = _normalize_node_name(node_name)
     targets = (target,) if target is not None else CACHED_MASK_NODES

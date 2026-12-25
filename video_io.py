@@ -6,6 +6,7 @@ import math
 import os
 import subprocess
 import tempfile
+import time
 
 import comfy.utils
 import folder_paths
@@ -31,6 +32,7 @@ try:
         wait_process_cancellable,
         write_metadata_png,
     )
+    from ._mask_cache import file_size_safe, format_bytes_short, format_duration_short, preview_with_status
 except ImportError:
     from _ffmpeg import (
         bt709_input_args,
@@ -49,6 +51,7 @@ except ImportError:
         wait_process_cancellable,
         write_metadata_png,
     )
+    from _mask_cache import file_size_safe, format_bytes_short, format_duration_short, preview_with_status
 
 _VIDEO_EXTENSIONS = {".mp4", ".mov", ".mkv", ".webm", ".avi", ".m4v", ".gif"}
 
@@ -381,7 +384,13 @@ class LoadVideoFast(io.ComfyNode):
         annotated_fn = getattr(folder_paths, "annotated_filepath", None)
         rel_name, _ = annotated_fn(video) if annotated_fn is not None else (video, None)
         subfolder, _, filename = rel_name.replace("\\", "/").rpartition("/")
-        preview = ui.PreviewVideo([ui.SavedResult(filename, subfolder, io.FolderType.input)])
+        pad_n = padded_frames - orig_frames
+        pad_str = f" ({orig_frames}+{pad_n}p)" if pad_n > 0 else ""
+        preview = preview_with_status(
+            ui.PreviewVideo([ui.SavedResult(filename, subfolder, io.FolderType.input)]),
+            f"{width}\u00d7{height} \u2022 {padded_frames}f{pad_str} \u2022 {fps:g}fps",
+            "info",
+        )
 
         return io.NodeOutput(
             images,
@@ -542,6 +551,7 @@ class VideoCompareFilesFast(io.ComfyNode):
         save_output: bool = False,
         use_gpu_codec: bool = True,
     ) -> io.NodeOutput:
+        t0 = time.perf_counter()
         out_info = probe_video(output_video_path)
         out_w = int(out_info["width"])
         out_h = int(out_info["height"])
@@ -563,7 +573,14 @@ class VideoCompareFilesFast(io.ComfyNode):
             crf=crf,
             use_gpu_codec=use_gpu_codec,
         )
-        return io.NodeOutput(dest_path, ui=ui.PreviewVideo([ui.SavedResult(file, subfolder, folder_type)]))
+        dur = format_duration_short(time.perf_counter() - t0)
+        sz = format_bytes_short(file_size_safe(dest_path))
+        pv = preview_with_status(
+            ui.PreviewVideo([ui.SavedResult(file, subfolder, folder_type)]),
+            f"{out_w * 2}\u00d7{out_h} \u2022 {sz} \u2022 {dur}",
+            "info",
+        )
+        return io.NodeOutput(dest_path, ui=pv)
 
 
 def save_video_fast(
@@ -739,6 +756,7 @@ class VideoSaveFast(io.ComfyNode):
         use_gpu_codec: bool = True,
         audio: dict | None = None,
     ) -> io.NodeOutput:
+        t0 = time.perf_counter()
         h, w = int(images.shape[1]), int(images.shape[2])
         folder_type = io.FolderType.output if save_output else io.FolderType.temp
         base_dir = folder_paths.get_output_directory() if save_output else folder_paths.get_temp_directory()
@@ -765,4 +783,11 @@ class VideoSaveFast(io.ComfyNode):
             save_metadata=save_metadata,
             use_gpu_codec=use_gpu_codec,
         )
-        return io.NodeOutput(out_path, ui=ui.PreviewVideo([ui.SavedResult(file, subfolder, folder_type)]))
+        dur = format_duration_short(time.perf_counter() - t0)
+        sz = format_bytes_short(file_size_safe(out_path))
+        pv = preview_with_status(
+            ui.PreviewVideo([ui.SavedResult(file, subfolder, folder_type)]),
+            f"{w}\u00d7{h} \u2022 {int(images.shape[0])}f \u2022 {codec} \u2022 {sz} \u2022 {dur}",
+            "info",
+        )
+        return io.NodeOutput(out_path, ui=pv)
