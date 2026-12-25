@@ -451,9 +451,11 @@ def test_sam3_fast_cache_hits_on_megapixels_change_and_invalidates(monkeypatch):
 
 
 def test_sam3_fast_disk_cache(tmp_path, monkeypatch):
+    import folder_paths
+
     plugin = _load_plugin()
     plugin._SAM3_MASK_CACHE = None
-    monkeypatch.setattr(plugin, "get_cache_root", lambda base_dir=None: str(tmp_path))
+    monkeypatch.setattr(folder_paths, "get_temp_directory", lambda: str(tmp_path / "cache"))
 
     schema = plugin.SAM3_DetectFast.define_schema()
     dc_inp = next(inp for inp in schema.inputs if inp.id == "disk_cache")
@@ -489,7 +491,7 @@ def test_sam3_fast_disk_cache(tmp_path, monkeypatch):
     assert called_frames == [0, 2, 3]
     assert len(gpu_loads) == 1
     assert out1.shape == (6, 64, 64)
-    assert list((tmp_path / "SAM3_DetectFast").glob("*.pmk"))
+    assert list((tmp_path / "cache" / "minimax_mask_cache" / "SAM3_DetectFast").glob("*.pmk"))
 
     # Warm hit across RAM-cache reset + different input res/batch_size
     called_frames.clear()
