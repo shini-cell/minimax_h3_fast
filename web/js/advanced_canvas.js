@@ -71,7 +71,8 @@ function applyAdvancedCanvas(node, advancedNames) {
         const isAdv = w.options?.advanced === true || advancedNames.has(w.name);
         if (isAdv) {
             count += 1;
-            if (!w.advanced) {
+            // Getter `w.advanced` is true when vueNode/panel is 'advanced' even if canvas is still 'shown'
+            if (w.visibility?.surfaces?.canvas !== "advanced") {
                 w.advanced = true;
                 changed = true;
             }
