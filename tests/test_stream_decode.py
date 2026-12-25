@@ -371,6 +371,8 @@ def test_sol_vae_stream_composite_and_trim_h265_10bit(tmp_path: Path, monkeypatc
         source_video=source_video,
         mask=mask,
         audio=short_audio,
+        color_match=False,
+        anti_brick=False,
     )
     out_path = res[0]
     assert os.path.isfile(out_path)
@@ -736,3 +738,58 @@ def test_vit16_seam_lift_reduces_16px_step_and_preserves_shape():
     # Small tensor is a no-op
     tiny = torch.rand(1, 16, 16, 3)
     assert vit16_seam_lift_torch(tiny) is tiny
+
+
+def test_stream_decode_v3_defaults_and_visibility():
+    schema = MiniMaxH3StreamDecodeSave.define_schema()
+    inputs = {inp.id: inp for inp in schema.inputs}
+
+    assert inputs["color_match"].default is True
+    assert inputs["anti_brick"].default is True
+    assert inputs["decode_fp16_accum"].default is True
+
+    visible = {
+        "samples", "vae", "fps", "filename_prefix", "codec", "crf", "save_output",
+        "source_video", "mask", "audio", "source_video_path", "mask_path",
+    }
+    assert {k for k, v in inputs.items() if not getattr(v, "advanced", False)} == visible
+    assert all(getattr(inputs[k], "advanced", False) is True for k in inputs if k not in visible)
+
+
+def test_stream_decode_missing_mask_path_raises_or_falls_back(tmp_path: Path):
+    z_vid = torch.zeros((1, 24, 2, 4, 4), dtype=torch.float32)
+    vae, _ = _make_fake_sol_vae((0.7, 0.7, 0.7), block_frames=(4,))
+    src = torch.zeros((4, 64, 64, 3), dtype=torch.float32)
+    missing = str(tmp_path / "gone.rmk")
+
+    with pytest.raises(FileNotFoundError, match="Re-run MaskPrepFast"):
+        stream_decode_composite_save(
+            vae=vae,
+            samples={"samples": z_vid},
+            out_path=str(tmp_path / "fail.mp4"),
+            fps=24.0,
+            codec="h264-8bit",
+            orig_frames=4,
+            source_video=src,
+            mask=None,
+            mask_path=missing,
+            save_metadata=False,
+        )
+
+    mask = torch.ones((4, 64, 64), dtype=torch.float32)
+    out_ok = tmp_path / "fallback.mp4"
+    _, written = stream_decode_composite_save(
+        vae=vae,
+        samples={"samples": z_vid},
+        out_path=str(out_ok),
+        fps=24.0,
+        codec="h264-8bit",
+        orig_frames=4,
+        source_video=src,
+        mask=mask,
+        mask_path=missing,
+        save_metadata=False,
+        color_match=False,
+    )
+    assert written == 4
+    assert out_ok.is_file()

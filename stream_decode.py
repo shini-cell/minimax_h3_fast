@@ -486,13 +486,13 @@ def stream_decode_composite_save(
     prompt: dict | None = None,
     extra_pnginfo: dict | None = None,
     save_metadata: bool = True,
-    color_match: bool = False,
+    color_match: bool = True,
     color_match_strength: float = 1.0,
     use_gpu_codec: bool = True,
     decode_fp16_accum: bool = True,
     source_video_path: str | None = None,
     skip_first_frames: int = 0,
-    anti_brick: bool = False,
+    anti_brick: bool = True,
     mask_path: str | None = None,
 ) -> tuple[str, int]:
     """Stream VAE decode blocks, optionally composite over source_video/source_video_path, and encode/mux MP4."""
@@ -502,6 +502,17 @@ def stream_decode_composite_save(
     latent = _unwrap_video_latent(samples)
     use_src_path = bool(source_video_path and str(source_video_path).strip())
     use_mask_path = bool(mask_path and str(mask_path).strip())
+    if use_mask_path and not os.path.isfile(str(mask_path)):
+        if mask is not None:
+            logger.warning(
+                "MaskPrepFast .rmk file missing (%s); falling back to in-memory mask tensor",
+                mask_path,
+            )
+            use_mask_path = False
+        else:
+            raise FileNotFoundError(
+                f"MaskPrepFast .rmk file not found: {mask_path}. Re-run MaskPrepFast or wire the mask tensor input."
+            )
 
     if not use_mask_path and mask is not None:
         if mask.ndim == 4:
@@ -561,7 +572,10 @@ def stream_decode_composite_save(
                 do_composite = (use_mask_path or mask is not None) and (use_src_path or source_video is not None)
 
                 if do_composite and use_mask_path and mask_reader is None:
-                    from .mask_nodes import RawMaskReader
+                    if __package__:
+                        from .mask_nodes import RawMaskReader
+                    else:
+                        from mask_nodes import RawMaskReader
                     mask_reader = RawMaskReader(str(mask_path))
 
                 if do_composite and use_src_path and src_reader is None:
@@ -740,23 +754,92 @@ class MiniMaxH3StreamDecodeSave(io.ComfyNode):
             category="video/minimax",
             is_output_node=True,
             inputs=[
-                io.Latent.Input("samples"),
-                io.Vae.Input("vae"),
-                io.Float.Input("fps", default=24.0, min=0.1, max=240.0, step=0.1),
-                io.String.Input("filename_prefix", default="minimax-%date:MMdd%"),
-                io.Combo.Input("codec", options=["h265-10bit", "h264-8bit"], default="h265-10bit"),
-                io.Int.Input("crf", default=20, min=0, max=51),
-                io.Boolean.Input("save_metadata", default=True),
-                io.Boolean.Input("save_output", default=True),
-                io.Int.Input("orig_frames", default=0, min=0, max=100000, optional=True),
-                io.Image.Input("source_video", optional=True),
-                io.Mask.Input("mask", optional=True),
-                io.Audio.Input("audio", optional=True),
+                io.Latent.Input("samples", tooltip="Generated video latent to decode."),
+                io.Vae.Input("vae", tooltip="Video VAE used to decode frames."),
+                io.Float.Input(
+                    "fps",
+                    default=24.0,
+                    min=0.1,
+                    max=240.0,
+                    step=0.1,
+                    tooltip="Playback frame rate of the output video.",
+                ),
+                io.String.Input(
+                    "filename_prefix",
+                    default="minimax-%date:MMdd%",
+                    tooltip="Name prefix for the saved MP4 file.",
+                ),
+                io.Combo.Input(
+                    "codec",
+                    options=["h265-10bit", "h264-8bit"],
+                    default="h265-10bit",
+                    tooltip="Video format. h265-10bit keeps smoother gradients; h264-8bit plays everywhere.",
+                ),
+                io.Int.Input(
+                    "crf",
+                    default=20,
+                    min=0,
+                    max=51,
+                    tooltip="Video quality (lower = sharper, larger file; 18-20 is high quality).",
+                ),
+                io.Boolean.Input(
+                    "save_output",
+                    default=True,
+                    tooltip="Save to the output folder instead of the temporary preview folder.",
+                ),
+                io.Image.Input(
+                    "source_video",
+                    optional=True,
+                    tooltip="Optional original video frames to blend unmasked areas back in. Prefer source_video_path to save RAM.",
+                ),
+                io.Mask.Input(
+                    "mask",
+                    optional=True,
+                    tooltip="Optional edit mask tensor for blending generated pixels over the original video. Prefer mask_path to save RAM.",
+                ),
+                io.Audio.Input("audio", optional=True, tooltip="Optional soundtrack to add to the saved MP4."),
+                io.String.Input(
+                    "source_video_path",
+                    force_input=True,
+                    optional=True,
+                    tooltip="Stream original video frames from disk while blending to save RAM.",
+                ),
+                io.String.Input(
+                    "mask_path",
+                    force_input=True,
+                    optional=True,
+                    tooltip="Stream the prepared mask from a Prep Mask (Fast) disk file instead of keeping it in RAM.",
+                ),
+                io.Boolean.Input(
+                    "save_metadata",
+                    default=True,
+                    advanced=True,
+                    tooltip="Embed workflow metadata in the MP4 and a sidecar PNG.",
+                ),
+                io.Int.Input(
+                    "orig_frames",
+                    default=0,
+                    min=0,
+                    max=100000,
+                    optional=True,
+                    advanced=True,
+                    tooltip="Trim output to this many frames to drop padding (0 = keep all).",
+                ),
+                io.Int.Input(
+                    "skip_first_frames",
+                    default=0,
+                    min=0,
+                    max=100000,
+                    optional=True,
+                    advanced=True,
+                    tooltip="Match Load Video (Fast) skip_first_frames when streaming from source_video_path.",
+                ),
                 io.Boolean.Input(
                     "color_match",
-                    default=False,
+                    default=True,
                     optional=True,
-                    tooltip="Match generated block luma/color to source_video using unmasked pixels only",
+                    advanced=True,
+                    tooltip="Match brightness and color to the original video using unmasked background pixels.",
                 ),
                 io.Float.Input(
                     "color_match_strength",
@@ -765,49 +848,33 @@ class MiniMaxH3StreamDecodeSave(io.ComfyNode):
                     max=1.0,
                     step=0.05,
                     optional=True,
-                    tooltip="Blend strength for unmasked color matching (0.0 = off, 1.0 = full)",
+                    advanced=True,
+                    tooltip="How strongly to apply color matching (0 = off, 1 = full match).",
+                ),
+                io.Boolean.Input(
+                    "anti_brick",
+                    default=True,
+                    optional=True,
+                    advanced=True,
+                    tooltip="Soften faint 16-pixel grid seams on fast motion before blending and encoding.",
                 ),
                 io.Boolean.Input(
                     "use_gpu_codec",
                     default=True,
                     optional=True,
-                    tooltip="Use NVIDIA NVENC (hevc_nvenc/h264_nvenc) when available; auto-falls back to CPU",
+                    advanced=True,
+                    tooltip="Use NVIDIA hardware encoding when available; falls back to CPU automatically.",
                 ),
                 io.Boolean.Input(
                     "decode_fp16_accum",
                     default=True,
                     optional=True,
-                    tooltip="Enable fp16 matmul accumulation during VAE decode only (restored after); off leaves global flag unchanged",
-                ),
-                io.String.Input(
-                    "source_video_path",
-                    force_input=True,
-                    optional=True,
-                    tooltip="Stream source frames from disk via ffmpeg during compositing instead of pinning LoadVideoFast.images in RAM",
-                ),
-                io.Int.Input(
-                    "skip_first_frames",
-                    default=0,
-                    min=0,
-                    max=100000,
-                    optional=True,
-                    tooltip="Matches LoadVideoFast skip_first_frames when streaming from source_video_path",
-                ),
-                io.Boolean.Input(
-                    "anti_brick",
-                    default=False,
-                    optional=True,
-                    tooltip="Lift ViT-16 unpatchify seam steps on decoded frames before compositing/encoding",
-                ),
-                io.String.Input(
-                    "mask_path",
-                    force_input=True,
-                    optional=True,
-                    tooltip="Stream uint8 mask chunks from a MaskPrepFast .rmk file instead of pinning the full float32 mask in RAM",
+                    advanced=True,
+                    tooltip="Speed up video decoding with faster half-precision math. Turn off if you see color banding or flicker.",
                 ),
             ],
             hidden=[io.Hidden.prompt, io.Hidden.extra_pnginfo],
-            outputs=[io.String.Output(display_name="video_path")],
+            outputs=[io.String.Output(display_name="video_path", tooltip="Path to the saved MP4 video.")],
         )
 
     @classmethod
@@ -825,13 +892,13 @@ class MiniMaxH3StreamDecodeSave(io.ComfyNode):
         source_video: torch.Tensor | None = None,
         mask: torch.Tensor | None = None,
         audio: dict | None = None,
-        color_match: bool = False,
+        color_match: bool = True,
         color_match_strength: float = 1.0,
         use_gpu_codec: bool = True,
         decode_fp16_accum: bool = True,
         source_video_path: str | None = None,
         skip_first_frames: int = 0,
-        anti_brick: bool = False,
+        anti_brick: bool = True,
         mask_path: str | None = None,
     ) -> io.NodeOutput:
         latent = _unwrap_video_latent(samples)
