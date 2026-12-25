@@ -13,22 +13,19 @@ const VIDEO_STATUS_NODES = new Set([
     "VideoSaveFast",
 ]);
 
-const FOOTER_WIDGET_NAME = "minimax_status_footer";
-const FOOTER_HEIGHT = 22;
-
 const TONE_STYLES = {
     ok: {
-        bg: "rgba(22, 101, 52, 0.78)",
+        bg: "rgba(22, 101, 52, 0.82)",
         border: "#4ade80",
         fg: "#dcfce7",
     },
     warn: {
-        bg: "rgba(120, 74, 18, 0.86)",
+        bg: "rgba(120, 74, 18, 0.88)",
         border: "#fbbf24",
         fg: "#fef3c7",
     },
     info: {
-        bg: "rgba(30, 58, 95, 0.80)",
+        bg: "rgba(30, 58, 95, 0.84)",
         border: "#60a5fa",
         fg: "#dbeafe",
     },
@@ -36,60 +33,6 @@ const TONE_STYLES = {
 
 function styleForTone(tone) {
     return TONE_STYLES[tone] || TONE_STYLES.info;
-}
-
-function moveFooterToEnd(node) {
-    if (!Array.isArray(node?.widgets)) return;
-    const idx = node.widgets.findIndex((w) => w?.name === FOOTER_WIDGET_NAME);
-    if (idx !== -1 && idx !== node.widgets.length - 1) {
-        const [w] = node.widgets.splice(idx, 1);
-        node.widgets.push(w);
-    }
-}
-
-function updateVideoFooter(node, entry) {
-    if (!entry?.text) return;
-    const style = styleForTone(entry.tone);
-    let widget = node.widgets?.find((w) => w?.name === FOOTER_WIDGET_NAME);
-    let created = false;
-
-    if (!widget) {
-        const el = document.createElement("div");
-        el.style.cssText =
-            "width:100%;height:100%;box-sizing:border-box;display:flex;align-items:center;" +
-            "justify-content:center;padding:0 8px;border-radius:4px;font:11px/1 monospace;" +
-            "white-space:nowrap;overflow:hidden;text-overflow:ellipsis;user-select:text;";
-        widget = node.addDOMWidget(FOOTER_WIDGET_NAME, "status", el, {
-            serialize: false,
-            hideOnZoom: false,
-            getMinHeight: () => FOOTER_HEIGHT,
-            getMaxHeight: () => FOOTER_HEIGHT,
-        });
-        widget.serialize = false;
-        widget.computeSize = (width) => [width, FOOTER_HEIGHT];
-        widget.computeLayoutSize = () => ({
-            minHeight: FOOTER_HEIGHT,
-            maxHeight: FOOTER_HEIGHT,
-            minWidth: 1,
-        });
-        created = true;
-    }
-
-    if (widget.element) {
-        widget.element.textContent = entry.text;
-        widget.element.title = entry.text;
-        widget.element.style.background = style.bg;
-        widget.element.style.border = `1px solid ${style.border}`;
-        widget.element.style.color = style.fg;
-    }
-
-    moveFooterToEnd(node);
-
-    if (created && node.size) {
-        node.setSize([node.size[0], node.size[1] + FOOTER_HEIGHT]);
-    }
-    node.arrange?.();
-    node.setDirtyCanvas?.(true, true);
 }
 
 app.registerExtension({
@@ -106,34 +49,10 @@ app.registerExtension({
             const entry = output?.minimax_status?.[0];
             if (entry && typeof entry === "object" && entry.text) {
                 this._minimaxNodeStatus = entry;
-                if (isVideo) {
-                    updateVideoFooter(this, entry);
-                    // Re-ensure footer stays below any async-attached video preview widget
-                    requestAnimationFrame(() => {
-                        moveFooterToEnd(this);
-                        this.arrange?.();
-                        this.setDirtyCanvas?.(true, true);
-                    });
-                } else {
-                    this.setDirtyCanvas?.(true, true);
-                }
+                this.setDirtyCanvas?.(true, true);
             }
             return res;
         };
-
-        if (isVideo) {
-            const origAddDOM = nodeType.prototype.addDOMWidget;
-            if (typeof origAddDOM === "function") {
-                nodeType.prototype.addDOMWidget = function (...args) {
-                    const w = origAddDOM.apply(this, args);
-                    if (w?.name !== FOOTER_WIDGET_NAME) {
-                        moveFooterToEnd(this);
-                    }
-                    return w;
-                };
-            }
-            return;
-        }
 
         const origDrawForeground = nodeType.prototype.onDrawForeground;
         nodeType.prototype.onDrawForeground = function (ctx, ...rest) {
@@ -159,11 +78,12 @@ app.registerExtension({
             ctx.save();
             ctx.font = "10px monospace";
             const padX = 6;
-            const pillH = 15;
+            const pillH = isVideo ? 16 : 15;
             const textW = ctx.measureText(text).width;
-            const pillW = Math.min(nw - 16, Math.ceil(textW + padX * 2));
-            const x = Math.max(8, nw - pillW - 8);
-            const y = nh - pillH - 4;
+            const maxW = isVideo ? nw : nw - 16;
+            const pillW = Math.min(maxW, Math.ceil(textW + padX * 2));
+            const x = isVideo ? Math.max(0, nw - pillW) : Math.max(8, nw - pillW - 8);
+            const y = isVideo ? nh + 4 : nh - pillH - 4;
 
             ctx.fillStyle = style.bg;
             ctx.strokeStyle = style.border;
