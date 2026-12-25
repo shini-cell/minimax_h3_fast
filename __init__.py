@@ -173,15 +173,6 @@ class SAM3_DetectFast(io.ComfyNode):
                     advanced=True,
                     tooltip="Connect Load Video (Fast) skip_first_frames so the disk cache matches the trimmed start frame.",
                 ),
-                io.Int.Input(
-                    "frame_load_cap",
-                    default=0,
-                    min=0,
-                    max=100000,
-                    optional=True,
-                    advanced=True,
-                    tooltip="Optional clip length cap for the disk cache key (0 = full clip).",
-                ),
             ],
             outputs=[
                 io.Mask.Output("masks", tooltip="Detected object masks."),
@@ -210,7 +201,6 @@ class SAM3_DetectFast(io.ComfyNode):
         source_video_path=None,
         target_fps=0.0,
         skip_first_frames=0,
-        frame_load_cap=0,
     ) -> io.NodeOutput:
         global _SAM3_MASK_CACHE
         t0 = time.perf_counter()
@@ -265,8 +255,7 @@ class SAM3_DetectFast(io.ComfyNode):
                 image,
                 target_fps=target_fps,
                 skip_first_frames=skip_first_frames,
-                frame_load_cap=frame_load_cap,
-                active_frames=active_frames,
+                active_frames=eff_b,
             )
             if vid_id is not None:
                 dkey = build_cache_key(

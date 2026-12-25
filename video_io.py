@@ -757,6 +757,8 @@ class VideoSaveFast(io.ComfyNode):
         audio: dict | None = None,
     ) -> io.NodeOutput:
         t0 = time.perf_counter()
+        if images.ndim == 3:
+            images = images.unsqueeze(0)
         h, w = int(images.shape[1]), int(images.shape[2])
         folder_type = io.FolderType.output if save_output else io.FolderType.temp
         base_dir = folder_paths.get_output_directory() if save_output else folder_paths.get_temp_directory()

@@ -2,6 +2,12 @@
 
 Drop-in fast ComfyUI custom nodes for **MiniMax H3 Reference-to-Video / Inpainting**, **zero-prompt garment/accessory masking** (`ForegroundGateFast`, `Sapiens2SegFast`, `RFDetrAccessoryFast`, `SegFormerClothesFast`), **native SAM 3.1 detection**, and **low-RAM streaming video/mask I/O**. All optimizations are scoped to node execution with zero ComfyUI core edits.
 
+## Breaking Changes in `v4.0.0`
+
+- **Schema cleanups:**
+  - `MaskPrepFast`: `threshold` and `invert` are now `optional=True` (`advanced=True`) so all visible knobs stay contiguous above `Show Advanced (7)` instead of splitting mid-node.
+  - Removed redundant `frame_load_cap` input from `Sapiens2SegFast`, `SegFormerClothesFast`, `RFDetrAccessoryFast`, and `SAM3_DetectFast` (their disk cache keys already use `active_frames` / loaded frame count; `ForegroundGateFast` keeps `frame_load_cap` since it decodes `source_video_path` directly).
+
 ## Breaking Changes in `v3.0.0`
 
 - **Schema:** Per-class / per-region boolean toggles on `RFDetrAccessoryFast`, `Sapiens2SegFast`, and `SegFormerClothesFast` are replaced with `io.MultiCombo(..., chip=True)` widgets (`protect_classes`, `include_classes`, `protect_regions`). Migrate saved workflows by replacing those 3 nodes (or running a JSON migrator).
@@ -64,7 +70,7 @@ Disk-to-disk `ffmpeg hstack` side-by-side comparison normalizing fps, resolution
 
 `Sapiens2SegFast`, `RFDetrAccessoryFast`, `SegFormerClothesFast`, `ForegroundGateFast`, and `SAM3_DetectFast` support optional `disk_cache=True` (default `True`), storing lossless 1-bit-packed `PMK1` masks (or raw `uint8` SAM 3.1 packed masks) under `<comfy_temp_dir>/minimax_mask_cache/<node>/<sha256>.pmk` with atomic writes and LRU pruning (`2 GiB` cap).
 
-- To survive target-resolution changes (`megapixels` / `width` / `height`), wire `LoadVideoFast.video_path` → `source_video_path`, `fps` → `target_fps`, `skip_first_frames` → `skip_first_frames`, and `orig_frames` → `frame_load_cap` (or `active_frames`).
+- To survive target-resolution changes (`megapixels` / `width` / `height`), wire `LoadVideoFast.video_path` → `source_video_path`, `fps` → `target_fps`, `skip_first_frames` → `skip_first_frames`, and `orig_frames` → `active_frames` (or `frame_load_cap` on `ForegroundGateFast`).
 - Excluded from cache key (no rerun): `batch_size`, `output_native_res`, `keep_model_cached`, and `feather_px` on `ForegroundGateFast`.
 - `Sapiens2SegFast` `cc_touch_px` is evaluated directly at `infer_size` (independent of input resolution).
 - `ForegroundGateFast` caps `source_video_path` decode to `max_dim=1008` (aspect-preserving, even dims; matches SAM 3.1's `1008×1008` tracker size and cuts 4K decode RAM ~14.5×).
@@ -85,8 +91,8 @@ Slow processing nodes report live execution progress via ComfyUI's native `comfy
 Frontend extensions under `web/js/` (loaded via `WEB_DIRECTORY = "./web"`):
 
 - **Classic canvas `Show Advanced` toggle (`v3.0.1`, `web/js/advanced_canvas.js`):** Collapses unlinked `advanced=True` widgets on classic LiteGraph canvases behind a non-serialized `Show Advanced (N)` toggle while keeping linked sockets visible and deferring to native Vue advanced toggles in Vue Nodes 2.0.
-- **Mask disk cache pill & right-click clear (`v3.1.0`, `web/js/mask_cache_ui.js`):** Shows cache hit/miss/off pills on the 5 cached mask nodes and adds **Clear mask cache (this node)**, **Clear all mask caches**, and **Mask cache info...** to their context menu (backed by `GET /minimax_h3_fast/mask_cache/stats` and `POST /minimax_h3_fast/mask_cache/clear`).
-- **Node status indicators (`v3.2.2`, `web/js/status_ui.js`):** Non-video nodes (`MaskPrepFast`, `MiniMaxH3ReferenceToVideoFast`) show a bottom-right canvas pill (`28% masked • 0.4s • rmk`, amber `EMPTY 0%` / `FULL 100%` warnings, `vae hit • qwen 1.2s`, OOM tiling fallback warnings); all 5 video-preview nodes show a fixed 18 px canvas status bar directly above the video preview (`768×1344 • 141f (124+17p) • 24fps`, codec/size/duration) with zero video occlusion or clipping.
+- **Mask disk cache pill & right-click clear (`v3.1.0`, `v4.0.0` adaptive placement, `web/js/mask_cache_ui.js`):** Shows cache hit/miss/off pills on the 5 cached mask nodes (inside bottom-right when the bottom row is a linked socket with room, else centered just below the node border for zero added height) and adds **Clear mask cache (this node)**, **Clear all mask caches**, and **Mask cache info...** to their context menu (backed by `GET /minimax_h3_fast/mask_cache/stats` and `POST /minimax_h3_fast/mask_cache/clear`).
+- **Node status indicators (`v3.2.2`–`v4.0.0`, `web/js/status_ui.js`):** Non-video nodes (`MaskPrepFast`, `MiniMaxH3ReferenceToVideoFast`) show an adaptive zero-height canvas pill (`28% masked • 0.4s • rmk`, amber `EMPTY 0%` / `FULL 100%` warnings, `vae hit • qwen 1.2s`, `qwen 1.2s • no refs`, OOM tiling fallback warnings); all 5 video-preview nodes show a fixed 18 px canvas status bar directly above the video preview (`768×1344 • 141f (124+17p) • 24fps`, codec/size/duration) with zero video occlusion or clipping.
 - **Preview controls (`web/js/preview_toggle.js`, all 5 preview nodes: `LoadVideoFast`, `MaskVideoPreviewFast`, `MiniMaxH3StreamDecodeSave`, `VideoCompareFilesFast`, `VideoSaveFast`):**
   - **Reset-to-0 widget buttons (`LoadVideoFast`):** VHS-style circular reset icons beside `frame_load_cap` and `skip_first_frames` reset non-zero values to `0` in one click.
   - **Hide / Show preview:** Right-click menu toggles and persists `node.properties.hidePreview`, hiding async-created DOM previews and shrinking node height.

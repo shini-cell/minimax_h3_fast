@@ -114,6 +114,8 @@ def _load_yolo(path: str, use_cache: bool):
     with _YOLO_CACHE_LOCK:
         if use_cache and _YOLO_CACHE is not None and _YOLO_CACHE[0] == path:
             return _YOLO_CACHE[1]
+        if not use_cache:
+            _YOLO_CACHE = None
         model = YOLO(path)
         if use_cache:
             _YOLO_CACHE = (path, model)

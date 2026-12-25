@@ -134,6 +134,34 @@ async function showMaskCacheInfo(nodeName) {
     }
 }
 
+function isWidgetHidden(w) {
+    return Boolean(w?.hidden || w?.visibility?.suppression?.byExtension);
+}
+
+function isWidgetLinked(node, w) {
+    if (!w) return false;
+    if (w.type === "converted-widget") return true;
+    return Boolean(
+        node.inputs?.some(
+            (inp) => inp?.link != null && (inp.widget?.name === w.name || inp.name === w.name)
+        )
+    );
+}
+
+function canDrawInsideBottomRight(node, ctx, nw, pillW) {
+    const visible = (node.widgets || []).filter((w) => w && !isWidgetHidden(w));
+    if (visible.length === 0) {
+        const lastInp = node.inputs?.[node.inputs.length - 1];
+        if (!lastInp || lastInp.link == null) return false;
+        const labelW = ctx.measureText(lastInp.label || lastInp.name || "").width + 32;
+        return nw - pillW - 16 > labelW;
+    }
+    const lastW = visible[visible.length - 1];
+    if (!isWidgetLinked(node, lastW)) return false;
+    const labelW = ctx.measureText(lastW.label || lastW.name || "").width + 32;
+    return nw - pillW - 16 > labelW;
+}
+
 app.registerExtension({
     name: "minimax_h3_fast.mask_cache_ui",
     async beforeRegisterNodeDef(nodeType, nodeData) {
@@ -177,8 +205,9 @@ app.registerExtension({
             const pillH = 15;
             const textW = ctx.measureText(pill.text).width;
             const pillW = Math.min(nw - 16, Math.ceil(textW + padX * 2));
-            const x = Math.max(8, nw - pillW - 8);
-            const y = nh - pillH - 4;
+            const inside = canDrawInsideBottomRight(this, ctx, nw, pillW);
+            const x = inside ? Math.max(8, nw - pillW - 8) : Math.max(0, Math.round((nw - pillW) * 0.5));
+            const y = inside ? nh - pillH - 4 : nh + 3;
 
             ctx.fillStyle = pill.bg;
             ctx.strokeStyle = pill.border;

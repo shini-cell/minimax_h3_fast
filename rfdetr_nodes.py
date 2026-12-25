@@ -387,15 +387,6 @@ class RFDetrAccessoryFast(io.ComfyNode):
                     advanced=True,
                     tooltip="Connect Load Video (Fast) skip_first_frames so the disk cache matches the trimmed start frame.",
                 ),
-                io.Int.Input(
-                    "frame_load_cap",
-                    default=0,
-                    min=0,
-                    max=100000,
-                    optional=True,
-                    advanced=True,
-                    tooltip="Optional clip length cap for the disk cache key (0 = full clip).",
-                ),
             ],
             outputs=[
                 io.Mask.Output(
@@ -425,7 +416,6 @@ class RFDetrAccessoryFast(io.ComfyNode):
         source_video_path: str | None = None,
         target_fps: float = 0.0,
         skip_first_frames: int = 0,
-        frame_load_cap: int = 0,
     ) -> io.NodeOutput:
         t0 = time.perf_counter()
         always_ids, glove_enabled = resolve_rfdetr_selection(protect_classes)
@@ -452,8 +442,7 @@ class RFDetrAccessoryFast(io.ComfyNode):
                 image,
                 target_fps=target_fps,
                 skip_first_frames=skip_first_frames,
-                frame_load_cap=frame_load_cap,
-                active_frames=active_frames,
+                active_frames=eff_b,
             )
             if vid_id is not None:
                 key = build_cache_key(

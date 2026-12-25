@@ -1419,9 +1419,11 @@ class MiniMaxH3ReferenceToVideoFast(io.ComfyNode):
         )
         qwen_s = t_clip - t_prep
         eff_mode = str(stats.get("eff_mode") or vae_tiling)
-        if cache_total > 0 and not has_vae_miss:
+        if cache_total == 0:
+            st_text, st_tone = f"qwen {qwen_s:.1f}s \u2022 no refs", "info"
+        elif not has_vae_miss:
             st_text, st_tone = f"vae hit \u2022 qwen {qwen_s:.1f}s", "ok"
-        elif has_vae_miss and eff_mode != vae_tiling:
+        elif eff_mode != vae_tiling:
             st_text, st_tone = f"vae {vae_enc_s:.1f}s ({eff_mode}) \u2022 qwen {qwen_s:.1f}s", "warn"
         else:
             st_text, st_tone = f"vae {vae_enc_s:.1f}s ({eff_mode}) \u2022 qwen {qwen_s:.1f}s", "info"

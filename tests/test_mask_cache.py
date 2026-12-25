@@ -368,3 +368,31 @@ def test_mask_prep_and_preview_status_ui():
     half_out = mask_nodes.MaskPrepFast.execute(mask=half, save_mask_path=False)
     assert half_out.ui["minimax_status"][0]["tone"] == "info"
     assert "50% masked" in half_out.ui["minimax_status"][0]["text"]
+
+
+def test_v4_schema_cleanups_and_yolo_cache_clear(monkeypatch):
+    import foreground_gate_nodes
+    import mask_nodes
+    import rfdetr_nodes
+    import sapiens2_nodes
+    import segformer_nodes
+
+    # MaskPrepFast threshold/invert are optional+advanced so visible widgets stay contiguous
+    mp_inputs = {i.id: i for i in mask_nodes.MaskPrepFast.define_schema().inputs}
+    assert mp_inputs["threshold"].optional is True and mp_inputs["threshold"].advanced is True
+    assert mp_inputs["invert"].optional is True and mp_inputs["invert"].advanced is True
+
+    # Redundant frame_load_cap dropped on non-gate mask nodes, kept on ForegroundGateFast
+    for cls in (sapiens2_nodes.Sapiens2SegFast, rfdetr_nodes.RFDetrAccessoryFast, segformer_nodes.SegFormerClothesFast):
+        ids = {i.id for i in cls.define_schema().inputs}
+        assert "frame_load_cap" not in ids
+    fg_ids = {i.id for i in foreground_gate_nodes.ForegroundGateFast.define_schema().inputs}
+    assert "frame_load_cap" in fg_ids
+
+    # ForegroundGateFast clears _YOLO_CACHE when use_cache=False
+    fake_ultralytics = __import__("types").ModuleType("ultralytics")
+    fake_ultralytics.YOLO = lambda p: ("loaded", p)
+    monkeypatch.setitem(__import__("sys").modules, "ultralytics", fake_ultralytics)
+    foreground_gate_nodes._YOLO_CACHE = ("old.pt", "old_model")
+    foreground_gate_nodes._load_yolo("new.pt", use_cache=False)
+    assert foreground_gate_nodes._YOLO_CACHE is None

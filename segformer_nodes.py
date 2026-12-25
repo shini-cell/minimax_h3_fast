@@ -429,15 +429,6 @@ class SegFormerClothesFast(io.ComfyNode):
                     advanced=True,
                     tooltip="Connect Load Video (Fast) skip_first_frames so the disk cache matches the trimmed start frame.",
                 ),
-                io.Int.Input(
-                    "frame_load_cap",
-                    default=0,
-                    min=0,
-                    max=100000,
-                    optional=True,
-                    advanced=True,
-                    tooltip="Optional clip length cap for the disk cache key (0 = full clip).",
-                ),
             ],
             outputs=[
                 io.Mask.Output(display_name="mask", tooltip="Edit mask for selected clothing items."),
@@ -465,7 +456,6 @@ class SegFormerClothesFast(io.ComfyNode):
         source_video_path: str | None = None,
         target_fps: float = 0.0,
         skip_first_frames: int = 0,
-        frame_load_cap: int = 0,
     ) -> io.NodeOutput:
         t0 = time.perf_counter()
         inc_set = set(unwrap_multicombo(include_classes, DEFAULT_SEGFORMER_INCLUDE))
@@ -490,8 +480,7 @@ class SegFormerClothesFast(io.ComfyNode):
                 image,
                 target_fps=target_fps,
                 skip_first_frames=skip_first_frames,
-                frame_load_cap=frame_load_cap,
-                active_frames=active_frames,
+                active_frames=eff_b,
             )
             if vid_id is not None:
                 run_device = comfy.model_management.get_torch_device()
