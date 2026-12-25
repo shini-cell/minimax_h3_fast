@@ -27,6 +27,7 @@ try:
         make_cache_ui,
         resize_mask_chunked,
         save_packed_masks,
+        unwrap_multicombo,
         video_identity,
     )
 except ImportError:
@@ -40,6 +41,7 @@ except ImportError:
         make_cache_ui,
         resize_mask_chunked,
         save_packed_masks,
+        unwrap_multicombo,
         video_identity,
     )
 
@@ -707,8 +709,8 @@ class Sapiens2SegFast(io.ComfyNode):
         frame_load_cap: int = 0,
     ) -> io.NodeOutput:
         t0 = time.perf_counter()
-        inc_set = set(DEFAULT_SAPIENS2_INCLUDE) if include_classes is None else set(include_classes)
-        prot_set = set(DEFAULT_SAPIENS2_PROTECT) if protect_regions is None else set(protect_regions)
+        inc_set = set(unwrap_multicombo(include_classes, DEFAULT_SAPIENS2_INCLUDE))
+        prot_set = set(unwrap_multicombo(protect_regions, DEFAULT_SAPIENS2_PROTECT))
         class_ids = resolve_sapiens2_class_ids(**{k: (k in inc_set) for k in SAPIENS2_INCLUDE_OPTIONS})
         skin_protect_ids, anchor_ids = resolve_sapiens2_skin_ids(**{k: (k in prot_set) for k in SAPIENS2_PROTECT_OPTIONS})
         ih, iw = (int(x) for x in infer_size.split("x"))

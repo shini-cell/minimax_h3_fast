@@ -22,6 +22,7 @@ try:
         make_cache_ui,
         resize_mask_chunked,
         save_packed_masks,
+        unwrap_multicombo,
         video_identity,
     )
 except ImportError:
@@ -35,6 +36,7 @@ except ImportError:
         make_cache_ui,
         resize_mask_chunked,
         save_packed_masks,
+        unwrap_multicombo,
         video_identity,
     )
 
@@ -466,8 +468,8 @@ class SegFormerClothesFast(io.ComfyNode):
         frame_load_cap: int = 0,
     ) -> io.NodeOutput:
         t0 = time.perf_counter()
-        inc_set = set(DEFAULT_SEGFORMER_INCLUDE) if include_classes is None else set(include_classes)
-        prot_set = set(DEFAULT_SEGFORMER_PROTECT) if protect_regions is None else set(protect_regions)
+        inc_set = set(unwrap_multicombo(include_classes, DEFAULT_SEGFORMER_INCLUDE))
+        prot_set = set(unwrap_multicombo(protect_regions, DEFAULT_SEGFORMER_PROTECT))
         class_ids = resolve_selected_class_ids(model, **{k: (k in inc_set) for k in SEGFORMER_INCLUDE_OPTIONS})
         protect_class_ids = resolve_protect_class_ids(model, **{k: (k in prot_set) for k in SEGFORMER_PROTECT_OPTIONS})
         if class_ids and protect_class_ids:

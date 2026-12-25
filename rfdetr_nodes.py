@@ -25,6 +25,7 @@ try:
         make_cache_ui,
         resize_mask_chunked,
         save_packed_masks,
+        unwrap_multicombo,
         video_identity,
     )
 except ImportError:
@@ -38,6 +39,7 @@ except ImportError:
         make_cache_ui,
         resize_mask_chunked,
         save_packed_masks,
+        unwrap_multicombo,
         video_identity,
     )
 
@@ -96,10 +98,10 @@ def resolve_rfdetr_class_ids(**flags: bool) -> tuple[set[int], bool]:
 
 
 def resolve_rfdetr_selection(
-    selected: list[str] | tuple[str, ...] | set[str] | None,
+    selected: list[str] | tuple[str, ...] | set[str] | dict[str, Any] | None,
 ) -> tuple[set[int], bool]:
-    """Return (always_on_class_ids, glove_enabled) from a MultiCombo list; unknown names ignored."""
-    active = DEFAULT_ENABLED_CLASSES if selected is None else set(selected)
+    """Return (always_on_class_ids, glove_enabled) from a MultiCombo list or {'__value__': [...]}; unknown names ignored."""
+    active = set(unwrap_multicombo(selected, DEFAULT_ENABLED_CLASSES))
     return resolve_rfdetr_class_ids(**{k: (k in active) for k in RFDETR_CLASS_IDS})
 
 

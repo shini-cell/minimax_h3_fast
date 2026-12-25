@@ -283,3 +283,61 @@ def test_segformer_node_emits_cache_ui_miss_hit_off(tmp_path, monkeypatch):
     assert calls["n"] == 2
     assert out_off.ui["minimax_cache"][0]["status"] == "off"
     assert out_off.ui["minimax_cache"][0]["bytes"] == 0
+
+
+def test_multicombo_wrapped_value_dict_unwraps_in_all_three_nodes(tmp_path, monkeypatch):
+    import rfdetr_nodes
+    import sapiens2_nodes
+    import segformer_nodes
+    from _mask_cache import unwrap_multicombo
+
+    assert unwrap_multicombo({"__value__": ["a", "b"]}, ["x"]) == ["a", "b"]
+    assert unwrap_multicombo({"__value__": []}, ["x"]) == []
+    assert unwrap_multicombo(None, ["x"]) == ["x"]
+
+    always_ids, glove_on = rfdetr_nodes.resolve_rfdetr_selection({"__value__": ["glasses", "glove"]})
+    assert always_ids == {rfdetr_nodes.RFDETR_CLASS_IDS["glasses"]}
+    assert glove_on is True
+
+    monkeypatch.setattr(segformer_nodes, "get_cache_root", lambda base_dir=None: str(tmp_path))
+    monkeypatch.setattr(segformer_nodes, "cache_path", lambda n, k: cache_path(n, k, base_dir=str(tmp_path)))
+    monkeypatch.setattr(segformer_nodes, "_load_segformer_model", lambda model: object())
+    monkeypatch.setattr(
+        segformer_nodes,
+        "run_segformer_masks",
+        lambda seg_model, image, class_ids, **kw: (
+            torch.ones((image.shape[0], 512, 512)),
+            torch.zeros((image.shape[0], 512, 512)),
+        ),
+    )
+    img = torch.zeros((2, 16, 16, 3), dtype=torch.float32)
+    out = segformer_nodes.SegFormerClothesFast.execute(
+        image=img,
+        infer_size="512",
+        include_classes={"__value__": ["upper_clothes", "dress"]},
+        protect_regions={"__value__": ["protect_arms"]},
+        disk_cache=True,
+    )
+    assert out.ui["minimax_cache"][0]["status"] == "miss"
+    assert float(out.args[0].sum()) > 0
+
+    monkeypatch.setattr(sapiens2_nodes, "get_cache_root", lambda base_dir=None: str(tmp_path))
+    monkeypatch.setattr(sapiens2_nodes, "cache_path", lambda n, k: cache_path(n, k, base_dir=str(tmp_path)))
+    monkeypatch.setattr(sapiens2_nodes, "_load_sapiens2_model", lambda model: object())
+    monkeypatch.setattr(
+        sapiens2_nodes,
+        "run_sapiens2_masks",
+        lambda seg_model, image, class_ids, **kw: (
+            torch.ones((image.shape[0], 768, 576)),
+            torch.zeros((image.shape[0], 768, 576)),
+            torch.zeros((image.shape[0], 768, 576)),
+        ),
+    )
+    out_s = sapiens2_nodes.Sapiens2SegFast.execute(
+        image=img,
+        include_classes={"__value__": ["upper_clothing"]},
+        protect_regions={"__value__": ["protect_head"]},
+        disk_cache=True,
+    )
+    assert out_s.ui["minimax_cache"][0]["status"] == "miss"
+    assert float(out_s.args[0].sum()) > 0

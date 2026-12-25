@@ -8,7 +8,7 @@ import os
 import struct
 import tempfile
 import threading
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from typing import Any
 
 import numpy as np
@@ -319,6 +319,19 @@ def file_size_safe(path: str | None) -> int:
         return int(os.path.getsize(path))
     except OSError:
         return 0
+
+
+def unwrap_multicombo(val: Any, default: Iterable[str]) -> list[str]:
+    """Normalize ComfyUI MultiCombo input (list[str], {'__value__': list[str]}, or None)."""
+    if val is None:
+        return list(default)
+    if isinstance(val, dict) and "__value__" in val:
+        val = val["__value__"]
+        if val is None:
+            return list(default)
+    if isinstance(val, str):
+        return [val] if val else []
+    return list(val)
 
 
 def make_cache_ui(status: str, elapsed_ms: float, cache_bytes: int = 0) -> dict[str, list[dict[str, Any]]]:
