@@ -184,6 +184,7 @@ def _install_comfy_stubs() -> None:
         for _name, _io_str in [
             ("AnyType", "*"),
             ("Combo", "COMBO"),
+            ("MultiCombo", "COMBO"),
             ("Boolean", "BOOLEAN"),
             ("Int", "INT"),
             ("Float", "FLOAT"),

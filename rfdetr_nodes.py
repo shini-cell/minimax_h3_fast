@@ -57,15 +57,17 @@ RFDETR_CLASS_IDS: dict[str, int] = {
     "sleeve": 31,
 }
 
-# Verified zero-prompt defaults: 6 keepers ON, noisy/bleeding classes OFF.
+RFDETR_CLASS_OPTIONS: list[str] = list(RFDETR_CLASS_IDS.keys())
+
+# Verified defaults: 5 keepers ON, leg_warmer and noisy/bleeding classes OFF.
 DEFAULT_ENABLED_CLASSES: frozenset[str] = frozenset({
     "glasses",
     "hat",
     "headband",
     "glove",
     "watch",
-    "leg_warmer",
 })
+DEFAULT_RFDETR_CLASSES: list[str] = [k for k in RFDETR_CLASS_OPTIONS if k in DEFAULT_ENABLED_CLASSES]
 
 _GLOVE_CLASS_ID = RFDETR_CLASS_IDS["glove"]
 _PREDICTOR_CACHE: tuple[tuple[str, int, torch.dtype], Any] | None = None
@@ -84,6 +86,14 @@ def resolve_rfdetr_class_ids(**flags: bool) -> tuple[set[int], bool]:
         else:
             always_ids.add(cid)
     return always_ids, glove_enabled
+
+
+def resolve_rfdetr_selection(
+    selected: list[str] | tuple[str, ...] | set[str] | None,
+) -> tuple[set[int], bool]:
+    """Return (always_on_class_ids, glove_enabled) from a MultiCombo list; unknown names ignored."""
+    active = DEFAULT_ENABLED_CLASSES if selected is None else set(selected)
+    return resolve_rfdetr_class_ids(**{k: (k in active) for k in RFDETR_CLASS_IDS})
 
 
 def filter_consecutive_runs(flags: list[bool], min_run: int = 3) -> list[bool]:
@@ -269,72 +279,119 @@ class RFDetrAccessoryFast(io.ComfyNode):
             category="mask/minimax",
             search_aliases=["rfdetr", "rf-detr", "accessory", "glasses", "hat", "glove", "protect"],
             inputs=[
-                io.Image.Input("image"),
-                io.Combo.Input("model", options=_list_rfdetr_models(), default=DEFAULT_RFDETR_MODEL),
-                io.Float.Input("threshold", default=0.30, min=0.05, max=0.95, step=0.01),
-                io.Int.Input("batch_size", default=8, min=1, max=32),
+                io.Image.Input("image", tooltip="Video frames to scan for accessories."),
+                io.Combo.Input(
+                    "model",
+                    options=_list_rfdetr_models(),
+                    default=DEFAULT_RFDETR_MODEL,
+                    tooltip="Accessory detector checkpoint in models/rfdetr/.",
+                ),
+                io.Float.Input(
+                    "threshold",
+                    default=0.30,
+                    min=0.05,
+                    max=0.95,
+                    step=0.01,
+                    tooltip="Detection confidence cutoff. Lower catches more items; higher reduces false alarms.",
+                ),
+                io.MultiCombo.Input(
+                    "protect_classes",
+                    options=RFDETR_CLASS_OPTIONS,
+                    default=list(DEFAULT_RFDETR_CLASSES),
+                    chip=True,
+                    placeholder="None (nothing protected)",
+                    tooltip=(
+                        "Items to keep unchanged (not edited). Default: glasses, hat, headband, glove, watch. "
+                        "Gloves must appear for multiple frames in a row (see Advanced: glove_min_consec_frames). "
+                        "Tip: bag_wallet, sock, shoe, and sleeve can trigger false cutouts on skirts or outfits."
+                    ),
+                ),
+                io.String.Input(
+                    "source_video_path",
+                    force_input=True,
+                    optional=True,
+                    tooltip="Optional video file path from Load Video (Fast). Lets the disk cache stay valid when you change video resolution.",
+                ),
+                io.Int.Input(
+                    "batch_size",
+                    default=8,
+                    min=1,
+                    max=32,
+                    advanced=True,
+                    tooltip="How many frames to scan at once. Higher is faster but uses more GPU memory.",
+                ),
                 io.Int.Input(
                     "glove_min_consec_frames",
                     default=3,
                     min=1,
                     max=30,
-                    tooltip="Require >= N consecutive frames for glove detections (1 = disable filter)",
+                    advanced=True,
+                    tooltip="Only keep glove detections that last at least this many frames in a row to drop brief flicker (1 turns filtering off).",
                 ),
-                io.Boolean.Input("glasses", default=True),
-                io.Boolean.Input("hat", default=True),
-                io.Boolean.Input("headband", default=True, tooltip="headband, head covering, hair accessory"),
-                io.Boolean.Input("glove", default=True, tooltip="Filtered by glove_min_consec_frames"),
-                io.Boolean.Input("watch", default=True),
-                io.Boolean.Input("leg_warmer", default=True),
-                io.Boolean.Input("tie", default=False),
-                io.Boolean.Input("belt", default=False),
-                io.Boolean.Input("tights_stockings", default=False),
-                io.Boolean.Input("sock", default=False, tooltip="Off by default (noisy on cropped shiny skirts)"),
-                io.Boolean.Input("shoe", default=False, tooltip="Off by default (enable per-clip for tall/fur boots)"),
-                io.Boolean.Input("bag_wallet", default=False, tooltip="Off by default (mislabels dangling ribbons)"),
-                io.Boolean.Input("scarf", default=False),
-                io.Boolean.Input("umbrella", default=False),
-                io.Boolean.Input("hood", default=False),
-                io.Boolean.Input("collar", default=False),
-                io.Boolean.Input("sleeve", default=False, tooltip="Off by default (bleeds into outfit sleeves)"),
                 io.Int.Input(
                     "active_frames",
                     default=0,
                     min=0,
                     max=100000,
                     optional=True,
-                    tooltip="Only detect first N frames; tail frames copy last active mask (0 = all frames)",
+                    advanced=True,
+                    tooltip="Only scan the first N frames; later padded frames copy the last scanned mask (0 = scan all frames).",
                 ),
                 io.Boolean.Input(
                     "output_native_res",
-                    default=False,
+                    default=True,
                     optional=True,
-                    tooltip="Emit masks at 384x384 (model native res, ~7x less RAM at 768x1344; MaskPrepFast upsamples per chunk)",
+                    advanced=True,
+                    tooltip="Return smaller 384x384 masks to save RAM. Prep Mask (Fast) scales them back up automatically.",
                 ),
                 io.Boolean.Input(
                     "keep_model_cached",
                     default=False,
                     optional=True,
-                    tooltip="Keep RF-DETR weights cached in RAM across runs (False frees RAM before sampling)",
+                    advanced=True,
+                    tooltip="Keep model weights in RAM between runs for faster repeats. Turn off to free RAM before generation.",
                 ),
                 io.Boolean.Input(
                     "disk_cache",
                     default=True,
                     optional=True,
-                    tooltip="Cache native-res binary mask on disk (1-bit packed PMK1) to skip reruns on res/MaskPrep/prompt changes",
+                    advanced=True,
+                    tooltip="Save masks to disk so reruns skip this node when you only change the prompt, mask prep, or resolution.",
                 ),
-                io.String.Input(
-                    "source_video_path",
-                    force_input=True,
+                io.Float.Input(
+                    "target_fps",
+                    default=0.0,
+                    min=0.0,
+                    max=120.0,
+                    step=0.5,
                     optional=True,
-                    tooltip="Optional LoadVideoFast.video_path for resolution-independent disk cache key",
+                    advanced=True,
+                    tooltip="Connect Load Video (Fast) fps so the disk cache knows which clip timing was used (0 = unset).",
                 ),
-                io.Float.Input("target_fps", default=0.0, min=0.0, max=120.0, step=0.5, optional=True),
-                io.Int.Input("skip_first_frames", default=0, min=0, max=100000, optional=True),
-                io.Int.Input("frame_load_cap", default=0, min=0, max=100000, optional=True),
+                io.Int.Input(
+                    "skip_first_frames",
+                    default=0,
+                    min=0,
+                    max=100000,
+                    optional=True,
+                    advanced=True,
+                    tooltip="Connect Load Video (Fast) skip_first_frames so the disk cache matches the trimmed start frame.",
+                ),
+                io.Int.Input(
+                    "frame_load_cap",
+                    default=0,
+                    min=0,
+                    max=100000,
+                    optional=True,
+                    advanced=True,
+                    tooltip="Optional clip length cap for the disk cache key (0 = full clip).",
+                ),
             ],
             outputs=[
-                io.Mask.Output(display_name="mask"),
+                io.Mask.Output(
+                    display_name="mask",
+                    tooltip="Mask of protected accessories (wire to Prep Mask protect_mask).",
+                ),
             ],
         )
 
@@ -344,27 +401,11 @@ class RFDetrAccessoryFast(io.ComfyNode):
         image: torch.Tensor,
         model: str = DEFAULT_RFDETR_MODEL,
         threshold: float = 0.30,
+        protect_classes: list[str] | None = None,
         batch_size: int = 8,
         glove_min_consec_frames: int = 3,
-        glasses: bool = True,
-        hat: bool = True,
-        headband: bool = True,
-        glove: bool = True,
-        watch: bool = True,
-        leg_warmer: bool = True,
-        tie: bool = False,
-        belt: bool = False,
-        tights_stockings: bool = False,
-        sock: bool = False,
-        shoe: bool = False,
-        bag_wallet: bool = False,
-        scarf: bool = False,
-        umbrella: bool = False,
-        hood: bool = False,
-        collar: bool = False,
-        sleeve: bool = False,
         active_frames: int = 0,
-        output_native_res: bool = False,
+        output_native_res: bool = True,
         keep_model_cached: bool = False,
         disk_cache: bool = True,
         source_video_path: str | None = None,
@@ -372,25 +413,7 @@ class RFDetrAccessoryFast(io.ComfyNode):
         skip_first_frames: int = 0,
         frame_load_cap: int = 0,
     ) -> io.NodeOutput:
-        always_ids, glove_enabled = resolve_rfdetr_class_ids(
-            glasses=glasses,
-            hat=hat,
-            headband=headband,
-            glove=glove,
-            watch=watch,
-            leg_warmer=leg_warmer,
-            tie=tie,
-            belt=belt,
-            tights_stockings=tights_stockings,
-            sock=sock,
-            shoe=shoe,
-            bag_wallet=bag_wallet,
-            scarf=scarf,
-            umbrella=umbrella,
-            hood=hood,
-            collar=collar,
-            sleeve=sleeve,
-        )
+        always_ids, glove_enabled = resolve_rfdetr_selection(protect_classes)
         b, h, w = int(image.shape[0]), int(image.shape[1]), int(image.shape[2])
         native_hw = (min(h, 384), min(w, 384))
         if not always_ids and not glove_enabled:

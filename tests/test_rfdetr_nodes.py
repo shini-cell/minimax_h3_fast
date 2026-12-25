@@ -20,8 +20,8 @@ from rfdetr_nodes import (
 def test_resolve_rfdetr_defaults_and_toggles():
     always, glove = resolve_rfdetr_class_ids()
     assert glove is True
-    assert always == {13, 14, 15, 18, 20}
-    assert DEFAULT_ENABLED_CLASSES == {"glasses", "hat", "headband", "glove", "watch", "leg_warmer"}
+    assert always == {13, 14, 15, 18}
+    assert DEFAULT_ENABLED_CLASSES == {"glasses", "hat", "headband", "glove", "watch"}
 
     always2, glove2 = resolve_rfdetr_class_ids(glasses=False, glove=False, shoe=True, bag_wallet=True)
     assert glove2 is False
@@ -30,6 +30,14 @@ def test_resolve_rfdetr_defaults_and_toggles():
 
     all_off = {k: False for k in RFDETR_CLASS_IDS}
     assert resolve_rfdetr_class_ids(**all_off) == (set(), False)
+
+
+def test_resolve_rfdetr_selection_empty_and_unknown():
+    from rfdetr_nodes import resolve_rfdetr_selection
+
+    assert resolve_rfdetr_selection(None) == ({13, 14, 15, 18}, True)
+    assert resolve_rfdetr_selection([]) == (set(), False)
+    assert resolve_rfdetr_selection(["glasses", "unknown_class"]) == ({13}, False)
 
 
 def test_filter_consecutive_runs():
@@ -111,16 +119,28 @@ def test_run_rfdetr_accessory_masks_temporal_glove_and_active_frames():
 def test_rfdetr_node_schema_and_all_off():
     schema = RFDetrAccessoryFast.define_schema()
     assert schema.node_id == "RFDetrAccessoryFast"
-    ids = {inp.id for inp in schema.inputs}
-    assert {"threshold", "batch_size", "glove_min_consec_frames", "active_frames"}.issubset(ids)
-    assert set(RFDETR_CLASS_IDS.keys()).issubset(ids)
+    inputs = {inp.id: inp for inp in schema.inputs}
+    assert {"threshold", "batch_size", "glove_min_consec_frames", "active_frames", "protect_classes"}.issubset(inputs.keys())
+    assert set(RFDETR_CLASS_IDS.keys()).isdisjoint(inputs.keys())
+
+    pc = inputs["protect_classes"]
+    assert pc.io_type == "COMBO"
+    assert pc.chip is True
+    assert pc.default == ["glasses", "hat", "headband", "glove", "watch"]
+    assert inputs["output_native_res"].default is True
+    assert inputs["disk_cache"].default is True
+
+    visible = {"image", "model", "threshold", "protect_classes", "source_video_path"}
+    assert {k for k, v in inputs.items() if not getattr(v, "advanced", False)} == visible
+    assert all(getattr(inputs[k], "advanced", False) is True for k in inputs if k not in visible)
 
     images = torch.zeros((2, 16, 16, 3), dtype=torch.float32)
-    all_off = {k: False for k in RFDETR_CLASS_IDS}
-    out = RFDetrAccessoryFast.execute(image=images, **all_off)[0]
+    out = RFDetrAccessoryFast.execute(image=images, protect_classes=[])[0]
     assert out.shape == (2, 16, 16)
     assert float(out.sum()) == 0.0
-    assert any(i.id == "output_native_res" and i.default is False for i in schema.inputs)
+
+    out_unknown = RFDetrAccessoryFast.execute(image=images, protect_classes=["unknown_class"])[0]
+    assert float(out_unknown.sum()) == 0.0
 
 
 def test_run_rfdetr_output_native_res_and_chunked_copy():
@@ -213,7 +233,7 @@ def test_rfdetr_cache_hit_and_param_invalidation(tmp_path, monkeypatch):
     assert calls["load"] == 2
     RFDetrAccessoryFast.execute(
         image=img2,
-        hat=False,
+        protect_classes=["glasses", "headband", "glove", "watch"],
         active_frames=2,
         disk_cache=True,
         source_video_path=str(vid),
