@@ -56,6 +56,7 @@ def test_prep_mask_erode_invert_bchw_and_node_execute():
         target_width=48,
         target_height=48,
         target_frames=5,
+        save_mask_path=False,
     )
     assert node_out[0].shape == (5, 48, 48)
     assert torch.equal(node_out[0][4], node_out[0][2])
@@ -638,3 +639,81 @@ def test_render_mask_preview_min_dim_and_frame_stride(sample_mp4: Path, tmp_path
     assert (probed["width"], probed["height"]) == (32, 24)
     assert probed["nb_frames"] == 4
     assert abs(probed["fps"] - 12.0) < 0.5
+
+
+def test_maskprep_defaults_visibility_and_tooltips():
+    from comfy_api.latest import io
+
+    schema = MaskPrepFast.define_schema()
+    inputs = {i.id: i for i in schema.inputs}
+
+    for name in ("grow", "blur", "temporal_max", "post_subtract_grow", "post_subtract_blur", "gate_grow", "gate_blur"):
+        assert inputs[name].default == 0, f"{name} default should be 0"
+    assert inputs["save_mask_path"].default is True
+    assert io.Hidden.unique_id in (schema.hidden or [])
+
+    visible_widgets = {
+        "grow", "blur", "temporal_max", "subtract_before", "subtract_after",
+        "post_subtract_grow", "post_subtract_blur", "gate_grow", "gate_blur",
+    }
+    for name in visible_widgets:
+        assert not getattr(inputs[name], "advanced", False), f"{name} must stay visible"
+
+    advanced_widgets = {
+        "threshold", "invert", "target_width", "target_height", "target_frames",
+        "extra_overrides_skin", "save_mask_path",
+    }
+    for name in advanced_widgets:
+        assert getattr(inputs[name], "advanced", False) is True, f"{name} must be advanced"
+
+    for item in [*schema.inputs, *schema.outputs]:
+        tt = getattr(item, "tooltip", "") or ""
+        assert "Exp 1a" not in tt
+        assert "post0 -> sub -> post_grow" not in tt
+
+
+def test_maskprep_rmk_fingerprint_regenerates_when_deleted(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    from types import SimpleNamespace
+    import folder_paths
+    import mask_nodes
+
+    monkeypatch.setattr(folder_paths, "get_temp_directory", lambda: str(tmp_path))
+    monkeypatch.setattr(mask_nodes, "_MASK_FILE_STATE", {})
+    monkeypatch.setattr(MaskPrepFast, "hidden", SimpleNamespace(unique_id="9916"))
+
+    assert MaskPrepFast.fingerprint_inputs(save_mask_path=False) == 0
+
+    g1 = MaskPrepFast.fingerprint_inputs(save_mask_path=True)
+    assert g1 == 1
+
+    msk = torch.ones((2, 8, 8), dtype=torch.float32)
+    _, path1 = MaskPrepFast.execute(mask=msk, save_mask_path=True)
+    assert os.path.isfile(path1)
+    assert MaskPrepFast.fingerprint_inputs(save_mask_path=True) == g1  # live file stays cached
+
+    # Deleting .rmk externally must bump generation counter exactly once
+    os.unlink(path1)
+    g2 = MaskPrepFast.fingerprint_inputs(save_mask_path=True)
+    assert g2 == g1 + 1
+
+    _, path2 = MaskPrepFast.execute(mask=msk, save_mask_path=True)
+    assert os.path.isfile(path2)
+    assert path2 != path1
+    assert MaskPrepFast.fingerprint_inputs(save_mask_path=True) == g2  # stable again
+
+    # Re-executing with new params creates fresh .rmk and unlinks superseded .rmk
+    _, path3 = MaskPrepFast.execute(mask=msk, grow=1, save_mask_path=True)
+    assert os.path.isfile(path3)
+    assert not os.path.exists(path2)
+
+
+def test_mask_preview_defaults_and_visibility():
+    schema = MaskVideoPreviewFast.define_schema()
+    inputs = {i.id: i for i in schema.inputs}
+
+    assert inputs["min_dim"].default == 512
+    assert inputs["use_gpu_codec"].default is False
+
+    visible = {"mask", "video", "source_video_path", "fps", "filename_prefix", "save_output", "color"}
+    assert {k for k, v in inputs.items() if not getattr(v, "advanced", False)} == visible
+    assert all(getattr(inputs[k], "advanced", False) is True for k in inputs if k not in visible)

@@ -447,8 +447,8 @@ def prep_mask_single_channel(
     target_height: int = 0,
     target_frames: int = 0,
     threshold: float = 0.5,
-    grow: int = 32,
-    blur: int = 16,
+    grow: int = 0,
+    blur: int = 0,
     invert: bool = False,
     extra_mask: torch.Tensor | None = None,
     temporal_max: int = 0,
@@ -770,31 +770,42 @@ import time
 
 _RAW_MASK_MAGIC = b"RMK1"
 _RAW_MASK_HEADER = struct.Struct("<4sIII")
+_MASK_FILE_STATE: dict[str, tuple[str, int]] = {}
 
 
 def write_raw_mask_u8(mask: torch.Tensor, path: str, chunk_size: int = 16) -> str:
-    """Write a [N, H, W] float mask tensor to disk as raw uint8 with a 16-byte header."""
+    """Atomically write a [N, H, W] float mask tensor to disk as raw uint8 with a 16-byte header."""
     m3 = _to_3d_mask(mask)
     n, h, w = int(m3.shape[0]), int(m3.shape[1]), int(m3.shape[2])
     parent = os.path.dirname(os.path.abspath(path))
     if parent:
         os.makedirs(parent, exist_ok=True)
-    with open(path, "wb") as f:
-        f.write(_RAW_MASK_HEADER.pack(_RAW_MASK_MAGIC, n, h, w))
-        for s in range(0, n, chunk_size):
-            e = min(s + chunk_size, n)
-            arr = (
-                m3[s:e]
-                .detach()
-                .cpu()
-                .clamp(0.0, 1.0)
-                .mul(255.0)
-                .round()
-                .to(torch.uint8)
-                .contiguous()
-                .numpy()
-            )
-            f.write(memoryview(arr))
+    tmp_path = f"{path}.tmp.{os.getpid()}.{time.time_ns()}"
+    try:
+        with open(tmp_path, "wb") as f:
+            f.write(_RAW_MASK_HEADER.pack(_RAW_MASK_MAGIC, n, h, w))
+            for s in range(0, n, chunk_size):
+                e = min(s + chunk_size, n)
+                arr = (
+                    m3[s:e]
+                    .detach()
+                    .cpu()
+                    .clamp(0.0, 1.0)
+                    .mul(255.0)
+                    .round()
+                    .to(torch.uint8)
+                    .contiguous()
+                    .numpy()
+                )
+                f.write(memoryview(arr))
+        os.replace(tmp_path, path)
+    except BaseException:
+        if os.path.exists(tmp_path):
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+        raise
     return str(path)
 
 
@@ -844,53 +855,191 @@ class MaskPrepFast(io.ComfyNode):
     """Single-channel mask resize, threshold, grow/erode, blur, invert, and tail padding."""
 
     @classmethod
+    def _node_key(cls) -> str:
+        hidden = getattr(cls, "hidden", None)
+        return str(getattr(hidden, "unique_id", None) or "_default")
+
+    @classmethod
+    def fingerprint_inputs(cls, save_mask_path: bool = True, **kwargs) -> int:
+        if not save_mask_path:
+            return 0
+        key = cls._node_key()
+        prev = _MASK_FILE_STATE.get(key)
+        if prev is not None:
+            path, gen = prev
+            if path and os.path.isfile(path) and os.path.getsize(path) >= _RAW_MASK_HEADER.size:
+                return gen
+            next_gen = gen + 1
+            _MASK_FILE_STATE[key] = (path, next_gen)
+            return next_gen
+        _MASK_FILE_STATE[key] = ("", 1)
+        return 1
+
+    @classmethod
     def define_schema(cls) -> io.Schema:
         return io.Schema(
             node_id="MaskPrepFast",
             display_name="Prep Mask (Fast 1-ch)",
             category="mask/minimax",
             inputs=[
-                io.AnyType.Input("mask"),
-                io.Int.Input("grow", default=32, min=-512, max=512),
-                io.Int.Input("blur", default=16, min=0, max=512),
-                io.Float.Input("threshold", default=0.5, min=0.0, max=1.0, step=0.01),
-                io.Boolean.Input("invert", default=False),
-                io.Int.Input("target_width", default=0, min=0, max=8192, optional=True),
-                io.Int.Input("target_height", default=0, min=0, max=8192, optional=True),
-                io.Int.Input("target_frames", default=0, min=0, max=100000, optional=True),
-                io.Mask.Input("extra_mask", optional=True),
-                io.Int.Input("temporal_max", default=0, min=0, max=7, optional=True,
-                             tooltip="Sliding temporal max window (0=off, 3=max of t-1..t+1 to fill 1-frame flicker)"),
-                io.Mask.Input("skin_mask", optional=True,
-                              tooltip="Base skin/hair/limbs mask subtracted before/after grow (cleared where extra_mask is active if extra_overrides_skin=True)"),
-                io.Mask.Input("protect_mask", optional=True,
-                              tooltip="Hard protection mask (e.g. RFDetrAccessoryFast) subtracted unconditionally"),
-                io.Mask.Input("protect_mask_2", optional=True,
-                              tooltip="Second hard protection mask (e.g. SegFormerClothesFast FASHN protect_mask) unioned on-the-fly with protect_mask"),
-                io.Mask.Input("apparel_moved_mask", optional=True,
-                              tooltip="Exp 1a moved Apparel CCs from Sapiens2SegFast; stays protected even when extra_overrides_skin=True"),
-                io.Mask.Input("gate_mask", optional=True,
-                              tooltip="Optional foreground gate multiplied after grow/blur and before Pass 2 subtract_after (post0 -> sub -> post_grow)"),
-                io.Boolean.Input("extra_overrides_skin", default=False, optional=True,
-                                 tooltip="When True with extra_mask (e.g. FASHN clothing union), clears skin_mask at extra_mask pixels while keeping apparel_moved_mask & protect_mask locked"),
-                io.Boolean.Input("subtract_before", default=True, optional=True,
-                                 tooltip="Pass 1: subtract protected pixels before temporal_max/grow/blur"),
-                io.Boolean.Input("subtract_after", default=True, optional=True,
-                                 tooltip="Pass 2: re-subtract protected pixels after grow/blur"),
-                io.Int.Input("post_subtract_grow", default=0, min=0, max=64, optional=True,
-                             tooltip="Elliptical dilate radius (px) after Pass 2 subtraction (0=off)"),
-                io.Int.Input("post_subtract_blur", default=0, min=0, max=64, optional=True,
-                             tooltip="Gaussian blur radius (px) after post_subtract_grow (0=off)"),
-                io.Boolean.Input("save_mask_path", default=False, optional=True,
-                                 tooltip="Write prepared mask to a temp uint8 file for disk streaming in MiniMaxH3StreamDecodeSave (~4 MiB RAM during sampling)"),
-                io.Int.Input("gate_grow", default=0, min=0, max=128, optional=True,
-                             tooltip="Elliptical dilate radius (px) applied to gate_mask before Pass 2 protect subtraction (0=off)"),
-                io.Int.Input("gate_blur", default=0, min=0, max=128, optional=True,
-                             tooltip="Gaussian blur radius (px) applied to gate_mask before Pass 2 protect subtraction (0=off)"),
+                io.AnyType.Input("mask", tooltip="Main edit mask to prepare (e.g. from Sapiens2)."),
+                io.Int.Input(
+                    "grow",
+                    default=0,
+                    min=-512,
+                    max=512,
+                    tooltip="Expand (+) or shrink (-) the mask edge in pixels before blurring (0 = no change).",
+                ),
+                io.Int.Input(
+                    "blur",
+                    default=0,
+                    min=0,
+                    max=512,
+                    tooltip="Soften the mask edge with Gaussian blur in pixels (0 = sharp edge).",
+                ),
+                io.Int.Input(
+                    "temporal_max",
+                    default=0,
+                    min=0,
+                    max=7,
+                    optional=True,
+                    tooltip="Fill brief flicker by combining neighboring frames (0 = off, 3 = previous/current/next frame).",
+                ),
+                io.Boolean.Input(
+                    "subtract_before",
+                    default=True,
+                    optional=True,
+                    tooltip="Remove protected skin/accessory pixels before growing and blurring the mask.",
+                ),
+                io.Boolean.Input(
+                    "subtract_after",
+                    default=True,
+                    optional=True,
+                    tooltip="Remove protected skin/accessory pixels again after growing/blurring so they stay locked.",
+                ),
+                io.Int.Input(
+                    "post_subtract_grow",
+                    default=0,
+                    min=0,
+                    max=64,
+                    optional=True,
+                    tooltip="Slightly expand the mask (in pixels) after the final protect subtraction to close tiny gaps (0 = off).",
+                ),
+                io.Int.Input(
+                    "post_subtract_blur",
+                    default=0,
+                    min=0,
+                    max=64,
+                    optional=True,
+                    tooltip="Soften the edge (in pixels) after post_subtract_grow (0 = sharp).",
+                ),
+                io.Int.Input(
+                    "gate_grow",
+                    default=0,
+                    min=0,
+                    max=128,
+                    optional=True,
+                    tooltip="Expand the foreground person gate_mask in pixels before applying it (0 = off).",
+                ),
+                io.Int.Input(
+                    "gate_blur",
+                    default=0,
+                    min=0,
+                    max=128,
+                    optional=True,
+                    tooltip="Soften the foreground person gate_mask edge in pixels before applying it (0 = sharp).",
+                ),
+                io.Mask.Input(
+                    "extra_mask",
+                    optional=True,
+                    tooltip="Optional second edit mask to merge with the main mask (e.g. from SegFormer/FASHN).",
+                ),
+                io.Mask.Input(
+                    "skin_mask",
+                    optional=True,
+                    tooltip="Protected skin, hair, and limbs mask from Sapiens2. Can be overridden by extra_mask when extra_overrides_skin is on.",
+                ),
+                io.Mask.Input(
+                    "protect_mask",
+                    optional=True,
+                    tooltip="Hard protection mask that is always removed from edits (e.g. RF-DETR accessories).",
+                ),
+                io.Mask.Input(
+                    "protect_mask_2",
+                    optional=True,
+                    tooltip="Second hard protection mask combined with protect_mask (e.g. SegFormer/FASHN protect_mask).",
+                ),
+                io.Mask.Input(
+                    "apparel_moved_mask",
+                    optional=True,
+                    tooltip="Floating accessories moved into skin_mask by Sapiens2; stays protected even if extra_overrides_skin is on.",
+                ),
+                io.Mask.Input(
+                    "gate_mask",
+                    optional=True,
+                    tooltip="Optional main-person mask applied after grow/blur and before final protect subtraction and post_subtract_grow.",
+                ),
+                io.Float.Input(
+                    "threshold",
+                    default=0.5,
+                    min=0.0,
+                    max=1.0,
+                    step=0.01,
+                    advanced=True,
+                    tooltip="Cutoff for turning soft masks into on/off pixels before grow/blur.",
+                ),
+                io.Boolean.Input(
+                    "invert",
+                    default=False,
+                    advanced=True,
+                    tooltip="Flip the mask so edited areas become protected and protected areas become edited.",
+                ),
+                io.Int.Input(
+                    "target_width",
+                    default=0,
+                    min=0,
+                    max=8192,
+                    optional=True,
+                    advanced=True,
+                    tooltip="Output width in pixels (0 = match input mask).",
+                ),
+                io.Int.Input(
+                    "target_height",
+                    default=0,
+                    min=0,
+                    max=8192,
+                    optional=True,
+                    advanced=True,
+                    tooltip="Output height in pixels (0 = match input mask).",
+                ),
+                io.Int.Input(
+                    "target_frames",
+                    default=0,
+                    min=0,
+                    max=100000,
+                    optional=True,
+                    advanced=True,
+                    tooltip="Output frame count; extra frames repeat the last frame (0 = match input mask).",
+                ),
+                io.Boolean.Input(
+                    "extra_overrides_skin",
+                    default=False,
+                    optional=True,
+                    advanced=True,
+                    tooltip="Let extra_mask edit pixels that skin_mask tried to protect (accessories in apparel_moved_mask and protect_mask stay locked).",
+                ),
+                io.Boolean.Input(
+                    "save_mask_path",
+                    default=True,
+                    optional=True,
+                    advanced=True,
+                    tooltip="Save the prepared mask to a temporary file so Stream Decode & Save can stream it from disk and use less RAM.",
+                ),
             ],
+            hidden=[io.Hidden.unique_id],
             outputs=[
-                io.Mask.Output(display_name="mask"),
-                io.String.Output(display_name="mask_path"),
+                io.Mask.Output(display_name="mask", tooltip="Prepared edit mask tensor."),
+                io.String.Output(display_name="mask_path", tooltip="Path to the temp disk mask file (wire to Stream Decode & Save mask_path)."),
             ],
         )
 
@@ -898,8 +1047,8 @@ class MaskPrepFast(io.ComfyNode):
     def execute(
         cls,
         mask: torch.Tensor,
-        grow: int = 32,
-        blur: int = 16,
+        grow: int = 0,
+        blur: int = 0,
         threshold: float = 0.5,
         invert: bool = False,
         target_width: int = 0,
@@ -917,7 +1066,7 @@ class MaskPrepFast(io.ComfyNode):
         subtract_after: bool = True,
         post_subtract_grow: int = 0,
         post_subtract_blur: int = 0,
-        save_mask_path: bool = False,
+        save_mask_path: bool = True,
         gate_grow: int = 0,
         gate_blur: int = 0,
     ) -> io.NodeOutput:
@@ -948,8 +1097,19 @@ class MaskPrepFast(io.ComfyNode):
         mask_path = ""
         if save_mask_path:
             tmp_dir = folder_paths.get_temp_directory()
-            mask_path = os.path.join(tmp_dir, f"minimax_mask_{time.time_ns()}.rmk")
+            node_key = cls._node_key()
+            safe_id = re.sub(r"[^A-Za-z0-9_-]", "_", node_key)
+            mask_path = os.path.join(tmp_dir, f"minimax_mask_{safe_id}_{time.time_ns()}.rmk")
             write_raw_mask_u8(out_mask, mask_path)
+            prev = _MASK_FILE_STATE.get(node_key)
+            prev_path = prev[0] if prev is not None else ""
+            gen = prev[1] if prev is not None else 1
+            _MASK_FILE_STATE[node_key] = (mask_path, gen)
+            if prev_path and prev_path != mask_path and os.path.isfile(prev_path):
+                try:
+                    os.unlink(prev_path)
+                except OSError:
+                    pass
         return io.NodeOutput(out_mask, mask_path)
 
 
@@ -964,28 +1124,102 @@ class MaskVideoPreviewFast(io.ComfyNode):
             category="mask/minimax",
             is_output_node=True,
             inputs=[
-                io.Mask.Input("mask"),
-                io.Float.Input("fps", default=24.0, min=0.1, max=240.0, step=0.1),
-                io.String.Input("filename_prefix", default="preview"),
-                io.Int.Input("crf", default=23, min=0, max=51),
-                io.Boolean.Input("save_output", default=False),
-                io.String.Input("color", default="8, 143, 143"),
-                io.Image.Input("video", optional=True),
-                io.Int.Input("active_frames", default=0, min=0, max=100000, optional=True),
-                io.Boolean.Input("save_metadata", default=True, optional=True),
-                io.Boolean.Input("use_gpu_codec", default=False, optional=True,
-                                 tooltip="Use NVIDIA NVENC (h264_nvenc -preset p1) when available; default False uses faster libx264 ultrafast+zerolatency"),
-                io.String.Input("source_video_path", force_input=True, optional=True,
-                                tooltip="Stream overlay frames from disk via ffmpeg instead of pinning LoadVideoFast.images in RAM"),
-                io.Int.Input("skip_first_frames", default=0, min=0, max=100000, optional=True,
-                             tooltip="Matches LoadVideoFast skip_first_frames when streaming from source_video_path"),
-                io.Int.Input("min_dim", default=768, min=0, max=4096, optional=True,
-                             tooltip="Cap shortest preview edge in pixels (0 = full resolution; 768 -> 768x1364, 1364x768, 768x768)"),
-                io.Int.Input("frame_stride", default=1, min=1, max=16, optional=True,
-                             tooltip="Render every Nth frame at fps/N (1 = all frames, 2 = half frame rate)"),
+                io.Mask.Input("mask", tooltip="Mask to preview as a colored overlay or black-and-white video."),
+                io.Float.Input(
+                    "fps",
+                    default=24.0,
+                    min=0.1,
+                    max=240.0,
+                    step=0.1,
+                    tooltip="Playback frame rate for the preview video.",
+                ),
+                io.String.Input(
+                    "filename_prefix",
+                    default="preview",
+                    tooltip="Name prefix for the saved preview video file.",
+                ),
+                io.Boolean.Input(
+                    "save_output",
+                    default=False,
+                    tooltip="Save to the output folder instead of the temporary preview folder.",
+                ),
+                io.String.Input(
+                    "color",
+                    default="8, 143, 143",
+                    tooltip="Overlay tint color as 'R, G, B' (0-255 each).",
+                ),
+                io.Image.Input(
+                    "video",
+                    optional=True,
+                    tooltip="Optional video frames to draw the mask over. Prefer source_video_path to save RAM.",
+                ),
+                io.String.Input(
+                    "source_video_path",
+                    force_input=True,
+                    optional=True,
+                    tooltip="Stream background frames directly from disk instead of keeping the full video in RAM.",
+                ),
+                io.Int.Input(
+                    "crf",
+                    default=23,
+                    min=0,
+                    max=51,
+                    advanced=True,
+                    tooltip="Video compression quality (lower = sharper, larger file).",
+                ),
+                io.Int.Input(
+                    "min_dim",
+                    default=512,
+                    min=0,
+                    max=4096,
+                    optional=True,
+                    advanced=True,
+                    tooltip="Shrink the shorter preview edge to at most this many pixels for faster encoding (0 = full size).",
+                ),
+                io.Int.Input(
+                    "frame_stride",
+                    default=1,
+                    min=1,
+                    max=16,
+                    optional=True,
+                    advanced=True,
+                    tooltip="Render every Nth frame to preview faster (1 = all frames, 2 = half the frames).",
+                ),
+                io.Boolean.Input(
+                    "save_metadata",
+                    default=True,
+                    optional=True,
+                    advanced=True,
+                    tooltip="Embed workflow metadata in the preview MP4 and a sidecar PNG.",
+                ),
+                io.Boolean.Input(
+                    "use_gpu_codec",
+                    default=False,
+                    optional=True,
+                    advanced=True,
+                    tooltip="Use NVIDIA hardware encoding if available. Off uses faster CPU encoding for previews.",
+                ),
+                io.Int.Input(
+                    "active_frames",
+                    default=0,
+                    min=0,
+                    max=100000,
+                    optional=True,
+                    advanced=True,
+                    tooltip="Only preview the first N frames (0 = all frames).",
+                ),
+                io.Int.Input(
+                    "skip_first_frames",
+                    default=0,
+                    min=0,
+                    max=100000,
+                    optional=True,
+                    advanced=True,
+                    tooltip="Match Load Video (Fast) skip_first_frames when streaming from source_video_path.",
+                ),
             ],
             hidden=[io.Hidden.prompt, io.Hidden.extra_pnginfo],
-            outputs=[io.String.Output(display_name="video_path")],
+            outputs=[io.String.Output(display_name="video_path", tooltip="Path to the rendered preview MP4.")],
         )
 
     @classmethod
@@ -1003,7 +1237,7 @@ class MaskVideoPreviewFast(io.ComfyNode):
         use_gpu_codec: bool = False,
         source_video_path: str | None = None,
         skip_first_frames: int = 0,
-        min_dim: int = 768,
+        min_dim: int = 512,
         frame_stride: int = 1,
     ) -> io.NodeOutput:
         mask3 = _to_3d_mask(mask)
