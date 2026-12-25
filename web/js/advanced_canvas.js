@@ -38,75 +38,8 @@ function collectAdvancedNames(nodeData) {
     return names;
 }
 
-function buildAdvancedToggleWidget(node, count) {
-    const w = {
-        name: TOGGLE_WIDGET_NAME,
-        type: "minimax.advanced_toggle",
-        value: null,
-        serialize: false,
-        options: { serialize: false, canvasOnly: true, hideInPanel: true },
-        computeSize(width) {
-            return [width, 20];
-        },
-        draw(ctx, targetNode, widgetWidth, y, H) {
-            const LG = globalThis.LiteGraph;
-            if (LG?.vueNodesMode) return;
-            const n = targetNode || node;
-            const expanded = Boolean(n.showAdvanced);
-            const showText =
-                (app.canvas?.ds?.scale ?? 1) >= (app.canvas?.low_quality_zoom_threshold ?? 0.5);
-            const margin = 15;
-            ctx.save();
-            ctx.fillStyle = expanded
-                ? (LG?.WIDGET_BGCOLOR || "#2a2a32")
-                : "rgba(128,128,128,0.12)";
-            ctx.strokeStyle = expanded
-                ? (LG?.WIDGET_ADVANCED_OUTLINE_COLOR || "#60a5fa")
-                : (LG?.WIDGET_OUTLINE_COLOR || "#666");
-            ctx.beginPath();
-            if (showText && ctx.roundRect) {
-                ctx.roundRect(margin, y + 1, widgetWidth - margin * 2, H - 2, [4]);
-            } else {
-                ctx.rect(margin, y + 1, widgetWidth - margin * 2, H - 2);
-            }
-            ctx.fill();
-            if (showText) {
-                ctx.stroke();
-                ctx.fillStyle = LG?.WIDGET_SECONDARY_TEXT_COLOR || "#bbb";
-                ctx.font = "11px Arial, sans-serif";
-                ctx.textAlign = "center";
-                const label = expanded
-                    ? `▾ Hide Advanced (${count})`
-                    : `▸ Show Advanced (${count})`;
-                ctx.fillText(label, widgetWidth * 0.5, y + H * 0.68);
-            }
-            ctx.restore();
-        },
-        mouse(event, _pos, targetNode) {
-            if (event.type === "pointerdown") {
-                const n = targetNode || node;
-                if (typeof n.toggleAdvanced === "function") {
-                    n.graph?.beforeChange?.();
-                    n.toggleAdvanced();
-                    n.graph?.afterChange?.();
-                    if (!n.showAdvanced && !PREVIEW_NODES.has(n.comfyClass || n.type)) {
-                        const computed = n.computeSize?.();
-                        if (computed) {
-                            n.setSize([Math.max(n.size?.[0] ?? 0, computed[0]), computed[1]]);
-                        }
-                    }
-                    n.setDirtyCanvas?.(true, true);
-                }
-                return true;
-            }
-            return false;
-        },
-    };
-    return w;
-}
-
 function isPreviewWidget(w) {
-    if (!w) return false;
+    if (!w || w.name === TOGGLE_WIDGET_NAME) return false;
     const name = (w.name || "").toLowerCase();
     return (
         name === "$$canvas-image-preview" ||
@@ -115,6 +48,18 @@ function isPreviewWidget(w) {
         w.type === "preview" ||
         w.type === "IMAGE_PREVIEW"
     );
+}
+
+function syncNodeSize(node) {
+    if (node.showAdvanced) {
+        node.expandToFitContent?.();
+    } else if (!PREVIEW_NODES.has(node.comfyClass || node.type)) {
+        const computed = node.computeSize?.();
+        if (computed) {
+            node.setSize([Math.max(node.size?.[0] ?? 0, computed[0]), computed[1]]);
+        }
+    }
+    node.setDirtyCanvas?.(true, true);
 }
 
 function applyAdvancedCanvas(node, advancedNames) {
@@ -134,27 +79,55 @@ function applyAdvancedCanvas(node, advancedNames) {
     }
     if (count === 0) return;
 
-    const previewIdx = node.widgets.findIndex((w) => w?.name !== TOGGLE_WIDGET_NAME && isPreviewWidget(w));
-    const targetIdx = previewIdx === -1 ? node.widgets.length : previewIdx;
-    const existingIdx = node.widgets.findIndex((w) => w?.name === TOGGLE_WIDGET_NAME);
-    if (existingIdx === -1) {
-        node.widgets.splice(targetIdx, 0, buildAdvancedToggleWidget(node, count));
+    let toggle = node.widgets.find((w) => w?.name === TOGGLE_WIDGET_NAME);
+    if (!toggle) {
+        toggle = node.addWidget(
+            "toggle",
+            TOGGLE_WIDGET_NAME,
+            Boolean(node.showAdvanced),
+            (val) => {
+                const show = Boolean(val);
+                if (Boolean(node.showAdvanced) === show) return;
+                node.graph?.beforeChange?.();
+                node.showAdvanced = show;
+                node.graph?.incrementVersion?.();
+                node.graph?.afterChange?.();
+                syncNodeSize(node);
+            },
+            {
+                serialize: false,
+                canvasOnly: true,
+                hideInPanel: true,
+                on: "shown",
+                off: "hidden",
+            }
+        );
+        toggle.label = `Show Advanced (${count})`;
+        toggle.serialize = false;
         changed = true;
-    } else if (existingIdx !== targetIdx && existingIdx !== targetIdx - 1) {
-        const [toggle] = node.widgets.splice(existingIdx, 1);
-        const insertAt = previewIdx === -1 ? node.widgets.length : Math.max(0, node.widgets.findIndex((w) => isPreviewWidget(w)));
-        node.widgets.splice(insertAt, 0, toggle);
+    } else {
+        toggle.value = Boolean(node.showAdvanced);
+        toggle.label = `Show Advanced (${count})`;
+    }
+
+    // Place toggle right before the first preview widget (or at end if no preview)
+    const curIdx = node.widgets.indexOf(toggle);
+    const previewIdx = node.widgets.findIndex((w) => isPreviewWidget(w));
+    const targetIdx = previewIdx === -1 ? node.widgets.length - 1 : previewIdx;
+    if (curIdx !== -1 && previewIdx !== -1 && curIdx > previewIdx) {
+        node.widgets.splice(curIdx, 1);
+        const insIdx = node.widgets.findIndex((w) => isPreviewWidget(w));
+        node.widgets.splice(insIdx, 0, toggle);
+        changed = true;
+    } else if (curIdx !== -1 && previewIdx === -1 && curIdx !== targetIdx) {
+        node.widgets.splice(curIdx, 1);
+        node.widgets.push(toggle);
         changed = true;
     }
 
-    if (!changed) return;
-    if (!node.showAdvanced && !PREVIEW_NODES.has(node.comfyClass || node.type)) {
-        const computed = node.computeSize?.();
-        if (computed) {
-            node.setSize([Math.max(node.size?.[0] ?? 0, computed[0]), computed[1]]);
-        }
+    if (changed) {
+        syncNodeSize(node);
     }
-    node.setDirtyCanvas?.(true, true);
 }
 
 app.registerExtension({
@@ -163,11 +136,22 @@ app.registerExtension({
         if (!OUR_NODES.has(nodeData?.name)) return;
         const advancedNames = collectAdvancedNames(nodeData);
 
+        const origToggleAdvanced = nodeType.prototype.toggleAdvanced;
+        if (typeof origToggleAdvanced === "function") {
+            nodeType.prototype.toggleAdvanced = function (...args) {
+                const res = origToggleAdvanced.apply(this, args);
+                const toggle = this.widgets?.find((w) => w?.name === TOGGLE_WIDGET_NAME);
+                if (toggle) {
+                    toggle.value = Boolean(this.showAdvanced);
+                }
+                return res;
+            };
+        }
+
         const origCreated = nodeType.prototype.onNodeCreated;
         nodeType.prototype.onNodeCreated = function (...args) {
             const res = origCreated?.apply(this, args);
             applyAdvancedCanvas(this, advancedNames);
-            // ComfyUI can attach widget options right after onNodeCreated
             Promise.resolve().then(() => applyAdvancedCanvas(this, advancedNames));
             return res;
         };
