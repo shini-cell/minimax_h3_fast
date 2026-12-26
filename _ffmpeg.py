@@ -6,11 +6,13 @@ import ctypes
 import json
 import math
 import os
+import queue
 import re
 import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 from datetime import datetime
 from typing import Any
 
@@ -384,10 +386,10 @@ def rgb_to_yuv_bytes(clamped_rgb: torch.Tensor, pix_fmt: str) -> np.ndarray:
 
 
 def bt709_output_vf_args() -> list[str]:
-    """Build RGB->YUV BT.709 TV-range filter and stream color tags."""
+    """Build RGB->YUV BT.709 TV-range filter (padded to even dims) and stream color tags."""
     return [
         "-vf",
-        "scale=out_color_matrix=bt709",
+        "scale=out_color_matrix=bt709,pad=ceil(iw/2)*2:ceil(ih/2)*2",
         *bt709_color_tags(),
     ]
 
@@ -512,7 +514,7 @@ def mux_audio_and_metadata(
 
         meta_args: list[str] = []
         if meta_path is not None:
-            cmd.extend(["-i", meta_path])
+            cmd.extend(["-f", "ffmetadata", "-i", meta_path])
             meta_args.extend(["-map_metadata", str(next_idx), "-movflags", "+faststart+use_metadata_tags"])
         else:
             meta_args.extend(["-movflags", "+faststart"])
@@ -742,7 +744,12 @@ class FfmpegFrameReader:
             scale_flags=scale_flags,
             frame_stride=frame_stride,
         )
-        self._proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=self._stderr_file)
+        try:
+            self._proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=self._stderr_file)
+        except BaseException:
+            self._mv.release()
+            self._stderr_file.close()
+            raise
 
     def read_chunk(self, count: int) -> torch.Tensor:
         """Read exactly `count` float32 RGB frames [count, H, W, 3] in [0, 1], padding last frame at EOF."""
@@ -834,3 +841,77 @@ class FfmpegFrameReader:
 
     def __exit__(self, *exc_info: object) -> None:
         self.close()
+
+
+class _PipeWriter:
+    """1-thread bounded interrupt-aware writer to an FFmpeg stdin pipe."""
+
+    def __init__(self, stream, qsize: int = 2) -> None:
+        self._stream = stream
+        self._q: queue.Queue = queue.Queue(maxsize=max(1, int(qsize)))
+        self._stop = threading.Event()
+        self.broken_pipe = False
+        self.error: BaseException | None = None
+        self._thread = threading.Thread(target=self._run, daemon=True)
+        self._thread.start()
+
+    def _run(self) -> None:
+        try:
+            while True:
+                try:
+                    arr = self._q.get(timeout=0.1)
+                except queue.Empty:
+                    if self._stop.is_set():
+                        break
+                    continue
+                if arr is None:
+                    break
+                try:
+                    self._stream.write(memoryview(arr))
+                except (BrokenPipeError, OSError):
+                    self.broken_pipe = True
+                    break
+        except BaseException as exc:
+            self.error = exc
+
+    def write(self, arr: np.ndarray) -> bool:
+        if self.broken_pipe or self._stop.is_set():
+            return False
+        if self.error is not None:
+            raise self.error
+        while True:
+            if self.broken_pipe or self._stop.is_set():
+                return False
+            if self.error is not None:
+                raise self.error
+            try:
+                self._q.put(arr, timeout=0.1)
+                return True
+            except queue.Full:
+                check_interrupted()
+                continue
+
+    def close(self) -> None:
+        while not self.broken_pipe and self.error is None and not self._stop.is_set():
+            try:
+                self._q.put(None, timeout=0.1)
+                break
+            except queue.Full:
+                check_interrupted()
+                continue
+        self._thread.join()
+        if self.error is not None:
+            raise self.error
+
+    def abort(self, timeout: float = 2.0) -> None:
+        self._stop.set()
+        while True:
+            try:
+                self._q.get_nowait()
+            except queue.Empty:
+                break
+        try:
+            self._q.put_nowait(None)
+        except queue.Full:
+            pass
+        self._thread.join(timeout=timeout)

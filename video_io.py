@@ -16,6 +16,7 @@ from comfy_api.latest import io, ui
 
 try:
     from ._ffmpeg import (
+        _PipeWriter,
         _encode_audio_f32le,
         bt709_color_tags,
         bt709_input_args,
@@ -41,6 +42,7 @@ try:
     from ._mask_cache import file_size_safe, format_bytes_short, format_duration_short, preview_with_status
 except ImportError:
     from _ffmpeg import (
+        _PipeWriter,
         _encode_audio_f32le,
         bt709_color_tags,
         bt709_input_args,
@@ -93,6 +95,15 @@ def _estimate_frame_count(
     return max(1, est_frames)
 
 
+def _available_ram_bytes() -> int:
+    """Return available system RAM in bytes, or 0 if unavailable."""
+    try:
+        import psutil
+        return int(psutil.virtual_memory().available)
+    except Exception:
+        return 0
+
+
 def _extract_audio(
     video_path: str,
     out_fps: float,
@@ -100,15 +111,21 @@ def _extract_audio(
     orig_frames: int,
     padded_frames: int,
 ) -> dict | None:
-    cmd = [find_ffmpeg(), "-v", "error"]
+    dur_s = orig_frames / out_fps
     if skip_first_frames > 0:
-        cmd.extend(["-ss", f"{skip_first_frames / out_fps:.6f}"])
-    cmd.extend([
-        "-t",
-        f"{orig_frames / out_fps:.6f}",
+        start_s = skip_first_frames / out_fps
+        af = f"atrim=start={start_s:.6f}:duration={dur_s:.6f},asetpts=PTS-STARTPTS"
+    else:
+        af = f"atrim=duration={dur_s:.6f},asetpts=PTS-STARTPTS"
+    cmd = [
+        find_ffmpeg(),
+        "-v",
+        "error",
         "-i",
         str(video_path),
         "-vn",
+        "-af",
+        af,
         "-f",
         "f32le",
         "-ac",
@@ -116,7 +133,7 @@ def _extract_audio(
         "-ar",
         "44100",
         "pipe:1",
-    ])
+    ]
     proc = run_cancellable_subprocess(cmd, capture_stdout=True)
     if proc.returncode != 0:
         raise RuntimeError(
@@ -130,7 +147,9 @@ def _extract_audio(
     arr = np.frombuffer(raw[:usable], dtype="<f4").copy().reshape(-1, 2).T
     wav = torch.from_numpy(arr).to(dtype=torch.float32).unsqueeze(0).contiguous()
     target_samples = round(padded_frames / out_fps * 44100)
-    if wav.shape[-1] < target_samples:
+    if wav.shape[-1] > target_samples:
+        wav = wav[..., :target_samples].contiguous()
+    elif wav.shape[-1] < target_samples:
         pad = torch.zeros((1, 2, target_samples - wav.shape[-1]), dtype=torch.float32)
         wav = torch.cat([wav, pad], dim=-1)
     return {"waveform": wav, "sample_rate": 44100}
@@ -158,7 +177,15 @@ def load_video_frames_padded(
 
     frame_shape = (th, tw) if as_mask else (th, tw, 3)
     frame_bytes = th * tw * (1 if as_mask else 3)
-    buf = torch.empty((est_pad, *frame_shape), dtype=torch.float32)
+    avail_ram = _available_ram_bytes()
+    prealloc_budget = max(256 * 1024**2, avail_ram // 2) if avail_ram > 0 else 2 * 1024**3
+    est_bytes = est_pad * frame_bytes * 4
+    if est_bytes <= prealloc_budget:
+        buf: torch.Tensor | None = torch.empty((est_pad, *frame_shape), dtype=torch.float32)
+        est_pad_alloc = est_pad
+    else:
+        buf = None
+        est_pad_alloc = 0
 
     pix_fmt = "gray" if as_mask else "rgb24"
     cmd = build_decode_video_cmd(
@@ -180,9 +207,10 @@ def load_video_frames_padded(
     overflow: list[torch.Tensor] = []
     actual = 0
     truncated_len: int | None = None
-    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    stderr_file = tempfile.TemporaryFile()
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=stderr_file)
     try:
-        assert proc.stdout is not None and proc.stderr is not None
+        assert proc.stdout is not None
         while True:
             check_interrupted()
             got = read_exact_into(proc.stdout, mv)
@@ -191,8 +219,8 @@ def load_video_frames_padded(
             got_f = got // frame_bytes
             rem = got % frame_bytes
             if got_f > 0:
-                fit = min(got_f, max(0, est_pad - actual))
-                if fit > 0:
+                fit = min(got_f, max(0, est_pad_alloc - actual)) if buf is not None else 0
+                if fit > 0 and buf is not None:
                     buf[actual : actual + fit].copy_(chunk_t[:fit]).div_(255.0)
                 if fit < got_f:
                     for i in range(fit, got_f):
@@ -206,19 +234,18 @@ def load_video_frames_padded(
             if got < len(mv):
                 break
         proc.stdout.close()
-        stderr_bytes = proc.stderr.read()
-        proc.stderr.close()
         returncode = proc.wait()
+        stderr_file.seek(0)
+        stderr_bytes = stderr_file.read()
     except BaseException:
         if proc.stdout is not None and not proc.stdout.closed:
             proc.stdout.close()
         if proc.poll() is None:
             proc.kill()
-        if proc.stderr is not None and not proc.stderr.closed:
-            proc.stderr.close()
         proc.wait()
         raise
     finally:
+        stderr_file.close()
         mv.release()
 
     if returncode != 0:
@@ -234,14 +261,19 @@ def load_video_frames_padded(
         pbar.update_absolute(actual, total=actual)
 
     padded_frames = pad_17k5(actual) if pad_to_17k5 else actual
-    if overflow or padded_frames > est_pad:
+    if buf is None:
         out = torch.empty((padded_frames, *frame_shape), dtype=torch.float32)
-        keep = min(actual, est_pad)
+        for i, ov in enumerate(overflow):
+            out[i].copy_(ov).div_(255.0)
+        del overflow
+    elif overflow or padded_frames > est_pad_alloc:
+        out = torch.empty((padded_frames, *frame_shape), dtype=torch.float32)
+        keep = min(actual, est_pad_alloc)
         out[:keep].copy_(buf[:keep])
         for i, ov in enumerate(overflow):
-            out[est_pad + i].copy_(ov).div_(255.0)
+            out[est_pad_alloc + i].copy_(ov).div_(255.0)
         del buf, overflow
-    elif padded_frames < est_pad:
+    elif padded_frames < est_pad_alloc:
         # Shrink unshared buffer storage in-place (avoids 2x RAM spike on over-estimated duration).
         buf.untyped_storage().resize_(padded_frames * frame_bytes * 4)
         out = buf[:padded_frames]
@@ -664,6 +696,8 @@ def save_video_fast(
     check_interrupted()
     stderr_file = tempfile.TemporaryFile()
     proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stderr=stderr_file)
+    assert proc.stdin is not None
+    pipe_writer: _PipeWriter | None = _PipeWriter(proc.stdin, qsize=2)
     broken_pipe = False
     first_frame_u8: np.ndarray | None = None
     step = max(1, int(chunk_size))
@@ -684,14 +718,17 @@ def save_video_fast(
                     arr = chunk.mul_(65535.0).round_().to(torch.uint16).cpu().numpy().astype("<u2", copy=False)
                 else:
                     arr = chunk.mul_(255.0).round_().to(torch.uint8).cpu().numpy()
-                try:
-                    assert proc.stdin is not None
-                    proc.stdin.write(memoryview(np.ascontiguousarray(arr)))
-                except BrokenPipeError:
+                if not arr.flags.c_contiguous:
+                    arr = np.ascontiguousarray(arr)
+                if not pipe_writer.write(arr):
                     broken_pipe = True
                     break
                 pbar.update_absolute(end, total=n)
 
+        pipe_writer.close()
+        if pipe_writer.broken_pipe:
+            broken_pipe = True
+        pipe_writer = None
         if proc.stdin is not None and not proc.stdin.closed:
             proc.stdin.close()
         rc = wait_process_cancellable(proc)
@@ -723,13 +760,15 @@ def save_video_fast(
         raise
     finally:
         if proc.poll() is None:
-            if proc.stdin is not None and not proc.stdin.closed:
-                try:
-                    proc.stdin.close()
-                except OSError:
-                    pass
             proc.kill()
-            proc.wait()
+        if pipe_writer is not None:
+            pipe_writer.abort()
+        if proc.stdin is not None and not proc.stdin.closed:
+            try:
+                proc.stdin.close()
+            except OSError:
+                pass
+        proc.wait()
         stderr_file.close()
         if meta_path is not None and os.path.exists(meta_path):
             os.unlink(meta_path)

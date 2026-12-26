@@ -11,7 +11,7 @@ Optimizations (all scoped to this node's execution, zero core file edits):
    and unlock native NVFP4/INT8 matmuls (lifting both _full_precision_mm and
    CLIP's comfy_force_cast_weights on quantized layers).
 4. MiniMaxH3VideoVAE: enable fused kitchen fp16_conv3d (fp16 accumulate + bias +
-   residual) + cuDNN benchmark, optional untiled / 512px / 256px-batched encode
+   residual; cuDNN benchmark disabled), optional untiled / 768px / 512px / 256px-batched encode
    with automatic OOM fallback, and pre-reserve VRAM so idle Qwen3-VL doesn't
    starve the VAE encoder.
 5. Extra `ref_video_latent` output so inpaint workflows can reuse ref_video_0's VAE
@@ -838,8 +838,6 @@ def _make_fast_adaptive_encode(vae_tiling, max_batch, stats):
         if shape_key not in state["preflight_shapes"]:
             state["preflight_shapes"].add(shape_key)
             free = comfy.model_management.get_free_memory(x.device)
-            if x.device.type == "cuda":
-                free += max(0, torch.cuda.memory_reserved(x.device) - torch.cuda.memory_allocated(x.device))
             budget = free * 0.80
             if budget > 0:
                 if mode == "off" and _est_tile_bytes(x, h, w) > budget:
@@ -957,16 +955,18 @@ def _fast_vae_context(vae, vae_tiling, vae_tile_batch, vae_fp16_accum, stats):
             torch.backends.cudnn.benchmark = prev_cudnn_bench
 
 
-def _encode_video_resized_chunked(vae, video_frames, cw, ch, stats=None):
+def _encode_video_resized_chunked(vae, video_frames, cw, ch, stats=None, resize_mode="gpu_bicubic"):
     """Encode video_frames at target (cw, ch), resizing per 17-frame chunk inside encode_temporal
     to avoid pre-allocating a full resized video tensor.
     """
-    if video_frames.shape[2] == cw and video_frames.shape[1] == ch:
-        return vae.encode(video_frames)
-
+    is_native = video_frames.shape[2] == cw and video_frames.shape[1] == ch
     fsm = getattr(vae, "first_stage_model", None)
     if fsm is None or not hasattr(fsm, "encode_temporal"):
-        return vae.encode(_resize_fast(video_frames, cw, ch, chunk_size=17))
+        if is_native:
+            return vae.encode(video_frames)
+        return vae.encode(_resize_fast(video_frames, cw, ch, mode=resize_mode, chunk_size=17))
+    if is_native and not (isinstance(stats, dict) and stats.get("vae_job_range") is not None):
+        return vae.encode(video_frames)
 
     saved_encode_temporal = _save_instance_attr(fsm, "encode_temporal")
     saved_crop = _save_instance_attr(vae, "crop_input")
@@ -986,14 +986,19 @@ def _encode_video_resized_chunked(vae, video_frames, cw, ch, stats=None):
                 clip_x = torch.cat([clip_x, pad_frames], dim=2)
             b, c, t, h, w = clip_x.shape
             if h != ch or w != cw:
-                resized = F.interpolate(
-                    clip_x.permute(0, 2, 1, 3, 4).reshape(b * t, c, h, w).float(),
-                    size=(ch, cw),
-                    mode="bicubic",
-                    align_corners=False,
-                    antialias=True,
-                ).clamp_(-1.0, 1.0).to(dtype=clip_x.dtype)
-                clip_x = resized.reshape(b, t, c, ch, cw).permute(0, 2, 1, 3, 4)
+                if resize_mode == "cpu_lanczos":
+                    hwc = clip_x.permute(0, 2, 3, 4, 1).reshape(b * t, h, w, c).cpu()
+                    resized = _resize(hwc, cw, ch, "disabled").clamp_(0.0, 1.0).to(device=clip_x.device, dtype=clip_x.dtype)
+                    clip_x = resized.reshape(b, t, ch, cw, c).permute(0, 4, 1, 2, 3)
+                else:
+                    resized = F.interpolate(
+                        clip_x.permute(0, 2, 1, 3, 4).reshape(b * t, c, h, w).float(),
+                        size=(ch, cw),
+                        mode="bicubic",
+                        align_corners=False,
+                        antialias=True,
+                    ).clamp_(-1.0, 1.0).to(dtype=clip_x.dtype)
+                    clip_x = resized.reshape(b, t, c, ch, cw).permute(0, 2, 1, 3, 4)
             z_list.append(self._adaptive_encode(self._normalize_pixels(clip_x)))
 
         z = torch.cat(z_list, dim=2)
@@ -1352,7 +1357,7 @@ class MiniMaxH3ReferenceToVideoFast(io.ComfyNode):
                     if hit is not None:
                         z = hit
                     else:
-                        z = _encode_video_resized_chunked(vae, data, cw, ch, stats=stats)
+                        z = _encode_video_resized_chunked(vae, data, cw, ch, stats=stats, resize_mode=resize_mode)
                         _vae_cache_put(key, vae, z)
                     _progress_tick(stats, job_end)
                     if not seen_first_video:
@@ -1365,7 +1370,7 @@ class MiniMaxH3ReferenceToVideoFast(io.ComfyNode):
                             if ihit is not None:
                                 first_video_latent = ihit
                             else:
-                                first_video_latent = _encode_video_resized_chunked(vae, data, width, height, stats=stats)
+                                first_video_latent = _encode_video_resized_chunked(vae, data, width, height, stats=stats, resize_mode=resize_mode)
                                 _vae_cache_put(ikey, vae, first_video_latent)
                             _progress_tick(stats, job_end)
                     audio_latent, ref_audio_t = (None, 0)

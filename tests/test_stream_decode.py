@@ -793,3 +793,136 @@ def test_stream_decode_missing_mask_path_raises_or_falls_back(tmp_path: Path):
     )
     assert written == 4
     assert out_ok.is_file()
+
+
+def test_pipe_writer_interrupt_on_full_queue_and_abort(monkeypatch: pytest.MonkeyPatch):
+    import threading
+    import _ffmpeg
+    from stream_decode import _PipeWriter
+
+    class _FakeInterrupt(BaseException):
+        pass
+
+    gate = threading.Event()
+
+    class _BlockingStream:
+        def write(self, data):
+            gate.wait(timeout=5.0)
+
+    pw = _PipeWriter(_BlockingStream(), qsize=1)
+    arr = np.zeros((2, 2), dtype=np.uint8)
+    assert pw.write(arr) is True  # popped into _run, blocks in write()
+    assert pw.write(arr) is True  # fills queue (maxsize=1)
+
+    calls = 0
+
+    def _interrupt_soon():
+        nonlocal calls
+        calls += 1
+        if calls >= 2:
+            raise _FakeInterrupt()
+
+    monkeypatch.setattr(_ffmpeg, "check_interrupted", _interrupt_soon)
+    try:
+        with pytest.raises(_FakeInterrupt):
+            pw.write(arr)
+    finally:
+        gate.set()
+        pw.abort(timeout=2.0)
+    assert not pw._thread.is_alive()
+
+
+def test_first_chunk_broken_pipe_reports_ffmpeg_error(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    import stream_decode as sd
+
+    class _DeadStream:
+        closed = False
+
+        def write(self, data):
+            raise BrokenPipeError("pipe broke")
+
+        def close(self):
+            self.closed = True
+
+    class _DeadProc:
+        def __init__(self, cmd, stdin=None, stderr=None):
+            self.stdin = _DeadStream()
+            if stderr is not None:
+                stderr.write(b"encoder kaboom detail")
+                stderr.flush()
+
+        def poll(self):
+            return 1
+
+        def wait(self, timeout=None):
+            return 1
+
+        def kill(self):
+            pass
+
+    monkeypatch.setattr(sd.subprocess, "Popen", _DeadProc)
+    vae, _ = _make_fake_sol_vae((0.5, 0.5, 0.5), block_frames=(4,))
+    z_vid = torch.zeros((1, 24, 2, 4, 4), dtype=torch.float32)
+    with pytest.raises(RuntimeError, match=r"ffmpeg stream encode failed.*encoder kaboom detail"):
+        stream_decode_composite_save(
+            vae=vae,
+            samples={"samples": z_vid},
+            out_path=str(tmp_path / "boom.mp4"),
+            fps=24.0,
+            codec="h264-8bit",
+            orig_frames=4,
+            save_metadata=False,
+        )
+
+
+def test_composite_does_not_mutate_cached_mask(tmp_path: Path):
+    vae, _ = _make_fake_sol_vae((0.5, 0.5, 0.5), block_frames=(4,))
+    z_vid = torch.zeros((1, 24, 2, 4, 4), dtype=torch.float32)
+    src = torch.zeros((4, 64, 64, 3), dtype=torch.float32)
+    mask = torch.full((4, 64, 64), 0.5, dtype=torch.float32)
+    mask[0, 0, 0] = -0.2
+    mask[0, 0, 1] = 1.5
+    snapshot = mask.clone()
+    out = tmp_path / "nomut.mp4"
+    stream_decode_composite_save(
+        vae=vae,
+        samples={"samples": z_vid},
+        out_path=str(out),
+        fps=24.0,
+        codec="h264-8bit",
+        orig_frames=4,
+        source_video=src,
+        mask=mask,
+        save_metadata=False,
+        color_match=False,
+        anti_brick=False,
+    )
+    assert torch.equal(mask, snapshot)
+
+
+def test_vit16_seam_lift_unaligned_and_sidecar_png_failure_keeps_mp4(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    import stream_decode as sd
+
+    for size in (34, 35, 38):
+        out = vit16_seam_lift_torch(torch.zeros((1, size, size, 3), dtype=torch.float32))
+        assert out.shape == (1, size, size, 3)
+
+    def _fail_png(*args, **kwargs):
+        raise OSError("disk full on png")
+
+    monkeypatch.setattr(sd, "write_metadata_png", _fail_png)
+    vae, _ = _make_fake_sol_vae((0.5, 0.5, 0.5), block_frames=(4,))
+    z_vid = torch.zeros((1, 24, 2, 4, 4), dtype=torch.float32)
+    out_mp4 = tmp_path / "kept.mp4"
+    stream_decode_composite_save(
+        vae=vae,
+        samples={"samples": z_vid},
+        out_path=str(out_mp4),
+        fps=24.0,
+        codec="h264-8bit",
+        orig_frames=4,
+        prompt={"1": {}},
+        save_metadata=True,
+        anti_brick=False,
+    )
+    assert out_mp4.is_file()

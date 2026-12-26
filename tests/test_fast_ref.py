@@ -807,3 +807,61 @@ def test_fast_ref_v3_visibility_and_tooltips():
     }
     assert {k for k, v in inputs.items() if getattr(v, "advanced", False)} == advanced
     assert "Option A" not in (inputs["encode_inpaint_latent"].tooltip or "")
+
+
+def test_fast_adaptive_encode_no_double_count_free_vram(monkeypatch: pytest.MonkeyPatch):
+    GiB = 2 ** 30
+    stats = {"eff_mode": None, "eff_batch": 0}
+    fsm = _FakeVideoFSM()
+    # Real free = 12 GiB (budget = 9.6 GiB < 12.3 GiB for tiled_768, >= 5.5 GiB for tiled_512).
+    # Even if CUDA reports 10 GiB (reserved - allocated), pre-flight must NOT double-count it.
+    monkeypatch.setattr(comfy.model_management, "get_free_memory", lambda dev: 12 * GiB)
+    monkeypatch.setattr(torch.cuda, "memory_reserved", lambda dev: 12 * GiB)
+    monkeypatch.setattr(torch.cuda, "memory_allocated", lambda dev: 2 * GiB)
+    monkeypatch.setattr(torch.cuda, "reset_peak_memory_stats", lambda dev: None)
+    monkeypatch.setattr(torch.cuda, "max_memory_allocated", lambda dev: 0)
+
+    fn = minimax_fast_ref._make_fast_adaptive_encode("tiled_768", 1, stats).__get__(fsm, type(fsm))
+    x = torch.zeros((1, 3, 17, 768, 768), dtype=torch.float32)
+    # Create a lightweight CUDA-typed device sentinel via a fake tensor wrapper.
+    class _FakeCudaDev:
+        type = "cuda"
+
+    class _FakeX:
+        shape = x.shape
+        device = _FakeCudaDev()
+
+        def __getitem__(self, item):
+            return x[item]
+
+    fn(_FakeX())
+    assert stats["eff_mode"] == "tiled_512"
+
+
+def test_encode_video_resized_chunked_native_progress_and_cpu_lanczos(monkeypatch: pytest.MonkeyPatch):
+    vae = _FakeVAE()
+    seen_ranges = []
+    orig_adapt = vae.first_stage_model._adaptive_encode
+
+    def _spy_adapt(x):
+        seen_ranges.append(stats.get("vae_range"))
+        return orig_adapt(x)
+
+    vae.first_stage_model._adaptive_encode = _spy_adapt
+    stats = {"vae_job_range": (0.2, 0.8), "vae_range": None}
+    frames = torch.zeros((22, 64, 64, 3), dtype=torch.float32)
+    minimax_fast_ref._encode_video_resized_chunked(vae, frames, 64, 64, stats=stats)
+    assert len(seen_ranges) == 2
+    assert seen_ranges[0] == pytest.approx((0.2, 0.5))
+    assert seen_ranges[1] == pytest.approx((0.5, 0.8))
+
+    lanczos_calls = []
+
+    def _spy_resize(img, w, h, crop):
+        lanczos_calls.append((tuple(img.shape), w, h, crop))
+        return torch.zeros((img.shape[0], h, w, img.shape[-1]), dtype=img.dtype)
+
+    monkeypatch.setattr(minimax_fast_ref, "_resize", _spy_resize)
+    minimax_fast_ref._encode_video_resized_chunked(vae, frames, 32, 32, stats=stats, resize_mode="cpu_lanczos")
+    assert len(lanczos_calls) == 2
+    assert lanczos_calls[0][1:] == (32, 32, "disabled")

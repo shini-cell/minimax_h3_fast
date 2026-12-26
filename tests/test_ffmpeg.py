@@ -229,3 +229,53 @@ def test_video_encoder_args_gpu_fallback_and_small_dims():
     pix10, args10 = video_encoder_args("h265-10bit", 20, 512, 512, use_gpu=False)
     assert pix10 == "rgb48le"
     assert "libx265" in args10
+
+
+def test_bt709_output_vf_args_pads_odd_dims(tmp_path: Path):
+    from video_io import save_video_fast
+
+    frames = torch.full((4, 65, 63, 3), 0.5, dtype=torch.float32)
+    for codec in ("h264-8bit", "h265-10bit"):
+        out = tmp_path / f"odd_{codec}.mp4"
+        save_video_fast(frames, str(out), fps=24.0, codec=codec, crf=23, save_metadata=False, use_gpu_codec=False)
+        probed = probe_video(str(out))
+        assert (probed["width"], probed["height"]) == (64, 66)
+
+
+def test_mux_uses_ffmetadata_flag(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
+    import _ffmpeg
+
+    seen_cmds: list[list[str]] = []
+
+    def _fake_run(cmd, input_bytes=None):
+        seen_cmds.append(list(cmd))
+        return subprocess.CompletedProcess(cmd, 0, b"", b"")
+
+    monkeypatch.setattr(_ffmpeg, "run_cancellable_subprocess", _fake_run)
+    mux_audio_and_metadata(str(tmp_path / "in.mp4"), str(tmp_path / "out.mp4"), None, 1.0, {"1": {}}, None)
+    assert seen_cmds
+    cmd = seen_cmds[0]
+    i_idx = cmd.index("-i", cmd.index("-i") + 1)
+    assert cmd[i_idx - 2 : i_idx] == ["-f", "ffmetadata"]
+
+
+def test_frame_reader_init_cleans_up_on_popen_error(monkeypatch: pytest.MonkeyPatch):
+    import _ffmpeg
+
+    created_files = []
+    real_tmp = _ffmpeg.tempfile.TemporaryFile
+
+    def _spy_tmp(*args, **kwargs):
+        f = real_tmp(*args, **kwargs)
+        created_files.append(f)
+        return f
+
+    def _boom(*args, **kwargs):
+        raise OSError("missing ffmpeg")
+
+    monkeypatch.setattr(_ffmpeg.tempfile, "TemporaryFile", _spy_tmp)
+    monkeypatch.setattr(_ffmpeg.subprocess, "Popen", _boom)
+    with pytest.raises(OSError, match="missing ffmpeg"):
+        _ffmpeg.FfmpegFrameReader("dummy.mp4", 64, 64)
+    assert len(created_files) == 1
+    assert created_files[0].closed is True

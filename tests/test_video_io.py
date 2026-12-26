@@ -463,3 +463,71 @@ def test_video_save_fast_encodes_with_metadata_and_nvenc_fallback(tmp_path: Path
         use_gpu_codec=False,
     )
     assert os.path.isfile(node_out[0])
+
+
+def test_load_video_large_stderr_no_deadlock(monkeypatch: pytest.MonkeyPatch):
+    import sys
+    import video_io
+
+    fake_probe = {"width": 32, "height": 32, "fps": 24.0, "duration": 0.1, "nb_frames": 2, "has_audio": False, "rotation": 0}
+    monkeypatch.setattr(video_io, "probe_video", lambda p: fake_probe)
+    # Child emits 200 KB to stderr BEFORE writing 2 raw gray frames to stdout.
+    script = (
+        "import sys; "
+        "sys.stderr.write('E' * 200000); sys.stderr.flush(); "
+        "sys.stdout.buffer.write(b'\\x80' * (32 * 32 * 2)); sys.stdout.buffer.flush()"
+    )
+    monkeypatch.setattr(video_io, "build_decode_video_cmd", lambda *a, **kw: [sys.executable, "-c", script])
+
+    out, actual, padded, w, h, audio, fps = load_video_frames_padded(
+        "dummy.mp4", megapixels=0.001, force_rate=24.0, multiple=32, pad_to_17k5=False, as_mask=True
+    )
+    assert (actual, padded, w, h, audio) == (2, 2, 32, 32, None)
+    assert out.shape == (2, 32, 32)
+    assert fps == pytest.approx(24.0)
+
+
+def test_extract_audio_skip_and_trim_alignment(tmp_path: Path):
+    import subprocess
+    from _ffmpeg import find_ffmpeg
+    from video_io import _extract_audio
+
+    # Build 1s 24fps clip: silent 0.0-0.4s, loud 440Hz beep 0.4-1.0s
+    clip = tmp_path / "beep.mp4"
+    cmd = [
+        find_ffmpeg(),
+        "-y",
+        "-f", "lavfi", "-i", "color=c=black:s=64x64:r=24:d=1",
+        "-f", "lavfi", "-i", "aevalsrc='if(gte(t,0.4),0.8*sin(2*PI*440*t),0)':s=44100:d=1",
+        "-c:v", "libx264", "-pix_fmt", "yuv420p",
+        "-c:a", "aac", "-b:a", "128k",
+        str(clip),
+    ]
+    proc = subprocess.run(cmd, capture_output=True)
+    assert proc.returncode == 0, proc.stderr.decode(errors="replace")
+
+    # Skip first 6 frames (0.25s); beep starts at 0.15s in trimmed audio (~6615 samples).
+    audio = _extract_audio(str(clip), out_fps=24.0, skip_first_frames=6, orig_frames=12, padded_frames=12)
+    assert audio is not None
+    wav = audio["waveform"]
+    assert wav.shape == (1, 2, round(12 / 24.0 * 44100))
+    energy = wav[0, 0].abs()
+    onset = int((energy > 0.1).nonzero()[0].item())
+    expected = round(0.15 * 44100)
+    assert abs(onset - expected) < 44100 // 24  # within 1 video frame
+
+
+def test_load_video_bogus_huge_duration_uses_chunk_fallback(sample_mp4: Path, monkeypatch: pytest.MonkeyPatch):
+    import video_io
+
+    real_probe = probe_video(str(sample_mp4))
+    bogus = dict(real_probe)
+    bogus["duration"] = 360000.0  # would attempt TB-scale pre-alloc without guard
+    monkeypatch.setattr(video_io, "probe_video", lambda p: bogus)
+
+    out, actual, padded, w, h, _, _ = load_video_frames_padded(
+        str(sample_mp4), megapixels=0.02, force_rate=24.0, multiple=32, pad_to_17k5=True, as_mask=False
+    )
+    assert actual in (24, 25)
+    assert padded == pad_17k5(actual) == 39
+    assert out.shape == (padded, h, w, 3)

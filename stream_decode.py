@@ -110,59 +110,6 @@ class _PrefetchSrcMask:
                 break
         self._thread.join(timeout=2.0)
 
-
-class _PipeWriter:
-    """1-thread bounded writer to ffmpeg stdin pipe."""
-
-    def __init__(self, stream, qsize: int = 2) -> None:
-        self._stream = stream
-        self._q: queue.Queue = queue.Queue(maxsize=max(1, int(qsize)))
-        self.broken_pipe = False
-        self.error: BaseException | None = None
-        self._thread = threading.Thread(target=self._run, daemon=True)
-        self._thread.start()
-
-    def _run(self) -> None:
-        try:
-            while True:
-                arr = self._q.get()
-                if arr is None:
-                    break
-                try:
-                    self._stream.write(memoryview(arr))
-                except BrokenPipeError:
-                    self.broken_pipe = True
-                    break
-        except BaseException as exc:
-            self.error = exc
-
-    def write(self, arr: np.ndarray) -> bool:
-        if self.broken_pipe:
-            return False
-        if self.error is not None:
-            raise self.error
-        while True:
-            if self.broken_pipe:
-                return False
-            if self.error is not None:
-                raise self.error
-            try:
-                self._q.put(arr, timeout=0.1)
-                return True
-            except queue.Full:
-                continue
-
-    def close(self) -> None:
-        while not self.broken_pipe and self.error is None:
-            try:
-                self._q.put(None, timeout=0.1)
-                break
-            except queue.Full:
-                continue
-        self._thread.join()
-        if self.error is not None:
-            raise self.error
-
 import comfy.model_management
 import comfy.utils
 import folder_paths
@@ -174,6 +121,7 @@ from comfy_api.latest import io, ui
 if __package__:
     from ._ffmpeg import (
         FfmpegFrameReader,
+        _PipeWriter,
         _encode_audio_f32le,
         bt709_color_tags,
         bt709_input_args,
@@ -194,6 +142,7 @@ if __package__:
 else:
     from _ffmpeg import (
         FfmpegFrameReader,
+        _PipeWriter,
         _encode_audio_f32le,
         bt709_color_tags,
         bt709_input_args,
@@ -473,7 +422,10 @@ def vit16_seam_lift_torch(
         corr = 0.5 * gate * excess
         for d, weight in enumerate(ramp):
             arr[:, :, p - 1 - d : last_b - d : p, :].add_(corr, alpha=weight)
-            arr[:, :, p + d : last_b + d + 1 : p, :].sub_(corr, alpha=weight)
+            if last_b + d < w:
+                arr[:, :, p + d : last_b + d + 1 : p, :].sub_(corr, alpha=weight)
+            elif n_b > 1:
+                arr[:, :, p + d : last_b - p + d + 1 : p, :].sub_(corr[:, :, :-1, :], alpha=weight)
         if smooth_w > 0.0:
             sl = 0.25 * pl2 + 0.50 * pl1 + 0.25 * pr1
             sr = 0.25 * pl1 + 0.50 * pr1 + 0.25 * pr2
@@ -688,7 +640,7 @@ def stream_decode_composite_save(
                                 m.unsqueeze(1), size=(h, w), mode="bilinear", align_corners=False
                             ).squeeze(1)
 
-                        m_clamped = m.clamp_(0.0, 1.0)
+                        m_clamped = m.clamp(0.0, 1.0)
                         blk_f = blk_sub.float()
                         if color_match and color_match_strength > 0.0:
                             blk_f = match_color_unmasked(blk_f, src, m_clamped, strength=color_match_strength)
@@ -720,7 +672,7 @@ def stream_decode_composite_save(
                 written += n_blk
                 pbar.update_absolute(written, total=max(est_frames, written))
 
-        if proc is None or written == 0:
+        if proc is None or (written == 0 and not broken_pipe):
             raise RuntimeError("No frames decoded from latent")
 
         t_e0 = time.perf_counter()
@@ -751,7 +703,10 @@ def stream_decode_composite_save(
             )
         if save_metadata and (prompt or extra_pnginfo) and first_frame_u8 is not None:
             png_path = os.path.splitext(out_path)[0] + ".png"
-            write_metadata_png(first_frame_u8, png_path, prompt, extra_pnginfo)
+            try:
+                write_metadata_png(first_frame_u8, png_path, prompt, extra_pnginfo)
+            except OSError as exc:
+                logger.warning("[MiniMaxH3StreamDecodeSave] Failed to write sidecar metadata PNG %s: %s", png_path, exc)
         t_mux = time.perf_counter() - t_m0
         logger.info(
             "[MiniMaxH3StreamDecodeSave] %df %dx%d %s total=%.2fs (dec=%.2fs src=%.2fs comp=%.2fs enc=%.2fs mux=%.2fs)",
@@ -767,21 +722,24 @@ def stream_decode_composite_save(
                 pass
         raise
     finally:
+        if proc is not None and proc.poll() is None:
+            proc.kill()
+        if pipe_writer is not None:
+            pipe_writer.abort()
+        if src_reader is not None and src_reader._proc.poll() is None:
+            src_reader._proc.kill()
         if prefetch is not None:
             prefetch.close()
-        if pipe_writer is not None:
-            pipe_writer._q.put_nowait(None) if not pipe_writer._q.full() else None
         if src_reader is not None:
             src_reader.close()
         if mask_reader is not None:
             mask_reader.close()
-        if proc is not None and proc.poll() is None:
+        if proc is not None:
             if proc.stdin is not None and not proc.stdin.closed:
                 try:
                     proc.stdin.close()
                 except OSError:
                     pass
-            proc.kill()
             proc.wait()
         stderr_file.close()
         if meta_path is not None and os.path.exists(meta_path):
