@@ -258,13 +258,20 @@ def _reduce_mask_streamed(
                 r = abs(grow_temporal)
                 pad_left = r if grow_temp_mode in ("both", "forward") else 0
                 pad_right = r if grow_temp_mode in ("both", "backward") else 0
-                win_dev = device if (pad_left + pad_right + 1) * frame_bytes <= 12 * 1024 * 1024 else torch.device("cpu")
+                win_dev = device if (pad_left + micro_b + pad_right) * frame_bytes <= 12 * 1024 * 1024 else torch.device("cpu")
 
                 def _read_spatial(rs: int, re: int) -> torch.Tensor:
-                    chunk = read_slice(rs, re).to(device=device if grow_spatial != 0 else win_dev, dtype=torch.float32)
-                    if grow_spatial != 0:
-                        chunk = _grow_spatial(chunk, grow_spatial)
-                    return chunk.to(device=win_dev, dtype=torch.float32)
+                    if grow_spatial == 0:
+                        return read_slice(rs, re).to(device=win_dev, dtype=torch.float32)
+                    if win_dev == device:
+                        return _grow_spatial(read_slice(rs, re).to(device=device, dtype=torch.float32), grow_spatial)
+                    parts = []
+                    for cs in range(rs, re, micro_b):
+                        ce = min(cs + micro_b, re)
+                        c = read_slice(cs, ce).to(device=device, dtype=torch.float32)
+                        parts.append(_grow_spatial(c, grow_spatial).to(device=win_dev, dtype=torch.float32))
+                        del c
+                    return torch.cat(parts, dim=0)
 
                 pooled = torch.empty((t, lh, lw), dtype=torch.float32, device=device)
                 win_start = 0

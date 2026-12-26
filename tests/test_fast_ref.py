@@ -1525,8 +1525,8 @@ def test_vit_batch_dedup_and_ref_image_source_key(monkeypatch: pytest.MonkeyPatc
         )
         # Identical consecutive video blocks computed once, not twice
         assert fwd_calls == [1]
-        # Resized ref_image carries _minimax_source_key with resized (tw, th) suffix
+        # Resized ref_image carries _minimax_source_key with resized (tw, th, resize_mode) suffix
         img_item = next(it for it in captured_ref_items if it["type"] == "image")
-        assert getattr(img_item["data"], "_minimax_source_key", None) == (("img_file", 123), "img", 64, 64)
+        assert getattr(img_item["data"], "_minimax_source_key", None) == (("img_file", 123), "img", 64, 64, "gpu_bicubic")
     finally:
         minimax_fast_ref._clear_qwen_vit_cache()

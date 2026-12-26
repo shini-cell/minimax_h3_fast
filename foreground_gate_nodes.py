@@ -287,7 +287,7 @@ def _watch_empty_track(
     if not enabled:
         yield
         return
-    orig_pack = sam3_tracker.pack_masks
+    orig_pack: Any = None
     idev = comfy.model_management.intermediate_device()
     prefix: list[torch.Tensor] = []
     empty_run = 0

@@ -1638,8 +1638,9 @@ class MiniMaxH3ReferenceToVideoFast(io.ComfyNode):
             th = max(CANVAS_MULTIPLE, round(h * scale / CANVAS_MULTIPLE) * CANVAS_MULTIPLE)
             resized = _resize_fast(img[:1], tw, th, mode=resize_mode)
             if img_src_key is not None:
-                resized._minimax_source_key = (img_src_key, "img", tw, th)
-                source_keys[id(resized)] = (img_src_key, "img", tw, th)
+                img_key = (img_src_key, "img", tw, th, resize_mode)
+                resized._minimax_source_key = img_key
+                source_keys[id(resized)] = img_key
             ref_items.append({"type": "image", "data": resized})
             if vae is not None:
                 pending_vae.append(("image", resized, th // 16, tw // 16, None))

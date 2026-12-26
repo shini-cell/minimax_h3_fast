@@ -308,13 +308,13 @@ def probe_exact_frame_count(
                 total = frame_load_cap if frame_load_cap > 0 else 1
     elif has_stream_dur is False:
         if nb_frames and int(nb_frames) > 0:
-            total = int(round(float(nb_frames) * out_fps / max(src_fps, 1e-6)))
+            total = max(1, int(round(float(nb_frames) * out_fps / max(src_fps, 1e-6))))
         else:
             parsed = _count_video_packets(video_path)
             if parsed > 0:
-                total = int(round(parsed * out_fps / max(src_fps, 1e-6)))
+                total = max(1, int(round(parsed * out_fps / max(src_fps, 1e-6))))
             elif dur > 0.0:
-                total = int(round(dur * out_fps))
+                total = max(1, int(round(dur * out_fps)))
             else:
                 total = frame_load_cap if frame_load_cap > 0 else 1
     elif dur > 0.0:
