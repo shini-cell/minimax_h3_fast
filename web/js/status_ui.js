@@ -169,10 +169,15 @@ function canDrawInsideBottomRight(node, ctx, nw, nh, pillW, pillH) {
     const pillTop = nh - pillH - 4;
     if (maxWidgetBottom > pillTop - 2) return false;
 
+    const slotH = globalThis.LiteGraph?.NODE_SLOT_HEIGHT ?? 20;
     const pillLeft = nw - pillW - 8;
     let maxInputW = 0;
-    for (const inp of node.inputs || []) {
+    const inputs = node.inputs || [];
+    for (let i = 0; i < inputs.length; i++) {
+        const inp = inputs[i];
         if (!inp || inp.hidden) continue;
+        const cy = Array.isArray(inp.pos) ? inp.pos[1] : (i + 0.5) * slotH;
+        if (cy + slotH * 0.5 < pillTop || cy - slotH * 0.5 > nh) continue;
         const label = inp.label || inp.name || "";
         if (label) {
             maxInputW = Math.max(maxInputW, ctx.measureText(label).width + 32);
@@ -180,7 +185,6 @@ function canDrawInsideBottomRight(node, ctx, nw, nh, pillW, pillH) {
     }
     if (maxInputW > pillLeft - 8) return false;
 
-    const slotH = globalThis.LiteGraph?.NODE_SLOT_HEIGHT ?? 20;
     const outputs = node.outputs || [];
     for (let i = 0; i < outputs.length; i++) {
         const out = outputs[i];

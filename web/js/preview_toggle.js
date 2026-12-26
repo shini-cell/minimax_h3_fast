@@ -55,10 +55,40 @@ function decorateResetToZeroWidget(node, w) {
     const origCallback = typeof w.callback === "function" ? w.callback : null;
     const origDraw = typeof w.draw === "function" ? w.draw : null;
     const origMouse = typeof w.mouse === "function" ? w.mouse : null;
+    const origOnClick = typeof w.onClick === "function" ? w.onClick : null;
+    const origOnDrag = typeof w.onDrag === "function" ? w.onDrag : null;
+    const origOnPointerDown = typeof w.onPointerDown === "function" ? w.onPointerDown : null;
 
     w._minimaxResetAttached = true;
     w._minimaxDownZone = 0;
     w._minimaxDragged = false;
+
+    const getZone = (x, widgetWidth) => {
+        const margin = 15;
+        if (x > margin + 2 && x < margin + 18) return -1; // dec
+        if (x > widgetWidth - margin - 18 && x < widgetWidth - margin - 2) return 1; // inc
+        if (x > widgetWidth - margin - 35 && x <= widgetWidth - margin - 18) return 2; // reset
+        return 0;
+    };
+
+    const getStep = (widget) =>
+        Math.max(1, Math.round((widget.options?.step2 ?? widget.options?.step ?? 10) / 10));
+
+    const commitValue = (widget, targetNode, nextVal, pos, event, canvas) => {
+        const parsed = parseStrictInt(nextVal);
+        if (parsed === null) return;
+        const clamped = clampIntWidget(widget, parsed);
+        if (clamped !== widget.value) {
+            const prevVal = widget.value;
+            targetNode.graph?.beforeChange?.();
+            widget.value = clamped;
+            widget.callback?.(widget.value, canvas ?? app.canvas, targetNode, pos, event);
+            targetNode.onWidgetChanged?.(widget.name, widget.value, prevVal, widget);
+            targetNode.graph?.incrementVersion?.();
+            targetNode.graph?.afterChange?.();
+            targetNode.setDirtyCanvas?.(true, true);
+        }
+    };
 
     w.callback = function (v, canvas, targetNode, pos, event) {
         const parsed = parseStrictInt(v);
@@ -143,6 +173,60 @@ function decorateResetToZeroWidget(node, w) {
         ctx.restore();
     };
 
+    w.onPointerDown = function (pointer, targetNode, canvas) {
+        const LG = globalThis.LiteGraph;
+        const n = targetNode || node;
+        if (LG?.vueNodesMode || isWidgetConvertedOrHidden(n, this)) {
+            return origOnPointerDown ? origOnPointerDown.call(this, pointer, n, canvas) : false;
+        }
+        if (this.disabled) return false;
+        const e = pointer?.eDown ?? pointer;
+        const x = (e?.canvasX ?? 0) - (n.pos?.[0] ?? 0);
+        const widgetWidth = this.width || n.size?.[0] || 200;
+        const zone = getZone(x, widgetWidth);
+        this._minimaxDownZone = zone;
+        this._minimaxDragged = false;
+        if (zone === 2) {
+            commitValue(this, n, 0, [x, 0], e, canvas);
+            return true;
+        }
+        return origOnPointerDown ? origOnPointerDown.call(this, pointer, n, canvas) : false;
+    };
+
+    w.onClick = function (args) {
+        const LG = globalThis.LiteGraph;
+        const n = args?.node || node;
+        if (LG?.vueNodesMode || isWidgetConvertedOrHidden(n, this)) {
+            return origOnClick ? origOnClick.call(this, args) : undefined;
+        }
+        if (this.disabled) return;
+        const e = args?.e;
+        const canvas = args?.canvas ?? app.canvas;
+        const widgetWidth = this.width || n.size?.[0] || 200;
+        const x = (e?.canvasX ?? 0) - (n.pos?.[0] ?? 0);
+        const zone = getZone(x, widgetWidth);
+        const step = getStep(this);
+        if (zone === 2) {
+            commitValue(this, n, 0, [x, 0], e, canvas);
+            return;
+        }
+        if (zone === -1 || zone === 1) {
+            commitValue(this, n, Number(this.value || 0) + zone * step, [x, 0], e, canvas);
+            return;
+        }
+        canvas?.prompt?.("Value", String(this.value ?? 0), (v) => commitValue(this, n, v, [x, 0], e, canvas), e);
+    };
+
+    w.onDrag = function (args) {
+        const LG = globalThis.LiteGraph;
+        const n = args?.node || node;
+        if (LG?.vueNodesMode || isWidgetConvertedOrHidden(n, this)) {
+            return origOnDrag ? origOnDrag.call(this, args) : undefined;
+        }
+        if (this._minimaxDownZone === 2 || this.disabled) return;
+        return origOnDrag ? origOnDrag.call(this, args) : undefined;
+    };
+
     w.mouse = function (event, pos, targetNode) {
         const LG = globalThis.LiteGraph;
         const n = targetNode || node;
@@ -151,32 +235,10 @@ function decorateResetToZeroWidget(node, w) {
         }
         if (this.disabled) return false;
         const widgetWidth = this.width || n.size?.[0] || 200;
-        const margin = 15;
         const x = pos[0];
-        const step = Math.max(1, Math.round((this.options?.step2 ?? this.options?.step ?? 10) / 10));
-
-        let zone = 0; // -1=dec, 1=inc, 2=reset
-        if (x > margin + 2 && x < margin + 18) {
-            zone = -1;
-        } else if (x > widgetWidth - margin - 18 && x < widgetWidth - margin - 2) {
-            zone = 1;
-        } else if (x > widgetWidth - margin - 34 && x < widgetWidth - margin - 18) {
-            zone = 2;
-        }
-
-        const commit = (nextVal) => {
-            const parsed = parseStrictInt(nextVal);
-            if (parsed === null) return;
-            const clamped = clampIntWidget(this, parsed);
-            if (clamped !== this.value) {
-                n.graph?.beforeChange?.();
-                this.value = clamped;
-                this.callback?.(this.value, app.canvas, n, pos, event);
-                n.graph?.incrementVersion?.();
-                n.graph?.afterChange?.();
-                n.setDirtyCanvas?.(true, true);
-            }
-        };
+        const step = getStep(this);
+        const zone = getZone(x, widgetWidth);
+        const commit = (nextVal) => commitValue(this, n, nextVal, pos, event, app.canvas);
 
         if (event.type === "pointerdown") {
             this._minimaxDownZone = zone;

@@ -268,6 +268,20 @@ const statusExt = registered["minimax_h3_fast.status_ui"];
     assert.equal(node.graph.beforeCalls, 1);
     assert.equal(node.graph.afterCalls, 1);
 
+    // ComfyUI 1.62+ NumberWidget dispatches onPointerDown / onClick instead of mouse()
+    node.pos = [100, 50];
+    node.size = [260, 200];
+    cap.width = 260;
+    // Reset icon center = 260 - 15 - 26 = 219 -> canvasX = 319
+    cap.onClick({ e: { canvasX: 319 }, node, canvas: state.canvas });
+    assert.equal(cap.value, 0, "Expected onClick on reset icon to reset value to 0");
+    cap.value = 10;
+    cap.onPointerDown({ eDown: { canvasX: 319 } }, node, state.canvas);
+    assert.equal(cap.value, 0, "Expected onPointerDown on reset icon to reset value to 0");
+    // Right stepper > = 260 - 15 - 10 = 235 -> canvasX = 335
+    cap.onClick({ e: { canvasX: 335 }, node, canvas: state.canvas });
+    assert.equal(cap.value, 1, "Expected onClick on right stepper to increment");
+
     // Vue Nodes 2.0 skips decorating
     globalThis.LiteGraph.vueNodesMode = true;
     const node2 = new NT();
@@ -438,13 +452,21 @@ const statusExt = registered["minimax_h3_fast.status_ui"];
     node.size = [200, 120];
     node._minimaxNodeStatus = { text: "ok • 1s", tone: "ok" };
 
-    // Wide FIRST input, short LAST input -> must fall back below border (y = 123)
+    // Wide FIRST input at top row (y=10, NOT overlapping pillTop 101..120) -> draws inside (y=101)
     node.inputs = [{ name: "very_long_first_input_label" }, { name: "x" }];
+    node.outputs = [{ name: "out" }];
+    const ctxTop = makeMockCtx();
+    node.onDrawForeground(ctxTop);
+    const boxTop = ctxTop.ops.find((o) => o.op === "roundRect" || o.op === "rect");
+    assert.equal(boxTop.y, 101, `Expected inside bottom-right when wide input is on top row, got y=${boxTop.y}`);
+
+    // Wide input overlapping bottom row (y=101..120) -> must fall back below border (y = 123)
+    node.inputs = [{ name: "very_long_bottom_input_label", pos: [0, 110] }];
     node.outputs = [{ name: "out" }];
     const ctx1 = makeMockCtx();
     node.onDrawForeground(ctx1);
     const box1 = ctx1.ops.find((o) => o.op === "roundRect" || o.op === "rect");
-    assert.equal(box1.y, 123, `Expected below border on wide first input, got y=${box1.y}`);
+    assert.equal(box1.y, 123, `Expected below border on wide bottom input, got y=${box1.y}`);
 
     // Short inputs, output sitting in bottom row overlapping pillTop (101..120) -> below border
     node.inputs = [{ name: "a" }];
@@ -469,6 +491,10 @@ const statusExt = registered["minimax_h3_fast.status_ui"];
     mnode._minimaxCacheStatus = { status: "hit", elapsed_ms: 12 };
     mnode.inputs = [{ name: "very_long_first_input_label" }, { name: "x" }];
     mnode.outputs = [{ name: "out" }];
+    const mctxTop = makeMockCtx();
+    mnode.onDrawForeground(mctxTop);
+    assert.equal(mctxTop.ops.find((o) => o.op === "roundRect" || o.op === "rect").y, 101);
+    mnode.inputs = [{ name: "very_long_bottom_input_label", pos: [0, 110] }];
     const mctx1 = makeMockCtx();
     mnode.onDrawForeground(mctx1);
     assert.equal(mctx1.ops.find((o) => o.op === "roundRect" || o.op === "rect").y, 123);
