@@ -10,3 +10,5 @@ research_docs/
 dist/
 package_release.py
 uv.lock
+graphify-out/
+.graphifyignore
