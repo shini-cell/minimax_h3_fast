@@ -77,6 +77,18 @@ Streaming chunked `IMAGE`-batch FFmpeg video saver (`video/minimax`, lightweight
 ### `VideoCompareFilesFast` — *Compare Video Files (Fast)*
 Disk-to-disk `ffmpeg hstack` side-by-side comparison normalizing fps, resolution, rotation, and `skip_first_frames` with zero tensor RAM and optional NVENC GPU encoding (`use_gpu_codec=True`, `h264_nvenc` with `libx264` fallback) (`video/minimax`).
 
+## Caching Overview
+
+**Total max disk cache:** **`4 GiB`** (`2 GiB` mask + `2 GiB` VAE). Right-click any cached mask node → **Clear all mask caches** clears every disk and RAM cache below.
+
+| Cache | Nodes | Location | Max Size | Persists Restart? | Notes |
+|---|---|---|---|---|---|
+| **Mask Disk (`PMK1`)** | `Sapiens2SegFast`, `SegFormerClothesFast`, `RFDetrAccessoryFast`, `ForegroundGateFast`, `SAM3_DetectFast` | `user/minimax_mask_cache/<node>/*.pmk` | **`2 GiB` LRU** | **Yes** | Toggle-invariant raw class maps / sparse dets (`v4.3.0`), `cv2.LUT` fast rebuild (`v4.5.2`) |
+| **VAE Latent Disk** | `MiniMaxH3ReferenceToVideoFast` | `user/minimax_vae_cache/*.safetensors` | **`2 GiB` LRU** | **Yes** | Video & image latents (`v4.6.0`), `safe_open` atomic write, skips re-encode across restarts |
+| **VAE Latent RAM** | `MiniMaxH3ReferenceToVideoFast` | CPU RAM (`_VAE_LATENT_CACHE`) | `4` entries | No | Hot L1 cache in front of disk cache |
+| **Qwen3-VL ViT RAM** | `MiniMaxH3ReferenceToVideoFast` | CPU RAM (`_QWEN_VIT_CACHE`) | `128 MiB` LRU | No | Skips ViT forward on prompt-only tweaks (`vit hit` pill) |
+| **SAM3 Mask RAM** | `SAM3_DetectFast` | CPU RAM (`_SAM3_MASK_CACHE`) | `keep_mask_cached=False` | No | Opt-in in-RAM `megapixels`-invariant mask cache |
+
 ## Per-Node Mask Disk Cache (`disk_cache=True`)
 
 `Sapiens2SegFast`, `RFDetrAccessoryFast`, `SegFormerClothesFast`, `ForegroundGateFast`, and `SAM3_DetectFast` support optional `disk_cache=True` (default `True`), storing lossless `PMK1` entries under `<comfy_user_dir>/minimax_mask_cache/<node>/<sha256>.pmk` with atomic writes and LRU pruning (`2 GiB` cap). `Sapiens2SegFast` and `SegFormerClothesFast` store `zlib -1` compressed `uint8` class maps (`u8_zlib`, `class_map_v1`) and `RFDetrAccessoryFast` stores `zlib -1` sparse accessory detections (`zlib_blob`, `rfdetr_dets_v1`, floor `0.15` across all 17 exposed classes), while `ForegroundGateFast` and `SAM3_DetectFast` keep 1-bit packed / raw `uint8` masks.
