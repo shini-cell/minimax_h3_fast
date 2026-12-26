@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import struct
 import tempfile
 import threading
+import zlib
 from collections.abc import Callable, Iterable
 from typing import Any
 
@@ -101,30 +103,56 @@ def resize_mask_chunked(mask: torch.Tensor, out_size: tuple[int, int], *, chunk_
     return out
 
 
+def _decompress_zlib_exact(chunk: memoryview, expected_len: int) -> bytes | None:
+    if expected_len < 0:
+        return None
+    try:
+        dec = zlib.decompressobj()
+        raw = dec.decompress(chunk, expected_len + 1)
+        raw += dec.flush()
+    except zlib.error:
+        return None
+    if len(raw) != expected_len or not dec.eof or dec.unconsumed_tail or dec.unused_data:
+        return None
+    return raw
+
+
 def save_packed_masks(
     path: str,
-    masks: dict[str, torch.Tensor | np.ndarray],
+    masks: dict[str, torch.Tensor | np.ndarray | bytes | bytearray | memoryview],
     *,
     meta: dict[str, Any] | None = None,
+    compress_u8: bool = False,
     prune_base_dir: str | None = None,
     max_bytes: int = DEFAULT_MAX_CACHE_BYTES,
 ) -> str:
-    """Atomically write named binary masks (1-bit packed) or raw uint8 tensors to a PMK1 file."""
+    """Atomically write binary masks (1-bit), uint8 tensors (raw or u8_zlib), or zlib_blob bytes to PMK1."""
     items: list[dict[str, Any]] = []
     payloads: list[bytes] = []
     for name, val in masks.items():
-        if isinstance(val, torch.Tensor):
-            arr = val.detach().cpu().numpy()
+        if isinstance(val, (bytes, bytearray, memoryview)):
+            raw_bytes = bytes(val)
+            buf = zlib.compress(raw_bytes, level=1)
+            shape = [len(raw_bytes)]
+            dtype_tag = "zlib_blob"
         else:
-            arr = np.asarray(val)
-        shape = [int(d) for d in arr.shape]
-        if arr.dtype == np.uint8:
-            buf = np.ascontiguousarray(arr).tobytes()
-            dtype_tag = "u8_raw"
-        else:
-            packed = np.packbits((arr > 0.5).astype(np.uint8), axis=None)
-            buf = packed.tobytes()
-            dtype_tag = "bit"
+            if isinstance(val, torch.Tensor):
+                arr = val.detach().cpu().numpy()
+            else:
+                arr = np.asarray(val)
+            shape = [int(d) for d in arr.shape]
+            if arr.dtype == np.uint8:
+                raw_bytes = np.ascontiguousarray(arr).tobytes()
+                if compress_u8:
+                    buf = zlib.compress(raw_bytes, level=1)
+                    dtype_tag = "u8_zlib"
+                else:
+                    buf = raw_bytes
+                    dtype_tag = "u8_raw"
+            else:
+                packed = np.packbits((arr > 0.5).astype(np.uint8), axis=None)
+                buf = packed.tobytes()
+                dtype_tag = "bit"
         items.append({"name": name, "shape": shape, "dtype": dtype_tag, "nbytes": len(buf)})
         payloads.append(buf)
 
@@ -160,7 +188,7 @@ def load_packed_masks(
     out_size: tuple[int, int] | None = None,
     target_frames: int = 0,
     device: torch.device | None = None,
-) -> tuple[dict[str, torch.Tensor], dict[str, Any]] | None:
+) -> tuple[dict[str, Any], dict[str, Any]] | None:
     """Load a PMK1 file, returning None on missing/corrupt/truncated files or frame mismatch."""
     if not os.path.isfile(path):
         return None
@@ -194,17 +222,22 @@ def load_packed_masks(
         if (
             not isinstance(shape, list)
             or not shape
-            or any(not isinstance(d, int) or d <= 0 for d in shape)
             or not isinstance(nbytes, int)
+            or isinstance(nbytes, bool)
             or nbytes < 0
-            or dtype_tag not in ("bit", "u8_raw")
+            or dtype_tag not in ("bit", "u8_raw", "u8_zlib", "zlib_blob")
         ):
+            return None
+        if dtype_tag == "zlib_blob":
+            if len(shape) != 1 or not isinstance(shape[0], int) or isinstance(shape[0], bool) or shape[0] < 0:
+                return None
+        elif any(not isinstance(d, int) or isinstance(d, bool) or d <= 0 for d in shape):
             return None
         expected += nbytes
     if len(payload) != expected:
         return None
 
-    result: dict[str, torch.Tensor] = {}
+    result: dict[str, Any] = {}
     offset = 0
     for item in items:
         name = str(item["name"])
@@ -212,13 +245,28 @@ def load_packed_masks(
         nbytes = int(item["nbytes"])
         chunk = memoryview(payload)[offset : offset + nbytes]
         offset += nbytes
-        if item["dtype"] == "u8_raw":
-            numel = int(np.prod(shape))
+        dtype_tag = item["dtype"]
+        if dtype_tag == "zlib_blob":
+            raw = _decompress_zlib_exact(chunk, shape[0])
+            if raw is None:
+                return None
+            result[name] = raw
+            continue
+        if dtype_tag == "u8_raw":
+            numel = math.prod(shape)
             if len(chunk) != numel:
                 return None
             t = torch.from_numpy(np.frombuffer(chunk, dtype=np.uint8).copy().reshape(shape))
+        elif dtype_tag == "u8_zlib":
+            if len(shape) == 3 and target_frames > 0 and target_frames < shape[0]:
+                return None
+            numel = math.prod(shape)
+            raw = _decompress_zlib_exact(chunk, numel)
+            if raw is None:
+                return None
+            t = torch.from_numpy(np.frombuffer(raw, dtype=np.uint8).copy().reshape(shape))
         else:
-            numel = int(np.prod(shape))
+            numel = math.prod(shape)
             need_bytes = (numel + 7) // 8
             if len(chunk) != need_bytes:
                 return None

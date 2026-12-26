@@ -64,6 +64,31 @@ def test_roundtrip_u8_raw_and_empty_dict(tmp_path):
     assert load_packed_masks(p_empty) == ({}, {"empty": True, "n": 4})
 
 
+def test_roundtrip_u8_zlib_and_zlib_blob(tmp_path):
+    preds = torch.randint(0, 29, (6, 32, 24), dtype=torch.uint8)
+    preds[:, :10, :] = 0
+    p_u8 = cache_path("Sapiens2SegFast", "u" * 64, base_dir=str(tmp_path))
+    save_packed_masks(p_u8, {"preds": preds}, meta={"saved_n": 6}, compress_u8=True)
+    got, meta = load_packed_masks(p_u8, target_frames=8)
+    assert meta == {"saved_n": 6}
+    assert got["preds"].dtype == torch.uint8
+    assert torch.equal(got["preds"], preds)
+    assert load_packed_masks(p_u8, target_frames=4) is None
+
+    blob = b"rfdetr-sparse-payload" * 100
+    p_blob = cache_path("RFDetrAccessoryFast", "z" * 64, base_dir=str(tmp_path))
+    save_packed_masks(p_blob, {"dets": blob}, meta={"min_thresh": 0.15})
+    assert os.path.getsize(p_blob) < len(blob)
+    got_b, meta_b = load_packed_masks(p_blob)
+    assert meta_b == {"min_thresh": 0.15}
+    assert got_b["dets"] == blob
+
+    p_empty_b = cache_path("RFDetrAccessoryFast", "0" * 64, base_dir=str(tmp_path))
+    save_packed_masks(p_empty_b, {"dets": b""}, meta={"min_thresh": 0.15})
+    got_eb, _ = load_packed_masks(p_empty_b)
+    assert got_eb["dets"] == b""
+
+
 def test_corrupt_or_truncated_returns_none(tmp_path):
     p = cache_path("Test", "c" * 64, base_dir=str(tmp_path))
     os.makedirs(os.path.dirname(p), exist_ok=True)
@@ -90,6 +115,32 @@ def test_corrupt_or_truncated_returns_none(tmp_path):
     save_packed_masks(p, {"packed": raw})
     with open(p, "r+b") as f:
         f.truncate(os.path.getsize(p) - 5)
+    assert load_packed_masks(p) is None
+
+    # Corrupt zlib stream & wrong uncompressed length & trailing bytes
+    import zlib
+
+    bad_zlib = b"not-a-zlib-stream"
+    with open(p, "wb") as f:
+        hdr = json.dumps({"meta": {}, "items": [{"name": "preds", "shape": [1, 4, 4], "dtype": "u8_zlib", "nbytes": len(bad_zlib)}]}).encode()
+        f.write(struct.pack("<4sI", CACHE_MAGIC, len(hdr)) + hdr + bad_zlib)
+    assert load_packed_masks(p) is None
+
+    good_short = zlib.compress(b"abcd", level=1)
+    with open(p, "wb") as f:
+        hdr = json.dumps({"meta": {}, "items": [{"name": "dets", "shape": [8], "dtype": "zlib_blob", "nbytes": len(good_short)}]}).encode()
+        f.write(struct.pack("<4sI", CACHE_MAGIC, len(hdr)) + hdr + good_short)
+    assert load_packed_masks(p) is None
+
+    with open(p, "wb") as f:
+        hdr = json.dumps({"meta": {}, "items": [{"name": "dets", "shape": [2], "dtype": "zlib_blob", "nbytes": len(good_short)}]}).encode()
+        f.write(struct.pack("<4sI", CACHE_MAGIC, len(hdr)) + hdr + good_short)
+    assert load_packed_masks(p) is None
+
+    trailing = good_short + b"junk"
+    with open(p, "wb") as f:
+        hdr = json.dumps({"meta": {}, "items": [{"name": "dets", "shape": [4], "dtype": "zlib_blob", "nbytes": len(trailing)}]}).encode()
+        f.write(struct.pack("<4sI", CACHE_MAGIC, len(hdr)) + hdr + trailing)
     assert load_packed_masks(p) is None
 
 
@@ -257,16 +308,13 @@ def test_segformer_node_emits_cache_ui_miss_hit_off(tmp_path, monkeypatch):
 
     calls = {"n": 0}
 
-    def fake_run(seg_model, image, class_ids, **kwargs):
+    def fake_run(seg_model, image, **kwargs):
         calls["n"] += 1
         b = int(image.shape[0])
         sz = int(kwargs.get("infer_size", 640))
-        m = torch.ones((b, sz, sz), dtype=torch.float32)
-        if kwargs.get("protect_class_ids"):
-            return m, torch.zeros((b, sz, sz), dtype=torch.float32)
-        return m
+        return torch.full((b, sz, sz), 3, dtype=torch.uint8)
 
-    monkeypatch.setattr(segformer_nodes, "run_segformer_masks", fake_run)
+    monkeypatch.setattr(segformer_nodes, "run_segformer_preds", fake_run)
     img = torch.zeros((2, 16, 16, 3), dtype=torch.float32)
 
     out_miss = segformer_nodes.SegFormerClothesFast.execute(image=img, infer_size="512", disk_cache=True)
@@ -304,11 +352,8 @@ def test_multicombo_wrapped_value_dict_unwraps_in_all_three_nodes(tmp_path, monk
     monkeypatch.setattr(segformer_nodes, "_load_segformer_model", lambda model: object())
     monkeypatch.setattr(
         segformer_nodes,
-        "run_segformer_masks",
-        lambda seg_model, image, class_ids, **kw: (
-            torch.ones((image.shape[0], 512, 512)),
-            torch.zeros((image.shape[0], 512, 512)),
-        ),
+        "run_segformer_preds",
+        lambda seg_model, image, **kw: torch.full((image.shape[0], 512, 512), 3, dtype=torch.uint8),
     )
     img = torch.zeros((2, 16, 16, 3), dtype=torch.float32)
     out = segformer_nodes.SegFormerClothesFast.execute(
@@ -326,12 +371,8 @@ def test_multicombo_wrapped_value_dict_unwraps_in_all_three_nodes(tmp_path, monk
     monkeypatch.setattr(sapiens2_nodes, "_load_sapiens2_model", lambda model: object())
     monkeypatch.setattr(
         sapiens2_nodes,
-        "run_sapiens2_masks",
-        lambda seg_model, image, class_ids, **kw: (
-            torch.ones((image.shape[0], 768, 576)),
-            torch.zeros((image.shape[0], 768, 576)),
-            torch.zeros((image.shape[0], 768, 576)),
-        ),
+        "run_sapiens2_preds",
+        lambda seg_model, image, **kw: torch.full((image.shape[0], 768, 576), 23, dtype=torch.uint8),
     )
     out_s = sapiens2_nodes.Sapiens2SegFast.execute(
         image=img,
