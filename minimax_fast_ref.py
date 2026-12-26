@@ -24,9 +24,13 @@ import hashlib
 import logging
 import math
 import numbers
+import os
+import subprocess
+import tempfile
 import time
 import weakref
 
+import numpy as np
 import torch
 import torch.nn.functional as F
 
@@ -54,8 +58,28 @@ from comfy.text_encoders.minimax import QWEN_IMAGE_MEAN, QWEN_IMAGE_STD
 from comfy.text_encoders.qwen_vl import smart_resize
 
 if __package__:
+    from ._ffmpeg import (
+        FfmpegFrameReader,
+        check_interrupted,
+        find_ffmpeg,
+        is_probe_image,
+        pad_17k5,
+        probe_exact_frame_count,
+        probe_video,
+        read_exact_into,
+    )
     from ._mask_cache import model_patches_key, register_global_clear_hook
 else:
+    from _ffmpeg import (
+        FfmpegFrameReader,
+        check_interrupted,
+        find_ffmpeg,
+        is_probe_image,
+        pad_17k5,
+        probe_exact_frame_count,
+        probe_video,
+        read_exact_into,
+    )
     from _mask_cache import model_patches_key, register_global_clear_hook
 
 logger = logging.getLogger("MiniMaxH3FastRef")
@@ -119,7 +143,7 @@ def _vae_model_token(vae):
 
 def _vae_cache_key(
     kind: str,
-    data: torch.Tensor,
+    data: torch.Tensor | dict,
     cw: int,
     ch: int,
     vae,
@@ -133,13 +157,20 @@ def _vae_cache_key(
     obj_id, _ = _vae_model_token(vae)
     patcher = getattr(vae, "patcher", None)
     patches_uuid = getattr(patcher, "patches_uuid", None)
-    fp = fingerprint if fingerprint is not None else _tensor_fingerprint(data, source_key=source_key)
+    if isinstance(data, dict):
+        dshape = (int(data["n"]), int(data["vh"]), int(data["vw"]), 3)
+        ddtype = "stream_u8"
+        fp = fingerprint if fingerprint is not None else hashlib.blake2b(repr((dshape, source_key)).encode(), digest_size=16).hexdigest()
+    else:
+        dshape = tuple(data.shape)
+        ddtype = str(data.dtype)
+        fp = fingerprint if fingerprint is not None else _tensor_fingerprint(data, source_key=source_key)
     return (
         kind,
         int(cw),
         int(ch),
-        tuple(data.shape),
-        str(data.dtype),
+        dshape,
+        ddtype,
         fp,
         str(vae_tiling),
         bool(vae_fp16_accum),
@@ -1144,6 +1175,153 @@ def _fast_vae_context(vae, vae_tiling, vae_tile_batch, vae_fp16_accum, stats, re
                 torch.backends.cudnn.benchmark = prev_cudnn_bench
 
 
+def _decode_qwen_video_subset(
+    video_path: str,
+    qw: int,
+    qh: int,
+    *,
+    fps: float,
+    skip_first_frames: int,
+    orig_n: int,
+    target_n: int,
+    stride: int,
+) -> torch.Tensor:
+    """Decode only the 2 fps Qwen3-VL subset directly from disk with exact tail-frame repeat."""
+    expected = len(range(0, int(target_n), max(1, int(stride))))
+    if expected <= 0:
+        raise ValueError(f"Invalid Qwen video subset count for target_n={target_n}, stride={stride}")
+    vf_parts: list[str] = []
+    if fps and fps > 0:
+        vf_parts.append(f"fps={fps}")
+    if skip_first_frames and skip_first_frames > 0:
+        vf_parts.append(f"trim=start_frame={int(skip_first_frames)},setpts=PTS-STARTPTS")
+    if orig_n > 0:
+        vf_parts.append(f"trim=end_frame={int(orig_n)}")
+        pad_n = max(0, int(target_n) - int(orig_n))
+        if pad_n > 0:
+            vf_parts.append(f"tpad=stop_mode=clone:stop={pad_n}")
+    vf_parts.append(f"select=not(mod(n\\,{max(1, int(stride))})),setpts=N/FRAME_RATE/TB")
+    vf_parts.append(f"scale={int(qw)}:{int(qh)}:flags=bicubic")
+    cmd = [
+        find_ffmpeg(),
+        "-v",
+        "error",
+        "-i",
+        str(video_path),
+        "-vf",
+        ",".join(vf_parts),
+        "-frames:v",
+        str(expected),
+        "-f",
+        "rawvideo",
+        "-pix_fmt",
+        "rgb24",
+        "pipe:1",
+    ]
+    out = torch.empty((expected, int(qh), int(qw), 3), dtype=torch.float32)
+    frame_bytes = int(qh) * int(qw) * 3
+    raw_buf = bytearray(frame_bytes)
+    mv = memoryview(raw_buf)
+    u8_view = np.frombuffer(raw_buf, dtype=np.uint8).reshape(int(qh), int(qw), 3)
+    filled = 0
+    stderr_file = tempfile.TemporaryFile()
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=stderr_file)
+    try:
+        assert proc.stdout is not None
+        while filled < expected:
+            check_interrupted()
+            got = read_exact_into(proc.stdout, mv)
+            if got == 0:
+                break
+            if got != frame_bytes:
+                raise RuntimeError(f"ffmpeg Qwen subset truncated frame ({got} != {frame_bytes} bytes)")
+            out[filled].copy_(torch.from_numpy(u8_view)).div_(255.0)
+            filled += 1
+        proc.stdout.close()
+        rc = proc.wait()
+        if rc != 0:
+            stderr_file.seek(0)
+            err = stderr_file.read().decode(errors="replace").strip()
+            raise RuntimeError(f"ffmpeg Qwen subset decode failed ({rc}): {err}")
+    except BaseException:
+        if proc.stdout is not None and not proc.stdout.closed:
+            proc.stdout.close()
+        if proc.poll() is None:
+            proc.kill()
+        proc.wait()
+        raise
+    finally:
+        mv.release()
+        stderr_file.close()
+    if filled == 0:
+        raise ValueError(f"No Qwen subset frames decoded from {video_path}")
+    if filled < expected:
+        out[filled:] = out[filled - 1]
+    return out
+
+
+def _encode_video_streamed_chunked(vae, spec: dict, cw: int, ch: int, stats=None) -> torch.Tensor:
+    """Stream 17-frame chunks from ffmpeg directly at (cw, ch) into MiniMaxH3VideoVAE."""
+    fsm = getattr(vae, "first_stage_model", None)
+    cap_n = min(int(spec["orig_n"]), int(spec["n"])) if int(spec["orig_n"]) > 0 else int(spec["n"])
+    if (
+        fsm is None
+        or not hasattr(fsm, "_adaptive_encode")
+        or not hasattr(fsm, "_normalize_pixels")
+        or not hasattr(fsm, "clip_length")
+    ):
+        with FfmpegFrameReader(
+            spec["path"],
+            cw,
+            ch,
+            fps=spec["fps"],
+            skip_first_frames=spec["skip"],
+            frame_load_cap=cap_n,
+            scale_flags="bicubic",
+        ) as reader:
+            frames = reader.read_chunk(int(spec["n"]))
+        return vae.encode(frames)
+
+    clip_len = int(fsm.clip_length)
+    total_n = int(spec["n"])
+    n_chunks = max(1, math.ceil(total_n / clip_len))
+    outer_range = stats.get("vae_job_range") if isinstance(stats, dict) else None
+    z_list = []
+    with FfmpegFrameReader(
+        spec["path"],
+        cw,
+        ch,
+        fps=spec["fps"],
+        skip_first_frames=spec["skip"],
+        frame_load_cap=cap_n,
+        scale_flags="bicubic",
+    ) as reader:
+        for i in range(n_chunks):
+            _check_interrupted()
+            if outer_range is not None and isinstance(stats, dict):
+                j0, j1 = outer_range
+                stats["vae_range"] = (j0 + (j1 - j0) * i / n_chunks, j0 + (j1 - j0) * (i + 1) / n_chunks)
+            rem = min(clip_len, total_n - i * clip_len)
+            chunk_hwc = reader.read_chunk(rem)
+            clip_x = chunk_hwc.movedim(-1, 1).movedim(1, 0).unsqueeze(0)
+            clip_x = vae.process_input(clip_x).to(device=vae.device, dtype=vae.vae_dtype)
+            if clip_x.shape[2] < clip_len:
+                pad_frames = clip_x[:, :, -1:].repeat(1, 1, clip_len - clip_x.shape[2], 1, 1)
+                clip_x = torch.cat([clip_x, pad_frames], dim=2)
+            z_list.append(fsm._adaptive_encode(fsm._normalize_pixels(clip_x)))
+            del chunk_hwc, clip_x
+
+    moments = torch.cat(z_list, dim=2)
+    del z_list
+    if getattr(fsm, "token_drop", 0) > 0:
+        moments = moments[:, :, :-fsm.token_drop]
+    mean = torch.chunk(moments.float(), 2, dim=1)[0]
+    latents_mean = fsm.latents_mean.view(1, -1, 1, 1, 1).to(mean)
+    latents_std = fsm.latents_std.view(1, -1, 1, 1, 1).to(mean)
+    z = (mean - latents_mean) / latents_std
+    return z.to(vae.output_device).to(dtype=vae.vae_output_dtype())
+
+
 def _encode_video_resized_chunked(vae, video_frames, cw, ch, stats=None, resize_mode="gpu_bicubic"):
     """Encode video_frames at target (cw, ch), resizing per 17-frame chunk inside encode_temporal
     to avoid pre-allocating a full resized video tensor.
@@ -1331,6 +1509,39 @@ class MiniMaxH3ReferenceToVideoFast(io.ComfyNode):
                         prefix="ref_audio_", min=0, max=3,
                     ),
                 ),
+                io.String.Input(
+                    "ref_video_0_path",
+                    force_input=True,
+                    optional=True,
+                    tooltip="Optional source video path from Load Video (Fast) for disk-streaming ref_video_0 (saves 5-14 GiB RAM while keeping #171 MiniMaxH3V2V compatible).",
+                ),
+                io.Float.Input(
+                    "ref_video_0_fps",
+                    default=0.0,
+                    min=0.0,
+                    max=120.0,
+                    optional=True,
+                    advanced=True,
+                    tooltip="Match Load Video (Fast) fps when disk-streaming ref_video_0.",
+                ),
+                io.Int.Input(
+                    "ref_video_0_skip_first_frames",
+                    default=0,
+                    min=0,
+                    max=100000,
+                    optional=True,
+                    advanced=True,
+                    tooltip="Match Load Video (Fast) skip_first_frames when disk-streaming ref_video_0.",
+                ),
+                io.Int.Input(
+                    "ref_video_0_orig_frames",
+                    default=0,
+                    min=0,
+                    max=100000,
+                    optional=True,
+                    advanced=True,
+                    tooltip="Match Load Video (Fast) orig_frames when disk-streaming ref_video_0 so padded tail frames repeat identically.",
+                ),
             ],
             outputs=[
                 io.Conditioning.Output(display_name="positive"),
@@ -1364,6 +1575,10 @@ class MiniMaxH3ReferenceToVideoFast(io.ComfyNode):
         ref_videos=None,
         ref_video_audios=None,
         ref_audios=None,
+        ref_video_0_path=None,
+        ref_video_0_fps=0.0,
+        ref_video_0_skip_first_frames=0,
+        ref_video_0_orig_frames=0,
     ) -> io.NodeOutput:
         t0 = time.perf_counter()
         latent, frame_count = _empty_av_latent(width, height, length)
@@ -1397,10 +1612,84 @@ class MiniMaxH3ReferenceToVideoFast(io.ComfyNode):
             if vae is not None:
                 pending_vae.append(("image", resized, th // 16, tw // 16, None))
 
-        # 2. Prep reference videos (trim BEFORE resize; only resize 2fps Qwen subset here)
+        # 2. Prep reference videos (trim BEFORE resize; only resize/decode 2fps Qwen subset here)
         ref_video_audios = ref_video_audios or {}
-        for name, video_frames in (ref_videos or {}).items():
-            if video_frames is None:
+        rv_dict = dict(ref_videos or {})
+        rv0_path = str(ref_video_0_path).strip() if ref_video_0_path else ""
+        rv0_streamed = False
+        if rv0_path and ("ref_video_0" not in rv_dict or is_probe_image(rv_dict.get("ref_video_0"))):
+            rv0_streamed = True
+            probe = probe_video(rv0_path)
+            vw, vh = int(probe["width"]), int(probe["height"])
+            eff_fps = float(ref_video_0_fps) if ref_video_0_fps and ref_video_0_fps > 0 else float(probe["fps"] or FPS)
+            orig_n = (
+                int(ref_video_0_orig_frames)
+                if ref_video_0_orig_frames and ref_video_0_orig_frames > 0
+                else probe_exact_frame_count(rv0_path, probe, eff_fps, int(ref_video_0_skip_first_frames), 0)
+            )
+            if orig_n < 5:
+                raise ValueError("MiniMax H3 reference videos need at least 5 frames (~0.2s at 24 fps)")
+            n = min(pad_17k5(orig_n), frame_count)
+            while n % 17 != 5:
+                n -= 1
+            try:
+                st = os.stat(rv0_path)
+                file_sig = (int(st.st_size), int(st.st_mtime_ns))
+            except OSError:
+                file_sig = (0, 0)
+            rv0_src_key = (
+                "path",
+                os.path.abspath(rv0_path),
+                *file_sig,
+                round(eff_fps, 4),
+                int(ref_video_0_skip_first_frames),
+                orig_n,
+                n,
+            )
+            spec = {
+                "path": rv0_path,
+                "fps": eff_fps,
+                "skip": int(ref_video_0_skip_first_frames),
+                "orig_n": orig_n,
+                "n": n,
+                "vh": vh,
+                "vw": vw,
+            }
+            source_keys[id(spec)] = rv0_src_key
+
+            cw, ch = adapt_canvas(vw, vh)
+            if vw * vh < cw * ch:
+                cw = max(CANVAS_MULTIPLE, round(vw / CANVAS_MULTIPLE) * CANVAS_MULTIPLE)
+                ch = max(CANVAS_MULTIPLE, round(vh / CANVAS_MULTIPLE) * CANVAS_MULTIPLE)
+
+            soundtrack = ref_video_audios.get("ref_video_audio_0")
+            if soundtrack is not None:
+                ref_items.append({"type": "audio"})
+            stride = FPS // 2
+            sample_idx = list(range(0, n, stride))
+            qw = max(CANVAS_MULTIPLE, round(cw * qwen_video_scale / CANVAS_MULTIPLE) * CANVAS_MULTIPLE)
+            qh = max(CANVAS_MULTIPLE, round(ch * qwen_video_scale / CANVAS_MULTIPLE) * CANVAS_MULTIPLE)
+            qwen_frames = _decode_qwen_video_subset(
+                rv0_path,
+                qw,
+                qh,
+                fps=eff_fps,
+                skip_first_frames=int(ref_video_0_skip_first_frames),
+                orig_n=orig_n,
+                target_n=n,
+                stride=stride,
+            )
+            qwen_frames._minimax_source_key = (rv0_src_key, "qwen", qw, qh)
+            ref_items.append({
+                "type": "video",
+                "data": qwen_frames,
+                "timestamps": [i / 2.0 for i in range(len(sample_idx))],
+            })
+            if vae is not None:
+                pending_vae.append(("video_stream", spec, ch // 16, cw // 16, soundtrack, cw, ch))
+
+        for name, video_frames in rv_dict.items():
+            if video_frames is None or (rv0_streamed and name == "ref_video_0"):
                 continue
             vid_src_key = getattr(video_frames, "_minimax_source_key", None)
             soundtrack = ref_video_audios.get("ref_video_audio_" + name.rsplit("_", 1)[-1])
@@ -1485,7 +1774,7 @@ class MiniMaxH3ReferenceToVideoFast(io.ComfyNode):
         seen_first_video = False
         extra_inpaint_job = 0
         for item in pending_vae:
-            if item[0] == "video":
+            if item[0] in ("video", "video_stream"):
                 _, _, _, _, _, cw, ch = item
                 extra_inpaint_job = int(encode_inpaint_latent and (cw, ch) != (width, height))
                 break
@@ -1533,10 +1822,14 @@ class MiniMaxH3ReferenceToVideoFast(io.ComfyNode):
                     else:
                         has_vae_miss = True
                         missing_items.append(("image", data, lh, lw))
-                elif kind == "video":
+                elif kind in ("video", "video_stream"):
                     _, data, lh, lw, audio, cw, ch = item
-                    fp = _memo_fp(data)
-                    key = _vae_cache_key("video", data, cw, ch, vae, vae_tiling, vae_fp16_accum, fingerprint=fp, resize_mode=resize_mode)
+                    rmode = "stream_bicubic" if kind == "video_stream" else resize_mode
+                    if isinstance(data, dict):
+                        fp = hashlib.blake2b(repr((source_keys.get(id(data)), data["n"], data["vh"], data["vw"])).encode(), digest_size=16).hexdigest()
+                    else:
+                        fp = _memo_fp(data)
+                    key = _vae_cache_key("video", data, cw, ch, vae, vae_tiling, vae_fp16_accum, fingerprint=fp, resize_mode=rmode)
                     hit = _vae_cache_get(key, vae)
                     cached_results[(idx, "main")] = (key, hit)
                     cache_total += 1
@@ -1548,7 +1841,7 @@ class MiniMaxH3ReferenceToVideoFast(io.ComfyNode):
                     if not pre_seen_first_video:
                         pre_seen_first_video = True
                         if (cw, ch) != (width, height) and encode_inpaint_latent:
-                            ikey = _vae_cache_key("video", data, width, height, vae, vae_tiling, vae_fp16_accum, fingerprint=fp, resize_mode=resize_mode)
+                            ikey = _vae_cache_key("video", data, width, height, vae, vae_tiling, vae_fp16_accum, fingerprint=fp, resize_mode=rmode)
                             ihit = _vae_cache_get(ikey, vae)
                             cached_results[(idx, "inpaint")] = (ikey, ihit)
                             cache_total += 1
@@ -1585,12 +1878,15 @@ class MiniMaxH3ReferenceToVideoFast(io.ComfyNode):
                         _vae_cache_put(key, vae, z)
                     ref_blocks.append({"kind": "image", "latent_h": lh, "latent_w": lw, "latent": z})
                     _progress_tick(stats, job_end)
-                elif kind == "video":
+                elif kind in ("video", "video_stream"):
                     _, data, lh, lw, audio, cw, ch = item
                     job_end = _next_vae_range()
                     key, hit = cached_results[(idx, "main")]
                     if hit is not None:
                         z = hit
+                    elif kind == "video_stream":
+                        z = _encode_video_streamed_chunked(vae, data, cw, ch, stats=stats)
+                        _vae_cache_put(key, vae, z)
                     else:
                         z = _encode_video_resized_chunked(vae, data, cw, ch, stats=stats, resize_mode=resize_mode)
                         _vae_cache_put(key, vae, z)
@@ -1604,6 +1900,9 @@ class MiniMaxH3ReferenceToVideoFast(io.ComfyNode):
                             ikey, ihit = cached_results[(idx, "inpaint")]
                             if ihit is not None:
                                 first_video_latent = ihit
+                            elif kind == "video_stream":
+                                first_video_latent = _encode_video_streamed_chunked(vae, data, width, height, stats=stats)
+                                _vae_cache_put(ikey, vae, first_video_latent)
                             else:
                                 first_video_latent = _encode_video_resized_chunked(vae, data, width, height, stats=stats, resize_mode=resize_mode)
                                 _vae_cache_put(ikey, vae, first_video_latent)

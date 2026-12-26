@@ -730,3 +730,60 @@ def test_rfdetr_sparse_dets_cache_toggles_direct_and_fallback_and_corrupt(tmp_pa
     assert rfdetr_nodes.deserialize_rfdetr_detections(b"short") is None
     assert rfdetr_nodes.deserialize_rfdetr_detections(b"\x01\x00\x00\x00\x10\x00\x00\x00\x10\x00\x00\x00" + b"bad") is None
     assert rfdetr_nodes.deserialize_rfdetr_detections(got["dets"], expected_hw=(32, 32)) is None
+
+
+def test_rfdetr_disk_streaming_miss_and_zero_decode_hit(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    import subprocess
+    import _mask_cache
+    import rfdetr_nodes
+    from _ffmpeg import find_ffmpeg, make_probe_image
+
+    monkeypatch.setattr(_mask_cache, "get_cache_root", lambda base_dir=None: str(tmp_path / "cache"))
+    vp = tmp_path / "rf.mp4"
+    subprocess.run(
+        [find_ffmpeg(), "-v", "error", "-y", "-f", "lavfi", "-i", "color=c=white:s=400x400:d=0.5:r=24", "-frames:v", "6", "-c:v", "libx264", "-pix_fmt", "yuv420p", str(vp)],
+        check=True,
+    )
+
+    class _Det:
+        def __init__(self):
+            self.class_id = np.array([14], dtype=np.int32)
+            self.confidence = np.array([0.8], dtype=np.float32)
+            m = np.zeros((384, 384), dtype=bool)
+            m[10:40, 10:40] = True
+            self.mask = m[None]
+        def __len__(self):
+            return 1
+
+    class _Pred:
+        def predict(self, frames, threshold=0.30, include_source_image=False, batch=None):
+            assert frames[0].shape == (384, 384, 3)
+            return [SimpleNamespace(detections=_Det()) for _ in frames]
+
+    monkeypatch.setattr(rfdetr_nodes, "_load_rfdetr_predictor", lambda *a, **kw: _Pred())
+    miss = RFDetrAccessoryFast.execute(
+        image=make_probe_image(),
+        protect_classes=["hat"],
+        active_frames=4,
+        target_frames=5,
+        source_video_path=str(vp),
+        target_fps=24.0,
+        disk_cache=True,
+    )
+    assert miss.ui["minimax_cache"][0]["status"] == "miss"
+    assert miss.args[0].shape == (5, 384, 384)
+    assert miss.args[0][0, 20, 20].item() == 1.0
+
+    monkeypatch.setattr(rfdetr_nodes, "_load_rfdetr_predictor", lambda *a, **kw: (_ for _ in ()).throw(AssertionError("hit")))
+    monkeypatch.setattr(rfdetr_nodes, "FfmpegFrameReader", lambda *a, **kw: (_ for _ in ()).throw(AssertionError("no decode")))
+    hit = RFDetrAccessoryFast.execute(
+        image=None,
+        protect_classes=["hat"],
+        active_frames=4,
+        target_frames=5,
+        source_video_path=str(vp),
+        target_fps=24.0,
+        disk_cache=True,
+    )
+    assert hit.ui["minimax_cache"][0]["status"] == "hit"
+    assert torch.equal(hit.args[0], miss.args[0])

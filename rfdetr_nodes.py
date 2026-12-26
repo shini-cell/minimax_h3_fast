@@ -17,7 +17,7 @@ import torch.nn.functional as F
 from comfy_api.latest import io
 
 try:
-    from ._ffmpeg import trim_malloc
+    from ._ffmpeg import FfmpegFrameReader, is_probe_image, probe_exact_frame_count, probe_video, trim_malloc
     from ._mask_cache import (
         build_cache_key,
         cache_path,
@@ -32,7 +32,7 @@ try:
         video_identity,
     )
 except ImportError:
-    from _ffmpeg import trim_malloc
+    from _ffmpeg import FfmpegFrameReader, is_probe_image, probe_exact_frame_count, probe_video, trim_malloc
     from _mask_cache import (
         build_cache_key,
         cache_path,
@@ -433,7 +433,7 @@ def _load_rfdetr_predictor(
 
 def run_rfdetr_accessory_masks(
     predictor: Any,
-    image: torch.Tensor,
+    image: torch.Tensor | None,
     always_ids: set[int],
     *,
     glove_enabled: bool = True,
@@ -446,12 +446,38 @@ def run_rfdetr_accessory_masks(
     offload_to_cpu: bool = True,
     collect_dets: bool = False,
     cache_floor: float | None = None,
+    source_video_path: str | None = None,
+    target_fps: float = 0.0,
+    skip_first_frames: int = 0,
+    target_frames: int = 0,
+    src_hw: tuple[int, int] | None = None,
 ) -> torch.Tensor | tuple[torch.Tensor, bytes]:
     """Run batched RF-DETR-Seg inference and return mask (or (mask, sparse_dets_blob) when collect_dets=True)."""
-    b, h, w = int(image.shape[0]), int(image.shape[1]), int(image.shape[2])
+    use_stream = is_probe_image(image)
+    raw_path = str(source_video_path).strip() if source_video_path else ""
+    if use_stream:
+        if not raw_path:
+            raise ValueError("RFDetrAccessoryFast requires source_video_path when image is unwired or probe-only")
+        if src_hw is None:
+            info = probe_video(raw_path)
+            h, w = int(info["height"]), int(info["width"])
+        else:
+            info = None
+            h, w = int(src_hw[0]), int(src_hw[1])
+        if active_frames and active_frames > 0:
+            eff_b = int(active_frames)
+        else:
+            if info is None:
+                info = probe_video(raw_path)
+            eff_fps = float(target_fps) if target_fps and target_fps > 0 else float(info["fps"] or 24.0)
+            eff_b = probe_exact_frame_count(raw_path, info, eff_fps, skip_first_frames, 0)
+        b = max(int(target_frames), eff_b) if target_frames and target_frames > 0 else eff_b
+    else:
+        assert image is not None
+        b, h, w = int(image.shape[0]), int(image.shape[1]), int(image.shape[2])
+        eff_b = b if not active_frames or active_frames <= 0 else min(active_frames, b)
     out_h, out_w = (min(h, 384), min(w, 384)) if output_native_res else (h, w)
     idev = comfy.model_management.intermediate_device()
-    eff_b = b if not active_frames or active_frames <= 0 else min(active_frames, b)
     out = torch.zeros((b, out_h, out_w), dtype=torch.float32, device=idev)
     if eff_b == 0 or (not collect_dets and not always_ids and not glove_enabled):
         return (out, serialize_rfdetr_detections([], out_h, out_w)) if collect_dets else out
@@ -473,6 +499,22 @@ def run_rfdetr_accessory_masks(
     exposed_lut: torch.Tensor | None = None
     thresh_f = float(cache_floor) if (collect_dets and cache_floor is not None) else float(threshold)
     thresh_f32 = np.float32(thresh_f)
+
+    stream_w, stream_h = (direct[1], direct[1]) if direct is not None else ((out_w, out_h) if pre_resize else (w, h))
+    reader: FfmpegFrameReader | None = (
+        FfmpegFrameReader(
+            raw_path,
+            stream_w,
+            stream_h,
+            fps=target_fps,
+            skip_first_frames=skip_first_frames,
+            frame_load_cap=eff_b,
+            scale_flags="bilinear",
+        )
+        if use_stream
+        else None
+    )
+    fallback_reader: FfmpegFrameReader | None = None
     try:
         with torch.inference_mode():
             for start in range(0, eff_b, bs):
@@ -485,12 +527,21 @@ def run_rfdetr_accessory_masks(
                     if mean_t is None or std_t is None:
                         mean_t = torch.tensor(means, dtype=torch.float32, device=run_device).view(1, 3, 1, 1)
                         std_t = torch.tensor(stds, dtype=torch.float32, device=run_device).view(1, 3, 1, 1)
-                    chunk = (
-                        image[start:end, :, :, :3]
-                        .to(device=run_device, dtype=torch.float32)
-                        .clamp_(0.0, 1.0)
-                        .movedim(-1, 1)
-                    )
+                    if reader is not None:
+                        chunk = (
+                            reader.read_chunk_u8(cb)
+                            .to(device=run_device, dtype=torch.float32)
+                            .div_(255.0)
+                            .movedim(-1, 1)
+                        )
+                    else:
+                        assert image is not None
+                        chunk = (
+                            image[start:end, :, :, :3]
+                            .to(device=run_device, dtype=torch.float32)
+                            .clamp_(0.0, 1.0)
+                            .movedim(-1, 1)
+                        )
                     if (int(chunk.shape[2]), int(chunk.shape[3])) != (model_res, model_res):
                         chunk = F.interpolate(
                             chunk, size=(model_res, model_res), mode="bilinear", align_corners=False, antialias=False
@@ -565,14 +616,33 @@ def run_rfdetr_accessory_masks(
                         pbar.update(cb)
                         continue
                     direct = None
+                    if use_stream and reader is not None:
+                        reader.close()
+                        reader = None
+                        fb_w, fb_h = (out_w, out_h) if pre_resize else (w, h)
+                        fallback_reader = FfmpegFrameReader(
+                            raw_path,
+                            fb_w,
+                            fb_h,
+                            fps=target_fps,
+                            skip_first_frames=skip_first_frames + start,
+                            frame_load_cap=eff_b - start,
+                            scale_flags="bilinear",
+                        )
 
-                if pre_resize:
+                if use_stream:
+                    active_reader = fallback_reader if fallback_reader is not None else reader
+                    assert active_reader is not None
+                    chunk_u8 = active_reader.read_chunk_u8(cb).contiguous().numpy()
+                elif pre_resize:
+                    assert image is not None
                     chunk = image[start:end, :, :, :3].to(device=run_device, dtype=torch.float32).movedim(-1, 1)
                     chunk = F.interpolate(chunk, size=(out_h, out_w), mode="bilinear", align_corners=False)
                     chunk_u8 = (
                         chunk.clamp_(0.0, 1.0).mul_(255.0).round_().to(torch.uint8).movedim(1, -1).cpu().contiguous().numpy()
                     )
                 else:
+                    assert image is not None
                     chunk_u8 = (
                         image[start:end, :, :, :3]
                         .to(device=run_device, dtype=torch.float32)
@@ -625,6 +695,10 @@ def run_rfdetr_accessory_masks(
                         glove_flags[fidx] = True
                 pbar.update(cb)
     finally:
+        if reader is not None:
+            reader.close()
+        if fallback_reader is not None:
+            fallback_reader.close()
         if offload_to_cpu:
             _set_predictor_device(predictor, "cpu")
         if run_device.type == "cuda":
@@ -674,7 +748,7 @@ class RFDetrAccessoryFast(io.ComfyNode):
             has_intermediate_output=True,
             search_aliases=["rfdetr", "rf-detr", "accessory", "glasses", "hat", "glove", "protect"],
             inputs=[
-                io.Image.Input("image", tooltip="Video frames to scan for accessories."),
+                io.Image.Input("image", optional=True, tooltip="Video frames to scan for accessories (optional when disk-streaming via source_video_path)."),
                 io.Combo.Input(
                     "model",
                     options=_list_rfdetr_models(),
@@ -772,6 +846,15 @@ class RFDetrAccessoryFast(io.ComfyNode):
                     advanced=True,
                     tooltip="Connect Load Video (Fast) skip_first_frames so the disk cache matches the trimmed start frame.",
                 ),
+                io.Int.Input(
+                    "target_frames",
+                    default=0,
+                    min=0,
+                    max=100000,
+                    optional=True,
+                    advanced=True,
+                    tooltip="Connect Load Video (Fast) padded_frames when disk-streaming so output masks pad tail frames identically (0 = active_frames).",
+                ),
             ],
             outputs=[
                 io.Mask.Output(
@@ -788,7 +871,7 @@ class RFDetrAccessoryFast(io.ComfyNode):
     @classmethod
     def execute(
         cls,
-        image: torch.Tensor,
+        image: torch.Tensor | None = None,
         model: str = DEFAULT_RFDETR_MODEL,
         threshold: float = 0.30,
         protect_classes: list[str] | None = None,
@@ -801,11 +884,39 @@ class RFDetrAccessoryFast(io.ComfyNode):
         source_video_path: str | None = None,
         target_fps: float = 0.0,
         skip_first_frames: int = 0,
+        target_frames: int = 0,
     ) -> io.NodeOutput:
         t0 = time.perf_counter()
         always_ids, glove_enabled = resolve_rfdetr_selection(protect_classes)
-        b, h, w = int(image.shape[0]), int(image.shape[1]), int(image.shape[2])
-        native_hw = (min(h, 384), min(w, 384))
+        use_stream = is_probe_image(image)
+        raw_path = str(source_video_path).strip() if source_video_path else ""
+        src_info = None
+        if use_stream:
+            if not raw_path:
+                raise ValueError("RFDetrAccessoryFast requires source_video_path when image is unwired or probe-only")
+            if not output_native_res or not active_frames or active_frames <= 0:
+                src_info = probe_video(raw_path)
+            if active_frames and active_frames > 0:
+                eff_b = int(active_frames)
+            else:
+                assert src_info is not None
+                eff_fps = float(target_fps) if target_fps and target_fps > 0 else float(src_info["fps"] or 24.0)
+                eff_b = probe_exact_frame_count(raw_path, src_info, eff_fps, skip_first_frames, 0)
+            b = max(int(target_frames), eff_b) if target_frames and target_frames > 0 else eff_b
+            if src_info is not None:
+                h, w = int(src_info["height"]), int(src_info["width"])
+                native_hw = (min(h, 384), min(w, 384))
+            else:
+                h, w = 384, 384
+                native_hw = (384, 384)
+            out_size = None if output_native_res else (h, w)
+        else:
+            assert image is not None
+            b, h, w = int(image.shape[0]), int(image.shape[1]), int(image.shape[2])
+            native_hw = (min(h, 384), min(w, 384))
+            eff_b = b if not active_frames or active_frames <= 0 else min(int(active_frames), b)
+            out_size = None if output_native_res else (h, w)
+
         if not always_ids and not glove_enabled:
             oh, ow = native_hw if output_native_res else (h, w)
             return io.NodeOutput(
@@ -819,18 +930,70 @@ class RFDetrAccessoryFast(io.ComfyNode):
         else:
             run_dtype = torch.float32
 
-        eff_b = b if not active_frames or active_frames <= 0 else min(int(active_frames), b)
-        out_size = None if output_native_res else (h, w)
         cpath: str | None = None
         if disk_cache:
             vid_id = video_identity(
                 source_video_path,
-                image,
+                None if use_stream else image,
                 target_fps=target_fps,
                 skip_first_frames=skip_first_frames,
                 active_frames=eff_b,
             )
             if vid_id is not None:
+                key = build_cache_key(
+                    "RFDetrAccessoryFast",
+                    {
+                        "vid": vid_id,
+                        "model": model,
+                        "active_frames": int(active_frames),
+                        "run_dtype": str(run_dtype),
+                        "native_hw": list(native_hw),
+                        "fmt": "rfdetr_dets_v1",
+                    },
+                )
+                cpath = cache_path("RFDetrAccessoryFast", key)
+                loaded = load_packed_masks(cpath, target_frames=b)
+                if loaded is not None:
+                    got, meta = loaded
+                    min_thresh_raw = meta.get("min_thresh")
+                    saved_n = meta.get("saved_n")
+                    dets_blob = got.get("dets")
+                    if (
+                        isinstance(dets_blob, bytes)
+                        and isinstance(min_thresh_raw, (int, float))
+                        and not isinstance(min_thresh_raw, bool)
+                        and isinstance(saved_n, int)
+                        and not isinstance(saved_n, bool)
+                        and saved_n == eff_b
+                        and meta.get("h") == native_hw[0]
+                        and meta.get("w") == native_hw[1]
+                        and float(threshold) >= float(min_thresh_raw) - 1e-6
+                    ):
+                        parsed = deserialize_rfdetr_detections(dets_blob, expected_hw=native_hw, max_frames=eff_b)
+                        if parsed is not None:
+                            dets, det_hw = parsed
+                            masks = build_rfdetr_masks_from_detections(
+                                dets,
+                                eff_b,
+                                det_hw,
+                                always_ids,
+                                glove_enabled=glove_enabled,
+                                threshold=threshold,
+                                glove_min_consec_frames=glove_min_consec_frames,
+                                target_frames=b,
+                                out_size=out_size,
+                                device=comfy.model_management.intermediate_device(),
+                            )
+                            return io.NodeOutput(
+                                masks,
+                                ui=make_cache_ui("hit", (time.perf_counter() - t0) * 1000.0, file_size_safe(cpath)),
+                            )
+
+        if use_stream and src_info is None:
+            src_info = probe_video(raw_path)
+            h, w = int(src_info["height"]), int(src_info["width"])
+            native_hw = (min(h, 384), min(w, 384))
+            if disk_cache and vid_id is not None and native_hw != (384, 384):
                 key = build_cache_key(
                     "RFDetrAccessoryFast",
                     {
@@ -888,18 +1051,23 @@ class RFDetrAccessoryFast(io.ComfyNode):
         try:
             res = run_rfdetr_accessory_masks(
                 predictor,
-                image,
+                None if use_stream else image,
                 always_ids,
                 glove_enabled=glove_enabled,
                 threshold=threshold,
                 batch_size=batch_size,
                 glove_min_consec_frames=glove_min_consec_frames,
-                active_frames=active_frames,
+                active_frames=eff_b if use_stream else active_frames,
                 device=run_device,
                 output_native_res=infer_native,
                 offload_to_cpu=keep_model_cached,
                 collect_dets=(cpath is not None),
                 cache_floor=cache_floor,
+                source_video_path=raw_path if use_stream else None,
+                target_fps=target_fps,
+                skip_first_frames=skip_first_frames,
+                target_frames=b if use_stream else 0,
+                src_hw=(h, w) if use_stream else None,
             )
             if cpath is not None:
                 masks, dets_blob_out = res

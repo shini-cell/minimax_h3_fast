@@ -510,3 +510,64 @@ def test_sapiens2_class_map_cache_toggle_hits_and_parity(tmp_path, monkeypatch):
             active_frames=2, disk_cache=False,
         ).args[2].sum()
     ) == 0.0  # cc_touch_px=1 misses the 2px gap between Hair and Apparel
+
+
+def test_sapiens2_disk_streaming_miss_and_zero_decode_hit(tmp_path: Path, monkeypatch):
+    import pytest
+    import subprocess
+    import _mask_cache
+    import sapiens2_nodes
+    from _ffmpeg import find_ffmpeg, make_probe_image
+
+    monkeypatch.setattr(_mask_cache, "get_cache_root", lambda base_dir=None: str(tmp_path / "cache"))
+    vp = tmp_path / "s2.mp4"
+    subprocess.run(
+        [find_ffmpeg(), "-v", "error", "-y", "-f", "lavfi", "-i", "color=c=blue:s=64x64:d=0.5:r=24", "-frames:v", "6", "-c:v", "libx264", "-pix_fmt", "yuv420p", str(vp)],
+        check=True,
+    )
+
+    seen_shapes = []
+    class _SpyS2Model(torch.nn.Module):
+        def forward(self, x):
+            seen_shapes.append(tuple(x.shape))
+            out = torch.zeros((x.shape[0], 29, x.shape[2], x.shape[3]), dtype=x.dtype, device=x.device)
+            out[:, 23] = 5.0
+            return out
+
+    monkeypatch.setattr(sapiens2_nodes, "_load_sapiens2_model", lambda *a: _SpyS2Model().eval())
+    miss = Sapiens2SegFast.execute(
+        image=make_probe_image(),
+        infer_size="512x384",
+        include_classes=["upper_clothing"],
+        protect_regions=[],
+        batch_size=4,
+        active_frames=4,
+        target_frames=5,
+        source_video_path=str(vp),
+        target_fps=24.0,
+        disk_cache=True,
+    )
+    assert miss.ui["minimax_cache"][0]["status"] == "miss"
+    assert seen_shapes[0][2:] == (512, 384)
+    assert miss.args[0].shape == (5, 512, 384)
+    assert float(miss.args[0].mean()) == 1.0
+
+    # Cache hit with image=None performs zero model load and zero ffmpeg decode
+    monkeypatch.setattr(sapiens2_nodes, "_load_sapiens2_model", lambda *a: (_ for _ in ()).throw(AssertionError("hit")))
+    monkeypatch.setattr(sapiens2_nodes, "FfmpegFrameReader", lambda *a, **kw: (_ for _ in ()).throw(AssertionError("no decode")))
+    hit = Sapiens2SegFast.execute(
+        image=None,
+        infer_size="512x384",
+        include_classes=["upper_clothing"],
+        protect_regions=[],
+        active_frames=4,
+        target_frames=5,
+        source_video_path=str(vp),
+        target_fps=24.0,
+        disk_cache=True,
+    )
+    assert hit.ui["minimax_cache"][0]["status"] == "hit"
+    assert torch.equal(hit.args[0], miss.args[0])
+
+    with pytest.raises(ValueError, match="source_video_path"):
+        Sapiens2SegFast.execute(image=None, disk_cache=False)

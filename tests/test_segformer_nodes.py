@@ -414,3 +414,51 @@ def test_segformer_calls_free_memory_before_to(monkeypatch):
         device=torch.device("cpu"),
     )
     assert events[:2] == ["free", "to"]
+
+
+def test_segformer_disk_streaming_miss_and_zero_decode_hit(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    import subprocess
+    import _mask_cache
+    import segformer_nodes
+    from _ffmpeg import find_ffmpeg, make_probe_image
+
+    monkeypatch.setattr(_mask_cache, "get_cache_root", lambda base_dir=None: str(tmp_path / "cache"))
+    vp = tmp_path / "sf.mp4"
+    subprocess.run(
+        [find_ffmpeg(), "-v", "error", "-y", "-f", "lavfi", "-i", "color=c=green:s=64x64:d=0.5:r=24", "-frames:v", "6", "-c:v", "libx264", "-pix_fmt", "yuv420p", str(vp)],
+        check=True,
+    )
+    monkeypatch.setattr(segformer_nodes, "_load_segformer_model", lambda *a: _FakeSegFormerModel(num_labels=18, pred_class_left=3, pred_class_right=12))
+    miss = SegFormerClothesFast.execute(
+        image=make_probe_image(),
+        model="fashn-ai/fashn-human-parser",
+        infer_size="32",
+        include_classes=["upper_clothes"],
+        protect_regions=["protect_arms"],
+        active_frames=4,
+        target_frames=5,
+        source_video_path=str(vp),
+        target_fps=24.0,
+        disk_cache=True,
+    )
+    assert miss.ui["minimax_cache"][0]["status"] == "miss"
+    assert miss.args[0].shape == (5, 32, 32)
+    assert miss.args[1].shape == (5, 32, 32)
+
+    monkeypatch.setattr(segformer_nodes, "_load_segformer_model", lambda *a: (_ for _ in ()).throw(AssertionError("hit")))
+    monkeypatch.setattr(segformer_nodes, "FfmpegFrameReader", lambda *a, **kw: (_ for _ in ()).throw(AssertionError("no decode")))
+    hit = SegFormerClothesFast.execute(
+        image=None,
+        model="fashn-ai/fashn-human-parser",
+        infer_size="32",
+        include_classes=["upper_clothes"],
+        protect_regions=["protect_arms"],
+        active_frames=4,
+        target_frames=5,
+        source_video_path=str(vp),
+        target_fps=24.0,
+        disk_cache=True,
+    )
+    assert hit.ui["minimax_cache"][0]["status"] == "hit"
+    assert torch.equal(hit.args[0], miss.args[0])
+    assert torch.equal(hit.args[1], miss.args[1])

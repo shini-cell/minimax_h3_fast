@@ -28,8 +28,10 @@ try:
         encoder_yuv_pix_fmt,
         expand_filename_prefix,
         find_ffmpeg,
+        make_probe_image,
         mux_audio_and_metadata,
         pad_17k5,
+        probe_exact_frame_count,
         probe_video,
         read_exact_into,
         rgb_to_yuv_bytes,
@@ -53,8 +55,10 @@ except ImportError:
         encoder_yuv_pix_fmt,
         expand_filename_prefix,
         find_ffmpeg,
+        make_probe_image,
         mux_audio_and_metadata,
         pad_17k5,
+        probe_exact_frame_count,
         probe_video,
         read_exact_into,
         rgb_to_yuv_bytes,
@@ -373,6 +377,13 @@ class LoadVideoFast(io.ComfyNode):
                     advanced=True,
                     tooltip="Round output width and height to a multiple of this number.",
                 ),
+                io.Boolean.Input(
+                    "decode_images",
+                    default=True,
+                    optional=True,
+                    advanced=True,
+                    tooltip="Decode full video frames into RAM. Turn off for disk-streaming workflows to save 5-14 GiB RAM (returns a 1x1 probe placeholder in images).",
+                ),
             ],
             hidden=[io.Hidden.unique_id],
             outputs=[
@@ -401,37 +412,55 @@ class LoadVideoFast(io.ComfyNode):
         pad_to_17k5: bool = True,
         as_mask: bool = False,
         resolution_steps: int = 32,
+        decode_images: bool = True,
     ) -> io.NodeOutput:
         video_path = folder_paths.get_annotated_filepath(video)
-        tensor, orig_frames, padded_frames, width, height, audio, fps = load_video_frames_padded(
-            video_path=video_path,
-            megapixels=megapixels,
-            force_rate=force_rate,
-            frame_load_cap=frame_load_cap,
-            skip_first_frames=skip_first_frames,
-            multiple=resolution_steps,
-            pad_to_17k5=pad_to_17k5,
-            as_mask=as_mask,
-        )
-
-        if as_mask:
-            images = torch.zeros((1, 1, 1, 3), dtype=torch.float32)
-            mask = tensor
-        else:
-            images = tensor
-            try:
-                st = os.stat(video_path)
-                file_sig = (st.st_mtime, st.st_size)
-            except OSError:
-                file_sig = (None, None)
-            images._minimax_source_key = (
-                os.path.abspath(video_path),
-                *file_sig,
-                float(force_rate),
-                int(frame_load_cap),
-                int(skip_first_frames),
+        stream_tag = ""
+        if not decode_images and not as_mask:
+            check_interrupted()
+            probe = probe_video(video_path)
+            width, height = compute_target_size(probe["width"], probe["height"], megapixels, resolution_steps)
+            fps = float(force_rate) if force_rate and force_rate > 0 else float(probe["fps"] or 24.0)
+            orig_frames = probe_exact_frame_count(video_path, probe, fps, skip_first_frames, frame_load_cap)
+            padded_frames = pad_17k5(orig_frames) if pad_to_17k5 else orig_frames
+            audio = (
+                _extract_audio(video_path, fps, skip_first_frames, orig_frames, padded_frames)
+                if probe["has_audio"]
+                else None
             )
+            images = make_probe_image()
             mask = torch.zeros((1, 1, 1), dtype=torch.float32)
+            stream_tag = " \u2022 stream"
+        else:
+            tensor, orig_frames, padded_frames, width, height, audio, fps = load_video_frames_padded(
+                video_path=video_path,
+                megapixels=megapixels,
+                force_rate=force_rate,
+                frame_load_cap=frame_load_cap,
+                skip_first_frames=skip_first_frames,
+                multiple=resolution_steps,
+                pad_to_17k5=pad_to_17k5,
+                as_mask=as_mask,
+            )
+
+            if as_mask:
+                images = torch.zeros((1, 1, 1, 3), dtype=torch.float32)
+                mask = tensor
+            else:
+                images = tensor
+                try:
+                    st = os.stat(video_path)
+                    file_sig = (st.st_mtime, st.st_size)
+                except OSError:
+                    file_sig = (None, None)
+                images._minimax_source_key = (
+                    os.path.abspath(video_path),
+                    *file_sig,
+                    float(force_rate),
+                    int(frame_load_cap),
+                    int(skip_first_frames),
+                )
+                mask = torch.zeros((1, 1, 1), dtype=torch.float32)
 
         annotated_fn = getattr(folder_paths, "annotated_filepath", None)
         rel_name, _ = annotated_fn(video) if annotated_fn is not None else (video, None)
@@ -440,7 +469,7 @@ class LoadVideoFast(io.ComfyNode):
         pad_str = f" ({orig_frames}+{pad_n}p)" if pad_n > 0 else ""
         preview = preview_with_status(
             ui.PreviewVideo([ui.SavedResult(filename, subfolder, io.FolderType.input)]),
-            f"{width}\u00d7{height} \u2022 {padded_frames}f{pad_str} \u2022 {fps:g}fps",
+            f"{width}\u00d7{height} \u2022 {padded_frames}f{pad_str} \u2022 {fps:g}fps{stream_tag}",
             "info",
         )
 

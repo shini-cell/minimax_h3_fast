@@ -662,7 +662,7 @@ def test_maskprep_defaults_visibility_and_tooltips():
 
     advanced_widgets = {
         "threshold", "invert", "target_width", "target_height", "target_frames",
-        "extra_overrides_skin", "save_mask_path",
+        "extra_overrides_skin", "save_mask_path", "skip_mask_tensor",
     }
     for name in advanced_widgets:
         assert getattr(inputs[name], "advanced", False) is True, f"{name} must be advanced"
@@ -729,9 +729,66 @@ def test_mask_preview_defaults_and_visibility():
     assert inputs["min_dim"].default == 512
     assert inputs["use_gpu_codec"].default is False
 
-    visible = {"mask", "video", "source_video_path", "fps", "filename_prefix", "save_output", "color"}
+    visible = {"mask", "mask_path", "video", "source_video_path", "fps", "filename_prefix", "save_output", "color"}
     assert {k for k, v in inputs.items() if not getattr(v, "advanced", False)} == visible
     assert all(getattr(inputs[k], "advanced", False) is True for k in inputs if k not in visible)
+
+
+def test_maskprep_skip_mask_tensor_and_preview_rmk_streaming(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    from types import SimpleNamespace
+    import folder_paths
+    import mask_nodes
+    from _ffmpeg import is_mask_stub, probe_video
+    from mask_nodes import RawMaskReader
+
+    monkeypatch.setattr(folder_paths, "get_temp_directory", lambda: str(tmp_path))
+    monkeypatch.setattr(mask_nodes, "_MASK_FILE_STATE", {})
+    monkeypatch.setattr(MaskPrepFast, "hidden", SimpleNamespace(unique_id="9916"))
+
+    src = torch.zeros((6, 32, 32), dtype=torch.float32)
+    src[:, 8:24, 8:24] = 1.0
+
+    # save_mask_path=False ignores skip_mask_tensor so downstream never loses its mask
+    full_m, empty_p = MaskPrepFast.execute(mask=src, save_mask_path=False, skip_mask_tensor=True)
+    assert full_m.shape == (6, 32, 32)
+    assert empty_p == ""
+
+    # Full path reference vs skip_mask_tensor=True stub + .rmk parity (separate ids so ref_p is not unlinked)
+    monkeypatch.setattr(MaskPrepFast, "hidden", SimpleNamespace(unique_id="9916_ref"))
+    ref_m, ref_p = MaskPrepFast.execute(mask=src, grow=2, blur=1, target_frames=10, save_mask_path=True, skip_mask_tensor=False)
+    monkeypatch.setattr(MaskPrepFast, "hidden", SimpleNamespace(unique_id="9916_str"))
+    stub_m, stream_p = MaskPrepFast.execute(mask=src, grow=2, blur=1, target_frames=10, save_mask_path=True, skip_mask_tensor=True)
+    assert is_mask_stub(stub_m)
+    assert stub_m.shape == (1, 1, 1)
+    assert os.path.isfile(stream_p)
+
+    r_ref = RawMaskReader(ref_p)
+    r_str = RawMaskReader(stream_p)
+    try:
+        assert (r_str.frames, r_str.height, r_str.width) == (10, 32, 32)
+        assert torch.allclose(r_str.read_chunk(10), r_ref.read_chunk(10), atol=1e-6)
+    finally:
+        r_ref.close()
+        r_str.close()
+
+    # MaskVideoPreviewFast streams directly from .rmk with stub mask (and stride=2)
+    pv_out = MaskVideoPreviewFast.execute(
+        mask=stub_m,
+        mask_path=stream_p,
+        fps=24.0,
+        filename_prefix="rmk_pv",
+        min_dim=0,
+        frame_stride=2,
+        save_metadata=False,
+    )[0]
+    assert os.path.isfile(pv_out)
+    info = probe_video(pv_out)
+    assert (info["width"], info["height"]) == (32, 32)
+    assert info["nb_frames"] == 5
+
+    # Missing mask_path with stub mask raises FileNotFoundError
+    with pytest.raises(FileNotFoundError):
+        MaskVideoPreviewFast.execute(mask=stub_m, mask_path=str(tmp_path / "missing.rmk"), fps=24.0, save_metadata=False)
 
 
 def test_compute_preview_size_always_even_and_renders_odd_mask(tmp_path: Path):

@@ -17,7 +17,7 @@ import folder_paths
 from comfy_api.latest import io
 
 try:
-    from ._ffmpeg import trim_malloc
+    from ._ffmpeg import FfmpegFrameReader, is_probe_image, probe_exact_frame_count, probe_video, trim_malloc
     from ._mask_cache import (
         build_cache_key,
         cache_path,
@@ -31,7 +31,7 @@ try:
         video_identity,
     )
 except ImportError:
-    from _ffmpeg import trim_malloc
+    from _ffmpeg import FfmpegFrameReader, is_probe_image, probe_exact_frame_count, probe_video, trim_malloc
     from _mask_cache import (
         build_cache_key,
         cache_path,
@@ -557,7 +557,7 @@ class _NullExecutor:
 
 def run_sapiens2_preds(
     model: nn.Module,
-    image: torch.Tensor,
+    image: torch.Tensor | None,
     *,
     infer_h: int = 768,
     infer_w: int = 576,
@@ -565,10 +565,26 @@ def run_sapiens2_preds(
     active_frames: int = 0,
     device: torch.device | None = None,
     offload_to_cpu: bool = True,
+    source_video_path: str | None = None,
+    target_fps: float = 0.0,
+    skip_first_frames: int = 0,
 ) -> torch.Tensor:
     """Run batched Sapiens2 inference and return [eff_b, infer_h, infer_w] uint8 argmax class IDs on CPU."""
-    b = int(image.shape[0])
-    eff_b = b if not active_frames or active_frames <= 0 else min(int(active_frames), b)
+    use_stream = is_probe_image(image)
+    if use_stream:
+        raw_path = str(source_video_path).strip() if source_video_path else ""
+        if not raw_path:
+            raise ValueError("Sapiens2SegFast requires source_video_path when image is unwired or probe-only")
+        if active_frames and active_frames > 0:
+            eff_b = int(active_frames)
+        else:
+            info = probe_video(raw_path)
+            eff_fps = float(target_fps) if target_fps and target_fps > 0 else float(info["fps"] or 24.0)
+            eff_b = probe_exact_frame_count(raw_path, info, eff_fps, skip_first_frames, 0)
+    else:
+        assert image is not None
+        b = int(image.shape[0])
+        eff_b = b if not active_frames or active_frames <= 0 else min(int(active_frames), b)
     if eff_b == 0:
         return torch.empty((0, infer_h, infer_w), dtype=torch.uint8)
 
@@ -581,13 +597,30 @@ def run_sapiens2_preds(
     pbar = comfy.utils.ProgressBar(eff_b)
     comfy.model_management.free_memory(int(2.5 * 1024**3), run_device)
     model.to(device=run_device, dtype=run_dtype)
+    reader: FfmpegFrameReader | None = (
+        FfmpegFrameReader(
+            raw_path,
+            infer_w,
+            infer_h,
+            fps=target_fps,
+            skip_first_frames=skip_first_frames,
+            frame_load_cap=eff_b,
+            scale_flags="bilinear",
+        )
+        if use_stream
+        else None
+    )
     try:
         with torch.inference_mode():
             bs = max(1, int(batch_size))
             for start in range(0, eff_b, bs):
                 comfy.model_management.throw_exception_if_processing_interrupted()
                 end = min(start + bs, eff_b)
-                chunk = image[start:end, :, :, :3].to(device=run_device, dtype=torch.float32).movedim(-1, 1)
+                if reader is not None:
+                    chunk = reader.read_chunk_u8(end - start).to(device=run_device, dtype=torch.float32).div_(255.0).movedim(-1, 1)
+                else:
+                    assert image is not None
+                    chunk = image[start:end, :, :, :3].to(device=run_device, dtype=torch.float32).movedim(-1, 1)
                 if (int(chunk.shape[2]), int(chunk.shape[3])) != (infer_h, infer_w):
                     chunk = F.interpolate(chunk, size=(infer_h, infer_w), mode="bilinear", align_corners=False)
                 chunk = ((chunk - mean) / std).to(dtype=run_dtype)
@@ -599,6 +632,8 @@ def run_sapiens2_preds(
                 del logits
                 pbar.update(end - start)
     finally:
+        if reader is not None:
+            reader.close()
         if offload_to_cpu:
             # Keep cached weights in run_dtype on CPU (~0.8 GB vs ~1.6 GB fp32).
             model.to(device="cpu")
@@ -679,7 +714,7 @@ class Sapiens2SegFast(io.ComfyNode):
             has_intermediate_output=True,
             search_aliases=["sapiens", "sapiens2", "body part", "clothes", "garment", "segment"],
             inputs=[
-                io.Image.Input("image", tooltip="Video frames to segment into clothing and body parts."),
+                io.Image.Input("image", optional=True, tooltip="Video frames to segment into clothing and body parts (optional when disk-streaming via source_video_path)."),
                 io.Combo.Input(
                     "model",
                     options=SAPIENS2_MODELS,
@@ -795,6 +830,15 @@ class Sapiens2SegFast(io.ComfyNode):
                     advanced=True,
                     tooltip="Connect Load Video (Fast) skip_first_frames so the disk cache matches the trimmed start frame.",
                 ),
+                io.Int.Input(
+                    "target_frames",
+                    default=0,
+                    min=0,
+                    max=100000,
+                    optional=True,
+                    advanced=True,
+                    tooltip="Connect Load Video (Fast) padded_frames when disk-streaming so output masks pad tail frames identically (0 = active_frames).",
+                ),
             ],
             outputs=[
                 io.Mask.Output(display_name="mask", tooltip="Edit mask for selected clothing/body regions."),
@@ -816,7 +860,7 @@ class Sapiens2SegFast(io.ComfyNode):
     @classmethod
     def execute(
         cls,
-        image: torch.Tensor,
+        image: torch.Tensor | None = None,
         model: str = "sapiens2_0.4b_seg.safetensors",
         infer_size: str = "768x576",
         include_classes: list[str] | None = None,
@@ -831,6 +875,7 @@ class Sapiens2SegFast(io.ComfyNode):
         source_video_path: str | None = None,
         target_fps: float = 0.0,
         skip_first_frames: int = 0,
+        target_frames: int = 0,
     ) -> io.NodeOutput:
         t0 = time.perf_counter()
         inc_set = set(unwrap_multicombo(include_classes, DEFAULT_SAPIENS2_INCLUDE))
@@ -838,19 +883,37 @@ class Sapiens2SegFast(io.ComfyNode):
         class_ids = resolve_sapiens2_class_ids(**{k: (k in inc_set) for k in SAPIENS2_INCLUDE_OPTIONS})
         skin_protect_ids, anchor_ids = resolve_sapiens2_skin_ids(**{k: (k in prot_set) for k in SAPIENS2_PROTECT_OPTIONS})
         ih, iw = (int(x) for x in infer_size.split("x"))
-        b, h, w = int(image.shape[0]), int(image.shape[1]), int(image.shape[2])
+        use_stream = is_probe_image(image)
+        raw_path = str(source_video_path).strip() if source_video_path else ""
+        if use_stream:
+            if not raw_path:
+                raise ValueError("Sapiens2SegFast requires source_video_path when image is unwired or probe-only")
+            info = probe_video(raw_path) if (not output_native_res or not active_frames or active_frames <= 0) else None
+            if active_frames and active_frames > 0:
+                eff_b = int(active_frames)
+            else:
+                assert info is not None
+                eff_fps = float(target_fps) if target_fps and target_fps > 0 else float(info["fps"] or 24.0)
+                eff_b = probe_exact_frame_count(raw_path, info, eff_fps, skip_first_frames, 0)
+            b = max(int(target_frames), eff_b) if target_frames and target_frames > 0 else eff_b
+            h, w = (int(info["height"]), int(info["width"])) if info is not None else (ih, iw)
+            out_size = None if output_native_res else (h, w)
+        else:
+            assert image is not None
+            b, h, w = int(image.shape[0]), int(image.shape[1]), int(image.shape[2])
+            eff_b = b if not active_frames or active_frames <= 0 else min(int(active_frames), b)
+            out_size = None if output_native_res else (h, w)
+
         if not class_ids and not skin_protect_ids:
             oh, ow = (ih, iw) if output_native_res else (h, w)
             z = torch.zeros((b, oh, ow), dtype=torch.float32, device=comfy.model_management.intermediate_device())
             return io.NodeOutput(z, z.clone(), z.clone(), ui=make_cache_ui("off", (time.perf_counter() - t0) * 1000.0))
 
-        eff_b = b if not active_frames or active_frames <= 0 else min(int(active_frames), b)
-        out_size = None if output_native_res else (h, w)
         cpath: str | None = None
         if disk_cache:
             vid_id = video_identity(
                 source_video_path,
-                image,
+                None if use_stream else image,
                 target_fps=target_fps,
                 skip_first_frames=skip_first_frames,
                 active_frames=eff_b,
@@ -903,12 +966,15 @@ class Sapiens2SegFast(io.ComfyNode):
         try:
             preds_u8 = run_sapiens2_preds(
                 seg_model,
-                image,
+                None if use_stream else image,
                 infer_h=ih,
                 infer_w=iw,
                 batch_size=batch_size,
-                active_frames=active_frames,
+                active_frames=eff_b if use_stream else active_frames,
                 offload_to_cpu=keep_model_cached,
+                source_video_path=raw_path if use_stream else None,
+                target_fps=target_fps,
+                skip_first_frames=skip_first_frames,
             )
         finally:
             if not keep_model_cached:

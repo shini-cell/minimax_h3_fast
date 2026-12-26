@@ -5,6 +5,7 @@ const OUR_NODES = new Set([
     "LoadVideoFast",
     "MaskPrepFast",
     "MaskVideoPreviewFast",
+    "MiniMaxH3InpaintLatentFast",
     "MiniMaxH3ReferenceToVideoFast",
     "MiniMaxH3StreamDecodeSave",
     "RFDetrAccessoryFast",

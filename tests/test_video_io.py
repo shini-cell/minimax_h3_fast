@@ -580,3 +580,31 @@ def test_save_video_fast_encodes_audio_at_most_once(tmp_path: Path, monkeypatch:
     save_video_fast(frames, str(out), fps=24.0, codec="h264-8bit", crf=23, audio=audio, save_metadata=False, use_gpu_codec=False)
     assert out.exists() and out.stat().st_size > 0
     assert calls["n"] == 1
+
+
+def test_load_video_fast_decode_images_false_parity(sample_mp4: Path, monkeypatch: pytest.MonkeyPatch):
+    from _ffmpeg import is_probe_image
+    import folder_paths
+    from video_io import LoadVideoFast
+
+    monkeypatch.setattr(folder_paths, "get_annotated_filepath", lambda name: str(sample_mp4))
+    monkeypatch.setattr(folder_paths, "annotated_filepath", lambda name: (sample_mp4.name, None), raising=False)
+
+    schema = LoadVideoFast.define_schema()
+    inputs = {i.id: i for i in schema.inputs}
+    assert inputs["decode_images"].default is True
+    assert inputs["decode_images"].optional is True
+    assert inputs["decode_images"].advanced is True
+
+    ram = LoadVideoFast.execute(video=sample_mp4.name, megapixels=0.02, force_rate=24.0, frame_load_cap=10, decode_images=True)
+    probe = LoadVideoFast.execute(video=sample_mp4.name, megapixels=0.02, force_rate=24.0, frame_load_cap=10, decode_images=False)
+
+    assert not is_probe_image(ram[0])
+    assert is_probe_image(probe[0])
+    assert getattr(probe[0], "_minimax_probe_only", False) is True
+    assert probe[0].shape == (1, 1, 1, 3)
+    # orig_frames, padded_frames, width, height, fps, video_path, skip_first_frames must match exactly
+    for idx in (2, 3, 4, 5, 7, 9, 10):
+        assert probe[idx] == ram[idx], f"mismatch at output slot {idx}"
+    assert probe[6]["waveform"].shape == ram[6]["waveform"].shape
+    assert "stream" in probe.ui.as_dict()["minimax_status"][0]["text"]

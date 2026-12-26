@@ -489,6 +489,7 @@ from .sapiens2_nodes import Sapiens2SegFast
 from .rfdetr_nodes import RFDetrAccessoryFast
 from .foreground_gate_nodes import ForegroundGateFast
 from .stream_decode import MiniMaxH3StreamDecodeSave
+from .inpaint_latent_nodes import MiniMaxH3InpaintLatentFast
 
 
 WEB_DIRECTORY = "./web"
@@ -510,6 +511,7 @@ class MiniMaxH3FastExtension(ComfyExtension):
             RFDetrAccessoryFast,
             ForegroundGateFast,
             MiniMaxH3StreamDecodeSave,
+            MiniMaxH3InpaintLatentFast,
         ]
 
 

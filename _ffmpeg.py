@@ -165,6 +165,38 @@ def pad_17k5(n: int) -> int:
     return 5 if n <= 5 else 17 * math.ceil((n - 5) / 17) + 5
 
 
+def make_probe_image() -> torch.Tensor:
+    """Create a tagged 1x1x1x3 placeholder IMAGE tensor for probe-only LoadVideoFast."""
+    t = torch.zeros((1, 1, 1, 3), dtype=torch.float32)
+    t._minimax_probe_only = True
+    return t
+
+
+def is_probe_image(image: Any) -> bool:
+    """Return True if image is None, tagged _minimax_probe_only, or a 1x1x1x3 placeholder."""
+    if image is None:
+        return True
+    if getattr(image, "_minimax_probe_only", False):
+        return True
+    return isinstance(image, torch.Tensor) and image.ndim == 4 and tuple(image.shape) == (1, 1, 1, 3)
+
+
+def make_mask_stub() -> torch.Tensor:
+    """Create a tagged 1x1x1 placeholder MASK tensor when MaskPrepFast skips full allocation."""
+    t = torch.zeros((1, 1, 1), dtype=torch.float32)
+    t._minimax_mask_stub = True
+    return t
+
+
+def is_mask_stub(mask: Any) -> bool:
+    """Return True if mask is None, tagged _minimax_mask_stub, or a 1x1x1 placeholder."""
+    if mask is None:
+        return True
+    if getattr(mask, "_minimax_mask_stub", False):
+        return True
+    return isinstance(mask, torch.Tensor) and mask.ndim == 3 and tuple(mask.shape) == (1, 1, 1)
+
+
 def compute_target_size(src_w: int, src_h: int, megapixels: float, multiple: int = 32) -> tuple[int, int]:
     """Compute binary-megapixel target size matching ComfyUI ImageScaleToTotalPixels."""
     if src_w <= 0 or src_h <= 0 or megapixels <= 0 or multiple <= 0:
@@ -228,6 +260,58 @@ def _extract_rotation(vstream: dict[str, Any]) -> int:
         if rot is not None:
             return int(round(rot))
     return 0
+
+
+def probe_exact_frame_count(
+    video_path: str,
+    probe: dict[str, Any],
+    out_fps: float,
+    skip_first_frames: int = 0,
+    frame_load_cap: int = 0,
+) -> int:
+    """Compute frame count matching LoadVideoFast without decoding video pixels."""
+    src_fps = float(probe.get("fps") or out_fps)
+    dur = float(probe.get("duration") or 0.0)
+    nb_frames = probe.get("nb_frames")
+    same_fps = abs(out_fps - src_fps) <= 1e-3
+
+    if same_fps:
+        if nb_frames and int(nb_frames) > 0:
+            total = int(nb_frames)
+        else:
+            cmd = [
+                find_ffprobe(),
+                "-v",
+                "error",
+                "-select_streams",
+                "v:0",
+                "-count_packets",
+                "-show_entries",
+                "stream=nb_read_packets",
+                "-of",
+                "csv=p=0",
+                str(video_path),
+            ]
+            res = subprocess.run(cmd, capture_output=True, encoding="utf-8", errors="replace")
+            raw = res.stdout.strip().splitlines()
+            parsed = int(raw[0].strip()) if res.returncode == 0 and raw and raw[0].strip().isdigit() else 0
+            if parsed > 0:
+                total = parsed
+            elif dur > 0.0:
+                total = int(round(dur * out_fps))
+            else:
+                total = frame_load_cap if frame_load_cap > 0 else 1
+    elif dur > 0.0:
+        total = int(round(dur * out_fps))
+    elif nb_frames and int(nb_frames) > 0:
+        total = int(round(float(nb_frames) * out_fps / max(src_fps, 1e-6)))
+    else:
+        total = frame_load_cap if frame_load_cap > 0 else 1
+
+    frames = max(1, total - max(0, int(skip_first_frames)))
+    if frame_load_cap > 0:
+        frames = min(frames, int(frame_load_cap))
+    return max(1, frames)
 
 
 def probe_video(path: str) -> dict[str, Any]:

@@ -804,9 +804,112 @@ def test_fast_ref_v3_visibility_and_tooltips():
         "ref_image_size", "qwen_precision", "qwen_video_scale",
         "vae_tiling", "vae_fp16_accum", "vae_tile_batch",
         "resize_mode", "encode_inpaint_latent",
+        "ref_video_0_fps", "ref_video_0_skip_first_frames", "ref_video_0_orig_frames",
     }
     assert {k for k, v in inputs.items() if getattr(v, "advanced", False)} == advanced
     assert "Option A" not in (inputs["encode_inpaint_latent"].tooltip or "")
+
+
+def test_fast_ref_disk_streaming_qwen_subset_and_vae(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """Disk-streaming ref_video_0 preserves 2fps Qwen ref_items and chunked 17f VAE tail repeat."""
+    import subprocess
+    from _ffmpeg import find_ffmpeg, make_probe_image
+
+    vp = tmp_path / "ref.mp4"
+    # 22 frames @ 24fps, 64x64 solid frames increasing in brightness
+    cmd = [
+        find_ffmpeg(), "-v", "error", "-y",
+        "-f", "lavfi", "-i", "color=c=red:s=64x64:d=1.0:r=24",
+        "-frames:v", "22", "-c:v", "libx264", "-pix_fmt", "yuv420p", str(vp),
+    ]
+    subprocess.run(cmd, check=True)
+
+    captured_items = []
+    class _Clip:
+        def tokenize(self, text, minimax_ref_items=None):
+            captured_items.extend(minimax_ref_items or [])
+            return {"text": text}
+        def load_model(self, tokens=None):
+            return None
+        def encode_from_tokens_scheduled(self, tokens):
+            return [[torch.zeros((1, 4, 8)), {"minimax_h3_text_source": {"clip": self}}]]
+
+    class _StreamFSM:
+        clip_length = 17
+        token_drop = 3
+        latents_mean = torch.zeros((24,))
+        latents_std = torch.ones((24,))
+        def _normalize_pixels(self, x):
+            return x
+        def _adaptive_encode(self, x):
+            # Track how many chunks/frames enter the VAE; emit 5 latents per 17f chunk
+            b, _, t, h, w = x.shape
+            assert t == 17
+            self.calls.append((b, t, h, w))
+            return torch.full((b, 48, 5, h // 16, w // 16), float(x.mean().item()))
+
+    class _StreamVAE:
+        def __init__(self):
+            self.first_stage_model = _StreamFSM()
+            self.first_stage_model.calls = []
+            self.device = torch.device("cpu")
+            self.output_device = torch.device("cpu")
+            self.vae_dtype = torch.float32
+            self.disable_offload = False
+            self.patcher = SimpleNamespace()
+        def process_input(self, x):
+            return x * 2.0 - 1.0
+        def vae_output_dtype(self):
+            return torch.float32
+
+    minimax_fast_ref._VAE_LATENT_CACHE.clear()
+    vae = _StreamVAE()
+    clip = _Clip()
+    try:
+        # Use 17 real frames, length=22 -> 5 tail repeat frames -> 2 chunks of 17f -> 10-3=7 latents
+        out = MiniMaxH3ReferenceToVideoFast.execute(
+            clip=clip,
+            prompt="test",
+            width=64,
+            height=64,
+            length=22,
+            vae=vae,
+            ref_videos={"ref_video_0": make_probe_image()},
+            ref_video_0_path=str(vp),
+            ref_video_0_fps=24.0,
+            ref_video_0_skip_first_frames=0,
+            ref_video_0_orig_frames=17,
+        )
+        cond, av_lat, ref_lat = out[0], out[1], out[2]
+        # 2 fps over 22f (indices 0, 12) => 2 frames with timestamps [0.0, 0.5]
+        vid_items = [it for it in captured_items if it["type"] == "video"]
+        assert len(vid_items) == 1
+        assert vid_items[0]["data"].shape == (2, 64, 64, 3)
+        assert vid_items[0]["timestamps"] == [0.0, 0.5]
+        assert len(vae.first_stage_model.calls) == 2
+        assert ref_lat["samples"].shape == (1, 24, 7, 4, 4)
+
+        # Second call hits CPU VAE cache with zero _adaptive_encode calls
+        vae.first_stage_model.calls.clear()
+        captured_items.clear()
+        out2 = MiniMaxH3ReferenceToVideoFast.execute(
+            clip=clip,
+            prompt="test2",
+            width=64,
+            height=64,
+            length=22,
+            vae=vae,
+            ref_videos={"ref_video_0": make_probe_image()},
+            ref_video_0_path=str(vp),
+            ref_video_0_fps=24.0,
+            ref_video_0_skip_first_frames=0,
+            ref_video_0_orig_frames=17,
+        )
+        assert len(vae.first_stage_model.calls) == 0
+        assert torch.equal(out2[2]["samples"], ref_lat["samples"])
+        assert "vae hit" in out2.ui["minimax_status"][0]["text"]
+    finally:
+        minimax_fast_ref._VAE_LATENT_CACHE.clear()
 
 
 def test_fast_adaptive_encode_no_double_count_free_vram(monkeypatch: pytest.MonkeyPatch):

@@ -32,6 +32,8 @@ if __package__:
         encoder_yuv_pix_fmt,
         expand_filename_prefix,
         find_ffmpeg,
+        is_mask_stub,
+        make_mask_stub,
         probe_video,
         rgb_to_yuv_bytes,
         video_encoder_args,
@@ -52,6 +54,8 @@ else:
         encoder_yuv_pix_fmt,
         expand_filename_prefix,
         find_ffmpeg,
+        is_mask_stub,
+        make_mask_stub,
         probe_video,
         rgb_to_yuv_bytes,
         video_encoder_args,
@@ -341,7 +345,7 @@ def _prep_mask_cpu(
 
 def _prep_mask_cuda(
     src: torch.Tensor,
-    out: torch.Tensor,
+    out: torch.Tensor | None,
     copy_n: int,
     src_h: int,
     src_w: int,
@@ -379,6 +383,7 @@ def _prep_mask_cuda(
     has_post = post_subtract_grow > 0 or post_subtract_blur > 0
     mask_sum_t = torch.zeros((), dtype=torch.int64, device=device)
     mask_px = 0
+    last_u8_cpu: np.ndarray | None = None
 
     with torch.no_grad():
         for s in range(0, copy_n, chunk):
@@ -482,15 +487,21 @@ def _prep_mask_cuda(
             tf3 = tf.squeeze(1)  # [M, out_h, out_w]
             if cov_out is not None:
                 cov_out.extend((tf3 > 0.5).float().mean(dim=(1, 2)).tolist())
-            out[s:e].copy_(tf3)
+            if out is not None:
+                out[s:e].copy_(tf3)
             if rmk_file is not None:
                 u8 = tf3.clamp(0.0, 1.0).mul_(255.0).round_().to(torch.uint8)
                 mask_sum_t += (u8 > 127).sum()
                 mask_px += int(u8.numel())
-                rmk_file.write(memoryview(u8.cpu().contiguous().numpy()))
+                u8_cpu = u8.cpu().contiguous().numpy()
+                rmk_file.write(memoryview(u8_cpu))
+                if e == copy_n and u8_cpu.shape[0] > 0:
+                    last_u8_cpu = u8_cpu[-1].copy()
             if pbar is not None:
                 pbar.update_absolute(e, total=copy_n)
 
+    if rmk_file is not None and last_u8_cpu is not None and hasattr(rmk_file, "_last_u8"):
+        rmk_file._last_u8 = last_u8_cpu
     if mask_px > 0:
         return float(mask_sum_t.item()) / mask_px * 100.0
     if cov_out:
@@ -695,6 +706,7 @@ def prep_mask_single_channel(
     _rmk_out_path: str | None = None,
     _pct_out: list[float] | None = None,
     _cov_out: list[float] | None = None,
+    skip_out_tensor: bool = False,
 ) -> torch.Tensor:
     """Resize, union, protect-subtract (before/after), temporal-max, morph, blur, post-grow/blur, and tail-pad."""
     src = _to_3d_mask(mask_or_image)
@@ -702,6 +714,7 @@ def prep_mask_single_channel(
     out_h = target_height if target_height > 0 else src_h
     out_w = target_width if target_width > 0 else src_w
     out_n = target_frames if target_frames > 0 else src_n
+    skip_alloc = bool(skip_out_tensor and _rmk_out_path)
 
     need_prot = (
         (skin_mask is not None or protect_mask is not None or protect_mask_2 is not None or apparel_moved_mask is not None)
@@ -734,16 +747,38 @@ def prep_mask_single_channel(
                 _pct_out.append(sum(_cov_out) / len(_cov_out) * 100.0)
         if _rmk_out_path:
             write_raw_mask_u8(src, _rmk_out_path)
-        return src
+        return make_mask_stub() if skip_alloc else src
 
-    out = torch.empty((out_n, out_h, out_w), dtype=torch.float32)
     if src_n == 0 or out_n == 0:
-        out.zero_()
         if _cov_out is not None and out_n > 0:
             _cov_out.extend([0.0] * out_n)
+        if skip_alloc:
+            assert _rmk_out_path is not None
+            parent = os.path.dirname(os.path.abspath(_rmk_out_path))
+            if parent:
+                os.makedirs(parent, exist_ok=True)
+            tmp_z = f"{_rmk_out_path}.tmp.{os.getpid()}.{time.time_ns()}"
+            try:
+                with open(tmp_z, "wb") as fz:
+                    fz.write(_RAW_MASK_HEADER.pack(_RAW_MASK_MAGIC, out_n, out_h, out_w))
+                    zero_row = bytes(out_w * out_h)
+                    for _ in range(out_n):
+                        fz.write(zero_row)
+                os.replace(tmp_z, _rmk_out_path)
+            except BaseException:
+                if os.path.exists(tmp_z):
+                    try:
+                        os.unlink(tmp_z)
+                    except OSError:
+                        pass
+                raise
+            return make_mask_stub()
+        out = torch.zeros((out_n, out_h, out_w), dtype=torch.float32)
         if _rmk_out_path:
             write_raw_mask_u8(out, _rmk_out_path)
         return out
+
+    out: torch.Tensor | None = None if skip_alloc else torch.empty((out_n, out_h, out_w), dtype=torch.float32)
 
     copy_n = min(src_n, out_n)
     extra_ext = _to_3d_mask(extra_mask) if extra_mask is not None else None
@@ -766,9 +801,18 @@ def prep_mask_single_channel(
     ran_cuda = False
     rmk_written = False
 
+    class _RmkWriterProxy:
+        def __init__(self, fh):
+            self._fh = fh
+            self._last_u8: np.ndarray | None = None
+
+        def write(self, data):
+            return self._fh.write(data)
+
     if use_cuda:
         tmp_rmk: str | None = None
         rmk_fh = None
+        rmk_proxy = None
         try:
             if _rmk_out_path:
                 parent = os.path.dirname(os.path.abspath(_rmk_out_path))
@@ -777,6 +821,7 @@ def prep_mask_single_channel(
                 tmp_rmk = f"{_rmk_out_path}.tmp.{os.getpid()}.{time.time_ns()}"
                 rmk_fh = open(tmp_rmk, "wb")
                 rmk_fh.write(_RAW_MASK_HEADER.pack(_RAW_MASK_MAGIC, out_n, out_h, out_w))
+                rmk_proxy = _RmkWriterProxy(rmk_fh)
 
             cuda_cov: list[float] | None = [] if _cov_out is not None else None
             pct = _prep_mask_cuda(
@@ -802,23 +847,26 @@ def prep_mask_single_channel(
                 gate_blur=gate_blur,
                 post_subtract_grow=post_subtract_grow,
                 post_subtract_blur=post_subtract_blur,
-                rmk_file=rmk_fh,
+                rmk_file=rmk_proxy,
                 cov_out=cuda_cov,
             )
-            if rmk_fh is not None and tmp_rmk is not None and _rmk_out_path is not None:
+            if rmk_fh is not None and rmk_proxy is not None and tmp_rmk is not None and _rmk_out_path is not None:
                 if out_n > copy_n and copy_n > 0:
-                    last_u8 = (
-                        out[copy_n - 1]
-                        .clamp(0.0, 1.0)
-                        .mul(255.0)
-                        .round()
-                        .to(torch.uint8)
-                        .contiguous()
-                        .numpy()
-                    )
-                    mv_last = memoryview(last_u8)
-                    for _ in range(out_n - copy_n):
-                        rmk_fh.write(mv_last)
+                    last_u8 = rmk_proxy._last_u8
+                    if last_u8 is None and out is not None:
+                        last_u8 = (
+                            out[copy_n - 1]
+                            .clamp(0.0, 1.0)
+                            .mul(255.0)
+                            .round()
+                            .to(torch.uint8)
+                            .contiguous()
+                            .numpy()
+                        )
+                    if last_u8 is not None:
+                        mv_last = memoryview(last_u8)
+                        for _ in range(out_n - copy_n):
+                            rmk_fh.write(mv_last)
                 rmk_fh.close()
                 rmk_fh = None
                 os.replace(tmp_rmk, _rmk_out_path)
@@ -852,74 +900,178 @@ def prep_mask_single_channel(
             raise
 
     if not ran_cuda:
-        prot: torch.Tensor | None = None
-        if need_prot:
-            prot = _build_protect_mask(
+        if out is None:
+            # Chunked CPU fallback for skip_out_tensor=True (keeps peak RAM <= 16 frames).
+            assert _rmk_out_path is not None
+            parent = os.path.dirname(os.path.abspath(_rmk_out_path))
+            if parent:
+                os.makedirs(parent, exist_ok=True)
+            tmp_cpu = f"{_rmk_out_path}.tmp.{os.getpid()}.{time.time_ns()}"
+            cpu = torch.device("cpu")
+            last_u8_cpu: np.ndarray | None = None
+            try:
+                with open(tmp_cpu, "wb") as fc:
+                    fc.write(_RAW_MASK_HEADER.pack(_RAW_MASK_MAGIC, out_n, out_h, out_w))
+                    for s in range(0, copy_n, 16):
+                        check_interrupted()
+                        e = min(s + 16, copy_n)
+                        clen = e - s
+                        ws = max(0, s - tmax_r) if (tmax_r > 0 and copy_n > 1) else s
+                        we = min(copy_n, e + tmax_r) if (tmax_r > 0 and copy_n > 1) else e
+                        prot_w = (
+                            _build_protect_chunk(
+                                ws,
+                                we,
+                                src_h,
+                                src_w,
+                                threshold,
+                                cpu,
+                                **prot_inputs,
+                            )
+                            if (need_prot and prot_inputs is not None)
+                            else None
+                        )
+                        sub_src = src[ws:we]
+                        sub_extra = None
+                        if extra_ext is not None and int(extra_ext.shape[0]) > 0:
+                            eidx = torch.arange(ws, we, dtype=torch.long).clamp_(max=int(extra_ext.shape[0]) - 1)
+                            sub_extra = extra_ext[eidx]
+                        sub_buf = torch.empty((we - ws, out_h, out_w), dtype=torch.float32)
+                        _prep_mask_cpu(
+                            sub_src,
+                            sub_buf,
+                            we - ws,
+                            src_h,
+                            src_w,
+                            out_h,
+                            out_w,
+                            threshold,
+                            grow,
+                            blur,
+                            invert,
+                            pbar=None,
+                            extra_ext=sub_extra,
+                            prot=prot_w,
+                            subtract_before=bool(subtract_before),
+                            tmax_r=tmax_r,
+                        )
+                        c_out = sub_buf[s - ws : e - ws].clone()
+                        if gate_ext is not None and int(gate_ext.shape[0]) > 0:
+                            idx = torch.arange(s, e, dtype=torch.long).clamp_(max=int(gate_ext.shape[0]) - 1)
+                            g_chunk = _align_chunk_float(gate_ext, idx, out_h, out_w, cpu)
+                            if gate_grow > 0 or gate_blur > 0:
+                                g_chunk = g_chunk.clone()
+                                _post_dilate_blur_frames(g_chunk, int(g_chunk.shape[0]), gate_grow, gate_blur)
+                            c_out.mul_(g_chunk)
+                        if prot_w is not None and subtract_after:
+                            pc = prot_w[s - ws : e - ws]
+                            if (src_h, src_w) == (out_h, out_w):
+                                c_out.masked_fill_(pc, 0.0)
+                            else:
+                                p_up = (
+                                    F.interpolate(
+                                        pc.float().unsqueeze(1), size=(out_h, out_w), mode="bilinear", align_corners=False
+                                    ).squeeze(1)
+                                    > 0.5
+                                )
+                                c_out.masked_fill_(p_up, 0.0)
+                        if post_subtract_grow > 0 or post_subtract_blur > 0:
+                            _post_dilate_blur_frames(c_out, clen, post_subtract_grow, post_subtract_blur)
+                        if _cov_out is not None:
+                            _cov_out.extend((c_out > 0.5).float().mean(dim=(1, 2)).tolist())
+                        u8_arr = c_out.clamp_(0.0, 1.0).mul_(255.0).round_().to(torch.uint8).contiguous().numpy()
+                        fc.write(memoryview(u8_arr))
+                        if e == copy_n and u8_arr.shape[0] > 0:
+                            last_u8_cpu = u8_arr[-1].copy()
+                        pbar.update_absolute(e, total=copy_n)
+                    if out_n > copy_n and last_u8_cpu is not None:
+                        mv_last = memoryview(last_u8_cpu)
+                        for _ in range(out_n - copy_n):
+                            fc.write(mv_last)
+                os.replace(tmp_cpu, _rmk_out_path)
+                rmk_written = True
+            except BaseException:
+                if os.path.exists(tmp_cpu):
+                    try:
+                        os.unlink(tmp_cpu)
+                    except OSError:
+                        pass
+                raise
+            if _pct_out is not None and _cov_out:
+                _pct_out.append(sum(_cov_out) / len(_cov_out) * 100.0)
+        else:
+            prot: torch.Tensor | None = None
+            if need_prot:
+                prot = _build_protect_mask(
+                    copy_n,
+                    src_h,
+                    src_w,
+                    threshold,
+                    skin_mask=skin_mask,
+                    protect_mask=protect_mask,
+                    protect_mask_2=protect_mask_2,
+                    apparel_moved_mask=apparel_moved_mask,
+                    extra_mask=extra_mask,
+                    extra_overrides_skin=extra_overrides_skin,
+                )
+            _prep_mask_cpu(
+                src,
+                out,
                 copy_n,
                 src_h,
                 src_w,
+                out_h,
+                out_w,
                 threshold,
-                skin_mask=skin_mask,
-                protect_mask=protect_mask,
-                protect_mask_2=protect_mask_2,
-                apparel_moved_mask=apparel_moved_mask,
-                extra_mask=extra_mask,
-                extra_overrides_skin=extra_overrides_skin,
+                grow,
+                blur,
+                invert,
+                pbar=pbar,
+                extra_ext=extra_ext,
+                prot=prot,
+                subtract_before=bool(subtract_before),
+                tmax_r=tmax_r,
             )
-        _prep_mask_cpu(
-            src,
-            out,
-            copy_n,
-            src_h,
-            src_w,
-            out_h,
-            out_w,
-            threshold,
-            grow,
-            blur,
-            invert,
-            pbar=pbar,
-            extra_ext=extra_ext,
-            prot=prot,
-            subtract_before=bool(subtract_before),
-            tmax_r=tmax_r,
-        )
 
-        if gate_ext is not None and int(gate_ext.shape[0]) > 0:
-            cpu = torch.device("cpu")
-            for s in range(0, copy_n, 16):
-                e = min(s + 16, copy_n)
-                idx = torch.arange(s, e, dtype=torch.long).clamp_(max=int(gate_ext.shape[0]) - 1)
-                g_chunk = _align_chunk_float(gate_ext, idx, out_h, out_w, cpu)
-                if gate_grow > 0 or gate_blur > 0:
-                    g_chunk = g_chunk.clone()
-                    _post_dilate_blur_frames(g_chunk, int(g_chunk.shape[0]), gate_grow, gate_blur)
-                out[s:e].mul_(g_chunk)
+            if gate_ext is not None and int(gate_ext.shape[0]) > 0:
+                cpu = torch.device("cpu")
+                for s in range(0, copy_n, 16):
+                    e = min(s + 16, copy_n)
+                    idx = torch.arange(s, e, dtype=torch.long).clamp_(max=int(gate_ext.shape[0]) - 1)
+                    g_chunk = _align_chunk_float(gate_ext, idx, out_h, out_w, cpu)
+                    if gate_grow > 0 or gate_blur > 0:
+                        g_chunk = g_chunk.clone()
+                        _post_dilate_blur_frames(g_chunk, int(g_chunk.shape[0]), gate_grow, gate_blur)
+                    out[s:e].mul_(g_chunk)
 
-        if prot is not None and subtract_after:
-            for s in range(0, copy_n, 16):
-                e = min(s + 16, copy_n)
-                if (src_h, src_w) == (out_h, out_w):
-                    out[s:e].masked_fill_(prot[s:e], 0.0)
-                else:
-                    p_up = (
-                        F.interpolate(
-                            prot[s:e].float().unsqueeze(1), size=(out_h, out_w), mode="bilinear", align_corners=False
-                        ).squeeze(1)
-                        > 0.5
-                    )
-                    out[s:e].masked_fill_(p_up, 0.0)
+            if prot is not None and subtract_after:
+                for s in range(0, copy_n, 16):
+                    e = min(s + 16, copy_n)
+                    if (src_h, src_w) == (out_h, out_w):
+                        out[s:e].masked_fill_(prot[s:e], 0.0)
+                    else:
+                        p_up = (
+                            F.interpolate(
+                                prot[s:e].float().unsqueeze(1), size=(out_h, out_w), mode="bilinear", align_corners=False
+                            ).squeeze(1)
+                            > 0.5
+                        )
+                        out[s:e].masked_fill_(p_up, 0.0)
 
-        if post_subtract_grow > 0 or post_subtract_blur > 0:
-            _post_dilate_blur_frames(out, copy_n, post_subtract_grow, post_subtract_blur)
+            if post_subtract_grow > 0 or post_subtract_blur > 0:
+                _post_dilate_blur_frames(out, copy_n, post_subtract_grow, post_subtract_blur)
 
-        if _cov_out is not None:
-            for s in range(0, copy_n, 16):
-                e = min(s + 16, copy_n)
-                _cov_out.extend((out[s:e] > 0.5).float().mean(dim=(1, 2)).tolist())
-            if _pct_out is not None and _cov_out:
-                _pct_out.append(sum(_cov_out) / len(_cov_out) * 100.0)
+            if _cov_out is not None:
+                for s in range(0, copy_n, 16):
+                    e = min(s + 16, copy_n)
+                    _cov_out.extend((out[s:e] > 0.5).float().mean(dim=(1, 2)).tolist())
+                if _pct_out is not None and _cov_out:
+                    _pct_out.append(sum(_cov_out) / len(_cov_out) * 100.0)
 
+    if out is None:
+        if out_n > src_n and src_n > 0 and _cov_out is not None and _cov_out:
+            _cov_out.extend([_cov_out[-1]] * (out_n - src_n))
+        return make_mask_stub()
     if out_n > src_n and src_n > 0:
         out[src_n:out_n] = out[src_n - 1]
         if _cov_out is not None and _cov_out:
@@ -938,7 +1090,7 @@ def _compute_preview_size(w: int, h: int, min_dim: int) -> tuple[int, int]:
 
 
 def render_mask_preview_video(
-    mask: torch.Tensor,
+    mask: torch.Tensor | None,
     out_path: str,
     fps: float,
     video: torch.Tensor | None = None,
@@ -955,202 +1107,242 @@ def render_mask_preview_video(
     min_dim: int = 0,
     frame_stride: int = 1,
     src_size: tuple[int, int] | None = None,
+    mask_path: str | None = None,
 ) -> str:
     """Stream mask overlay (with video or source_video_path) or raw B&W mask to an H.264 MP4."""
-    mask3 = _to_3d_mask(mask)
-    n = min(int(mask3.shape[0]), active_frames) if active_frames > 0 else int(mask3.shape[0])
-    use_path = bool(source_video_path and str(source_video_path).strip())
-
-    if use_path:
-        if src_size is not None:
-            src_w, src_h = int(src_size[0]), int(src_size[1])
+    raw_mpath = str(mask_path).strip() if mask_path else ""
+    use_mpath = False
+    if raw_mpath:
+        if os.path.isfile(raw_mpath):
+            use_mpath = True
+        elif not is_mask_stub(mask):
+            logger.warning(
+                "[MaskVideoPreviewFast] mask_path not found (%s); falling back to mask tensor.",
+                raw_mpath,
+            )
         else:
-            info = probe_video(str(source_video_path))
-            src_w, src_h = int(info["width"]), int(info["height"])
-    elif video is not None:
-        video = _normalize_video(video)
-        n = min(n, int(video.shape[0]))
-        src_w, src_h = int(video.shape[2]), int(video.shape[1])
+            raise FileNotFoundError(f"MaskVideoPreviewFast: mask_path does not exist: {raw_mpath}")
+
+    mask_reader: RawMaskReader | None = None
+    mask3: torch.Tensor | None = None
+    if use_mpath:
+        mask_reader = RawMaskReader(raw_mpath)
+        n = min(mask_reader.frames, active_frames) if active_frames > 0 else mask_reader.frames
+        mask_w, mask_h = mask_reader.width, mask_reader.height
     else:
-        src_w, src_h = int(mask3.shape[2]), int(mask3.shape[1])
+        if is_mask_stub(mask) and mask is None:
+            raise ValueError("MaskVideoPreviewFast requires either mask_path or mask")
+        assert mask is not None
+        mask3 = _to_3d_mask(mask)
+        n = min(int(mask3.shape[0]), active_frames) if active_frames > 0 else int(mask3.shape[0])
+        mask_w, mask_h = int(mask3.shape[2]), int(mask3.shape[1])
 
-    if n <= 0:
-        raise ValueError("render_mask_preview_video requires at least 1 frame")
-
-    w, h = _compute_preview_size(src_w, src_h, int(min_dim))
-    stride = max(1, int(frame_stride))
-    n_out = (n + stride - 1) // stride
-    out_fps = float(fps) / stride
-
-    has_overlay = use_path or video is not None
-    chunk_size = max(1, int(chunk_size))
-    parent = os.path.dirname(os.path.abspath(out_path))
-    if parent:
-        os.makedirs(parent, exist_ok=True)
-
-    meta_path = (
-        write_ffmetadata_file(prompt, extra_pnginfo)
-        if save_metadata and (prompt or extra_pnginfo)
-        else None
-    )
-    pix_fmt = "rgb24" if has_overlay else "gray"
-    _, enc_args = video_encoder_args("h264-8bit", crf, w, h, use_gpu=use_gpu_codec, fast_preview=True)
-    yuv_fmt = encoder_yuv_pix_fmt(enc_args) if (has_overlay and w % 2 == 0 and h % 2 == 0) else None
-    if yuv_fmt is not None:
-        in_args = bt709_yuv_input_args(w, h, out_fps, yuv_fmt)
-        out_color_args = bt709_color_tags()
-    else:
-        in_args = bt709_input_args(w, h, out_fps, pix_fmt)
-        out_color_args = bt709_output_vf_args()
-    cmd = [
-        find_ffmpeg(),
-        *in_args,
-    ]
-    if meta_path is not None:
-        cmd.extend(["-f", "ffmetadata", "-i", meta_path, "-map", "0:v", "-map_metadata", "1"])
-    cmd.extend([
-        *out_color_args,
-        *enc_args,
-        "-movflags",
-        "+faststart+use_metadata_tags" if meta_path is not None else "+faststart",
-        "-y",
-        str(out_path),
-    ])
-
-    device = comfy.model_management.get_torch_device()
-    color_t = (
-        torch.tensor(_parse_rgb_color(color), dtype=torch.float32, device=device).view(1, 1, 1, 3)
-        if has_overlay
-        else None
-    )
-    color_255 = (color_t * 255.0) if color_t is not None else None
-
-    pbar = comfy.utils.ProgressBar(n_out)
-    check_interrupted()
-    src_reader = (
-        FfmpegFrameReader(
-            str(source_video_path),
-            w,
-            h,
-            fps=fps,
-            skip_first_frames=skip_first_frames,
-            frame_load_cap=n_out,
-            scale_flags="fast_bilinear",
-            frame_stride=stride,
-        )
-        if use_path
-        else None
-    )
-    stderr_file = tempfile.TemporaryFile()
-    proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stderr=stderr_file)
-    assert proc.stdin is not None
-    pipe_writer: _PipeWriter | None = _PipeWriter(proc.stdin, qsize=2)
-    broken_pipe = False
-    failed = False
-    first_frame_u8: np.ndarray | None = None
     try:
-        with torch.no_grad():
-            for out_s in range(0, n_out, chunk_size):
-                check_interrupted()
-                out_e = min(out_s + chunk_size, n_out)
-                cur_n = out_e - out_s
-                m_slice = mask3[out_s * stride : min(out_e * stride, n) : stride]
-                m_c = m_slice.to(device=device, dtype=torch.float32)
-                if (int(m_c.shape[1]), int(m_c.shape[2])) != (h, w):
-                    m_c = F.interpolate(
-                        m_c.unsqueeze(1), size=(h, w), mode="bilinear", align_corners=False
-                    ).squeeze(1)
-                if has_overlay:
-                    alpha = m_c.clamp(0.0, 1.0).unsqueeze(-1)
-                    if src_reader is not None:
-                        vid_c = src_reader.read_chunk_u8(cur_n).to(device=device, dtype=torch.float32)
-                        if yuv_fmt is not None:
+        use_path = bool(source_video_path and str(source_video_path).strip())
+        if use_path:
+            if src_size is not None:
+                src_w, src_h = int(src_size[0]), int(src_size[1])
+            else:
+                info = probe_video(str(source_video_path))
+                src_w, src_h = int(info["width"]), int(info["height"])
+        elif video is not None:
+            video = _normalize_video(video)
+            n = min(n, int(video.shape[0]))
+            src_w, src_h = int(video.shape[2]), int(video.shape[1])
+        else:
+            src_w, src_h = mask_w, mask_h
+
+        if n <= 0:
+            raise ValueError("render_mask_preview_video requires at least 1 frame")
+
+        w, h = _compute_preview_size(src_w, src_h, int(min_dim))
+        stride = max(1, int(frame_stride))
+        n_out = (n + stride - 1) // stride
+        out_fps = float(fps) / stride
+
+        has_overlay = use_path or video is not None
+        chunk_size = max(1, int(chunk_size))
+        parent = os.path.dirname(os.path.abspath(out_path))
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+
+        meta_path = (
+            write_ffmetadata_file(prompt, extra_pnginfo)
+            if save_metadata and (prompt or extra_pnginfo)
+            else None
+        )
+        pix_fmt = "rgb24" if has_overlay else "gray"
+        _, enc_args = video_encoder_args("h264-8bit", crf, w, h, use_gpu=use_gpu_codec, fast_preview=True)
+        yuv_fmt = encoder_yuv_pix_fmt(enc_args) if (has_overlay and w % 2 == 0 and h % 2 == 0) else None
+        if yuv_fmt is not None:
+            in_args = bt709_yuv_input_args(w, h, out_fps, yuv_fmt)
+            out_color_args = bt709_color_tags()
+        else:
+            in_args = bt709_input_args(w, h, out_fps, pix_fmt)
+            out_color_args = bt709_output_vf_args()
+        cmd = [
+            find_ffmpeg(),
+            *in_args,
+        ]
+        if meta_path is not None:
+            cmd.extend(["-f", "ffmetadata", "-i", meta_path, "-map", "0:v", "-map_metadata", "1"])
+        cmd.extend([
+            *out_color_args,
+            *enc_args,
+            "-movflags",
+            "+faststart+use_metadata_tags" if meta_path is not None else "+faststart",
+            "-y",
+            str(out_path),
+        ])
+
+        device = comfy.model_management.get_torch_device()
+        color_t = (
+            torch.tensor(_parse_rgb_color(color), dtype=torch.float32, device=device).view(1, 1, 1, 3)
+            if has_overlay
+            else None
+        )
+        color_255 = (color_t * 255.0) if color_t is not None else None
+
+        pbar = comfy.utils.ProgressBar(n_out)
+        check_interrupted()
+        src_reader = (
+            FfmpegFrameReader(
+                str(source_video_path),
+                w,
+                h,
+                fps=fps,
+                skip_first_frames=skip_first_frames,
+                frame_load_cap=n_out,
+                scale_flags="fast_bilinear",
+                frame_stride=stride,
+            )
+            if use_path
+            else None
+        )
+        stderr_file = tempfile.TemporaryFile()
+        proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stderr=stderr_file)
+        assert proc.stdin is not None
+        pipe_writer: _PipeWriter | None = _PipeWriter(proc.stdin, qsize=2)
+        broken_pipe = False
+        failed = False
+        first_frame_u8: np.ndarray | None = None
+        try:
+            with torch.no_grad():
+                for out_s in range(0, n_out, chunk_size):
+                    check_interrupted()
+                    out_e = min(out_s + chunk_size, n_out)
+                    cur_n = out_e - out_s
+                    if mask_reader is not None:
+                        if stride == 1:
+                            m_slice = mask_reader.read_chunk(cur_n)
+                        else:
+                            frames_m = []
+                            for k in range(out_s, out_e):
+                                mask_reader.seek(k * stride)
+                                frames_m.append(mask_reader.read_chunk(1))
+                            m_slice = torch.cat(frames_m, dim=0)
+                    else:
+                        assert mask3 is not None
+                        m_slice = mask3[out_s * stride : min(out_e * stride, n) : stride]
+                    m_c = m_slice.to(device=device, dtype=torch.float32)
+                    if (int(m_c.shape[1]), int(m_c.shape[2])) != (h, w):
+                        m_c = F.interpolate(
+                            m_c.unsqueeze(1), size=(h, w), mode="bilinear", align_corners=False
+                        ).squeeze(1)
+                    if has_overlay:
+                        alpha = m_c.clamp(0.0, 1.0).unsqueeze(-1)
+                        if src_reader is not None:
+                            vid_c = src_reader.read_chunk_u8(cur_n).to(device=device, dtype=torch.float32)
+                            if yuv_fmt is not None:
+                                assert color_t is not None
+                                chunk_f32 = (vid_c.mul_(1.0 / 255.0) * (1.0 - alpha) + color_t * alpha).clamp_(0.0, 1.0)
+                            else:
+                                assert color_255 is not None
+                                chunk_u8 = (vid_c * (1.0 - alpha) + color_255 * alpha).clamp_(0.0, 255.0).round_().to(torch.uint8)
+                        else:
+                            assert video is not None
                             assert color_t is not None
-                            chunk_f32 = (vid_c.mul_(1.0 / 255.0) * (1.0 - alpha) + color_t * alpha).clamp_(0.0, 1.0)
-                        else:
-                            assert color_255 is not None
-                            chunk_u8 = (vid_c * (1.0 - alpha) + color_255 * alpha).clamp_(0.0, 255.0).round_().to(torch.uint8)
-                    else:
-                        assert video is not None
-                        assert color_t is not None
-                        vid_c = video[out_s * stride : min(out_e * stride, n) : stride, :, :, :3].to(
-                            device=device, dtype=torch.float32
-                        )
-                        if (int(vid_c.shape[1]), int(vid_c.shape[2])) != (h, w):
-                            vid_c = (
-                                F.interpolate(
-                                    vid_c.permute(0, 3, 1, 2), size=(h, w), mode="bilinear", align_corners=False
-                                )
-                                .permute(0, 2, 3, 1)
+                            vid_c = video[out_s * stride : min(out_e * stride, n) : stride, :, :, :3].to(
+                                device=device, dtype=torch.float32
                             )
-                        if vid_c.shape[-1] == 1:
-                            vid_c = vid_c.expand(-1, -1, -1, 3)
+                            if (int(vid_c.shape[1]), int(vid_c.shape[2])) != (h, w):
+                                vid_c = (
+                                    F.interpolate(
+                                        vid_c.permute(0, 3, 1, 2), size=(h, w), mode="bilinear", align_corners=False
+                                    )
+                                    .permute(0, 2, 3, 1)
+                                )
+                            if vid_c.shape[-1] == 1:
+                                vid_c = vid_c.expand(-1, -1, -1, 3)
+                            if yuv_fmt is not None:
+                                chunk_f32 = (vid_c * (1.0 - alpha) + color_t * alpha).clamp_(0.0, 1.0)
+                            else:
+                                chunk_u8 = (vid_c * (1.0 - alpha) + color_t * alpha).clamp_(0.0, 1.0).mul_(255.0).round_().to(torch.uint8)
                         if yuv_fmt is not None:
-                            chunk_f32 = (vid_c * (1.0 - alpha) + color_t * alpha).clamp_(0.0, 1.0)
+                            if save_metadata and first_frame_u8 is None and (prompt or extra_pnginfo):
+                                first_frame_u8 = chunk_f32[0].mul(255.0).round().to(torch.uint8).cpu().contiguous().numpy().copy()
+                            pipe_arr = rgb_to_yuv_bytes(chunk_f32, yuv_fmt)
                         else:
-                            chunk_u8 = (vid_c * (1.0 - alpha) + color_t * alpha).clamp_(0.0, 1.0).mul_(255.0).round_().to(torch.uint8)
-                    if yuv_fmt is not None:
-                        if save_metadata and first_frame_u8 is None and (prompt or extra_pnginfo):
-                            first_frame_u8 = chunk_f32[0].mul(255.0).round().to(torch.uint8).cpu().contiguous().numpy().copy()
-                        pipe_arr = rgb_to_yuv_bytes(chunk_f32, yuv_fmt)
+                            pipe_arr = chunk_u8.cpu().contiguous().numpy()
+                            if save_metadata and first_frame_u8 is None and (prompt or extra_pnginfo):
+                                first_frame_u8 = pipe_arr[0].copy()
                     else:
+                        chunk_u8 = m_c.clamp(0.0, 1.0).mul(255.0).round().to(torch.uint8)
                         pipe_arr = chunk_u8.cpu().contiguous().numpy()
                         if save_metadata and first_frame_u8 is None and (prompt or extra_pnginfo):
                             first_frame_u8 = pipe_arr[0].copy()
-                else:
-                    chunk_u8 = m_c.clamp(0.0, 1.0).mul(255.0).round().to(torch.uint8)
-                    pipe_arr = chunk_u8.cpu().contiguous().numpy()
-                    if save_metadata and first_frame_u8 is None and (prompt or extra_pnginfo):
-                        first_frame_u8 = pipe_arr[0].copy()
-                if not pipe_arr.flags.c_contiguous:
-                    pipe_arr = np.ascontiguousarray(pipe_arr)
-                if not pipe_writer.write(pipe_arr):
-                    broken_pipe = True
-                    break
-                pbar.update_absolute(out_e, total=n_out)
+                    if not pipe_arr.flags.c_contiguous:
+                        pipe_arr = np.ascontiguousarray(pipe_arr)
+                    if not pipe_writer.write(pipe_arr):
+                        broken_pipe = True
+                        break
+                    pbar.update_absolute(out_e, total=n_out)
 
-        pipe_writer.close()
-        if pipe_writer.broken_pipe:
-            broken_pipe = True
-        pipe_writer = None
-        if proc.stdin is not None and not proc.stdin.closed:
-            proc.stdin.close()
-        rc = wait_process_cancellable(proc)
-        stderr_file.seek(0)
-        stderr_data = stderr_file.read()
-        if broken_pipe or rc != 0:
-            err = stderr_data.decode(errors="replace").strip()
-            raise RuntimeError(f"ffmpeg mask preview failed ({rc}): {err}")
-        if save_metadata and (prompt or extra_pnginfo) and first_frame_u8 is not None:
-            png_path = os.path.splitext(out_path)[0] + ".png"
-            try:
-                write_metadata_png(first_frame_u8, png_path, prompt, extra_pnginfo)
-            except OSError as exc:
-                logger.warning("[MaskVideoPreviewFast] Failed to write sidecar metadata PNG %s: %s", png_path, exc)
-    except BaseException:
-        failed = True
-        raise
-    finally:
-        if proc.poll() is None:
-            proc.kill()
-        if pipe_writer is not None:
-            pipe_writer.abort()
-        if proc.stdin is not None and not proc.stdin.closed:
-            try:
+            pipe_writer.close()
+            if pipe_writer.broken_pipe:
+                broken_pipe = True
+            pipe_writer = None
+            if proc.stdin is not None and not proc.stdin.closed:
                 proc.stdin.close()
-            except OSError:
-                pass
-        proc.wait()
-        if failed and os.path.exists(out_path):
-            try:
-                os.unlink(out_path)
-            except OSError:
-                pass
-        if src_reader is not None:
-            src_reader.close()
-        stderr_file.close()
-        if meta_path is not None and os.path.exists(meta_path):
-            os.unlink(meta_path)
+            rc = wait_process_cancellable(proc)
+            stderr_file.seek(0)
+            stderr_data = stderr_file.read()
+            if broken_pipe or rc != 0:
+                err = stderr_data.decode(errors="replace").strip()
+                raise RuntimeError(f"ffmpeg mask preview failed ({rc}): {err}")
+            if save_metadata and (prompt or extra_pnginfo) and first_frame_u8 is not None:
+                png_path = os.path.splitext(out_path)[0] + ".png"
+                try:
+                    write_metadata_png(first_frame_u8, png_path, prompt, extra_pnginfo)
+                except OSError as exc:
+                    logger.warning("[MaskVideoPreviewFast] Failed to write sidecar metadata PNG %s: %s", png_path, exc)
+        except BaseException:
+            failed = True
+            raise
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+            if pipe_writer is not None:
+                pipe_writer.abort()
+            if proc.stdin is not None and not proc.stdin.closed:
+                try:
+                    proc.stdin.close()
+                except OSError:
+                    pass
+            proc.wait()
+            if failed and os.path.exists(out_path):
+                try:
+                    os.unlink(out_path)
+                except OSError:
+                    pass
+            if src_reader is not None:
+                src_reader.close()
+            stderr_file.close()
+            if meta_path is not None and os.path.exists(meta_path):
+                os.unlink(meta_path)
+    finally:
+        if mask_reader is not None:
+            mask_reader.close()
 
     return str(out_path)
 
@@ -1261,6 +1453,11 @@ class RawMaskReader:
         if avail < count:
             self._buf[avail:count] = self._last
         return torch.from_numpy(self._buf[:count]).float().div_(255.0)
+
+    def seek(self, frame_idx: int) -> None:
+        idx = max(0, min(int(frame_idx), self.frames))
+        self._f.seek(_RAW_MASK_HEADER.size + idx * self.height * self.width)
+        self._pos = idx
 
     def close(self) -> None:
         if not self._f.closed:
@@ -1458,6 +1655,13 @@ class MaskPrepFast(io.ComfyNode):
                     advanced=True,
                     tooltip="Save the prepared mask to a temporary file so Stream Decode & Save can stream it from disk and use less RAM.",
                 ),
+                io.Boolean.Input(
+                    "skip_mask_tensor",
+                    default=False,
+                    optional=True,
+                    advanced=True,
+                    tooltip="When save_mask_path is on, write .rmk directly and return a 1x1x1 stub mask to save 0.5-1.8 GiB RAM (wire mask_path to downstream nodes).",
+                ),
             ],
             hidden=[io.Hidden.unique_id],
             outputs=[
@@ -1492,8 +1696,13 @@ class MaskPrepFast(io.ComfyNode):
         save_mask_path: bool = True,
         gate_grow: int = 0,
         gate_blur: int = 0,
+        skip_mask_tensor: bool = False,
     ) -> io.NodeOutput:
         t0 = time.perf_counter()
+        eff_skip_tensor = bool(skip_mask_tensor)
+        if eff_skip_tensor and not save_mask_path:
+            logger.warning("[MaskPrepFast] skip_mask_tensor=True ignored because save_mask_path=False.")
+            eff_skip_tensor = False
         mask_path = ""
         node_key = cls._node_key() if save_mask_path else None
         if save_mask_path:
@@ -1528,6 +1737,7 @@ class MaskPrepFast(io.ComfyNode):
             _rmk_out_path=mask_path or None,
             _pct_out=pct_out,
             _cov_out=cov_out,
+            skip_out_tensor=eff_skip_tensor,
         )
         if save_mask_path and node_key is not None:
             prev = _MASK_FILE_STATE.get(node_key)
@@ -1579,7 +1789,7 @@ class MaskVideoPreviewFast(io.ComfyNode):
             category="mask/minimax",
             is_output_node=True,
             inputs=[
-                io.Mask.Input("mask", tooltip="Mask to preview as a colored overlay or black-and-white video."),
+                io.Mask.Input("mask", optional=True, tooltip="Mask to preview as a colored overlay or black-and-white video (optional when mask_path is wired)."),
                 io.Float.Input(
                     "fps",
                     default=24.0,
@@ -1672,6 +1882,12 @@ class MaskVideoPreviewFast(io.ComfyNode):
                     advanced=True,
                     tooltip="Match Load Video (Fast) skip_first_frames when streaming from source_video_path.",
                 ),
+                io.String.Input(
+                    "mask_path",
+                    force_input=True,
+                    optional=True,
+                    tooltip="Optional .rmk disk mask path from Prep Mask (Fast) to stream without keeping the full float32 mask in RAM.",
+                ),
             ],
             hidden=[io.Hidden.prompt, io.Hidden.extra_pnginfo],
             outputs=[io.String.Output(display_name="video_path", tooltip="Path to the rendered preview MP4.")],
@@ -1680,7 +1896,7 @@ class MaskVideoPreviewFast(io.ComfyNode):
     @classmethod
     def execute(
         cls,
-        mask: torch.Tensor,
+        mask: torch.Tensor | None = None,
         fps: float = 24.0,
         filename_prefix: str = "preview",
         crf: int = 23,
@@ -1694,9 +1910,14 @@ class MaskVideoPreviewFast(io.ComfyNode):
         skip_first_frames: int = 0,
         min_dim: int = 512,
         frame_stride: int = 1,
+        mask_path: str | None = None,
     ) -> io.NodeOutput:
         t0 = time.perf_counter()
-        mask3 = _to_3d_mask(mask)
+        raw_mpath = str(mask_path).strip() if mask_path else ""
+        use_mpath = bool(raw_mpath and os.path.isfile(raw_mpath))
+        if raw_mpath and not use_mpath and is_mask_stub(mask):
+            raise FileNotFoundError(f"MaskVideoPreviewFast: mask_path does not exist: {raw_mpath}")
+        mask3 = None if use_mpath else _to_3d_mask(mask) if mask is not None else None
         use_path = bool(source_video_path and str(source_video_path).strip())
         if use_path:
             info = probe_video(str(source_video_path))
@@ -1704,8 +1925,16 @@ class MaskVideoPreviewFast(io.ComfyNode):
         elif video is not None:
             video = _normalize_video(video)
             src_w, src_h = int(video.shape[2]), int(video.shape[1])
-        else:
+        elif use_mpath:
+            r = RawMaskReader(raw_mpath)
+            try:
+                src_w, src_h = r.width, r.height
+            finally:
+                r.close()
+        elif mask3 is not None:
             src_w, src_h = int(mask3.shape[2]), int(mask3.shape[1])
+        else:
+            raise ValueError("MaskVideoPreviewFast requires either mask_path or mask")
 
         w, h = _compute_preview_size(src_w, src_h, int(min_dim))
 
@@ -1739,6 +1968,7 @@ class MaskVideoPreviewFast(io.ComfyNode):
             min_dim=min_dim,
             frame_stride=frame_stride,
             src_size=(src_w, src_h) if use_path else None,
+            mask_path=raw_mpath or None,
         )
         dur = format_duration_short(time.perf_counter() - t0)
         sz = format_bytes_short(file_size_safe(out_path))
