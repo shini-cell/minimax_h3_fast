@@ -60,6 +60,8 @@ except ImportError:
 
 _YOLO_CACHE_LOCK = threading.Lock()
 _YOLO_CACHE: tuple[str, Any] | None = None
+_FILL_HOLES_LOCK = threading.Lock()
+_PACK_MASKS_LOCK = threading.Lock()
 
 _TARGET_MODES = ("center_largest", "largest", "leftmost", "rightmost", "all_foreground")
 _MAX_RESEEDS = 4
@@ -105,12 +107,13 @@ def _maybe_skip_fill_holes(skip: bool):
     if not skip:
         yield
         return
-    orig = sam3_tracker.fill_holes_in_mask_scores
-    sam3_tracker.fill_holes_in_mask_scores = lambda mask, max_area=0: mask
-    try:
-        yield
-    finally:
-        sam3_tracker.fill_holes_in_mask_scores = orig
+    with _FILL_HOLES_LOCK:
+        orig = sam3_tracker.fill_holes_in_mask_scores
+        sam3_tracker.fill_holes_in_mask_scores = lambda mask, max_area=0: mask
+        try:
+            yield
+        finally:
+            sam3_tracker.fill_holes_in_mask_scores = orig
 
 
 def _resolve_yolo_path(name: str) -> str:
@@ -308,11 +311,13 @@ def _watch_empty_track(
             empty_run = 0
         return p_idev
 
-    sam3_tracker.pack_masks = _wrapped_pack
-    try:
-        yield
-    finally:
-        sam3_tracker.pack_masks = orig_pack
+    with _PACK_MASKS_LOCK:
+        orig_pack = sam3_tracker.pack_masks
+        sam3_tracker.pack_masks = _wrapped_pack
+        try:
+            yield
+        finally:
+            sam3_tracker.pack_masks = orig_pack
 
 
 def _filter_seed_masks(masks: np.ndarray, min_area_frac: float) -> np.ndarray:
@@ -1024,7 +1029,7 @@ class ForegroundGateFast(io.ComfyNode):
                 return
             if packed_all is None:
                 if start_abs == 0 and seg_len == n_fwd:
-                    packed_all = seg_u8
+                    packed_all = seg_u8.clone()
                     return
                 packed_all = torch.zeros((n_fwd, 1, seg_u8.shape[2], seg_u8.shape[3]), dtype=torch.uint8, device=idev)
             end_abs = min(n_fwd, start_abs + seg_len)
@@ -1047,6 +1052,7 @@ class ForegroundGateFast(io.ComfyNode):
             k_active = int(seed_mask.shape[0])
             rev_indices = sample_u8_indices[cur_s : cur_s + rev_len][::-1].copy()
             view_rev = _Uint8CHWView(frames_u8, indices=rev_indices)
+            pbar.total = max(pbar.total, pbar.current + rev_len)
             tr_rev = sam3_model.forward_video(
                 images=view_rev,
                 initial_masks=seed_mask,
@@ -1116,6 +1122,7 @@ class ForegroundGateFast(io.ComfyNode):
                     valid_len = 0
                     packed_sub: torch.Tensor | None = None
                     try:
+                        pbar.total = max(pbar.total, pbar.current + (shot_e - cur_s))
                         with _watch_empty_track(use_abort_hook, _RESEED_MIN_EMPTY_FRAMES, _RESEED_MIN_AREA_FRAC, device=device):
                             tr_fwd = sam3_model.forward_video(
                                 images=view_fwd,

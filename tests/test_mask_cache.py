@@ -518,3 +518,27 @@ def test_get_cache_root_uses_user_dir_not_temp(monkeypatch, tmp_path):
     monkeypatch.setattr(folder_paths, "get_user_directory", lambda: str(user_dir))
     monkeypatch.setattr(folder_paths, "get_temp_directory", lambda: str(temp_dir))
     assert get_cache_root() == str(user_dir / "minimax_mask_cache")
+
+
+def test_pmk1_rejects_huge_or_negative_shape_and_u8_raw_target_frames(tmp_path):
+    p = cache_path("Test", "h" * 64, base_dir=str(tmp_path))
+    os.makedirs(os.path.dirname(p), exist_ok=True)
+    for dtype_tag, shape in [
+        ("u8_zlib", [100_000, 100_000, 10]),
+        ("u8_raw", [100_000, 100_000, 10]),
+        ("bit", [100_000, 100_000, 10]),
+        ("zlib_blob", [10**12]),
+        ("u8_zlib", [-1, 8, 8]),
+        ("zlib_blob", [-5]),
+    ]:
+        hdr = json.dumps({"meta": {}, "items": [{"name": "x", "shape": shape, "dtype": dtype_tag, "nbytes": 0}]}).encode()
+        with open(p, "wb") as f:
+            f.write(struct.pack("<4sI", CACHE_MAGIC, len(hdr)) + hdr)
+        assert load_packed_masks(p) is None, f"Should reject {dtype_tag} shape={shape}"
+
+    # #16: u8_raw 3D rejects target_frames < shape[0] just like u8_zlib
+    u8_3d = torch.zeros((6, 8, 8), dtype=torch.uint8)
+    p_u8 = cache_path("Test", "r" * 64, base_dir=str(tmp_path))
+    save_packed_masks(p_u8, {"m": u8_3d}, compress_u8=False)
+    assert load_packed_masks(p_u8, target_frames=6) is not None
+    assert load_packed_masks(p_u8, target_frames=4) is None

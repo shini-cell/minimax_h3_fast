@@ -336,3 +336,65 @@ def test_nvenc_probe_and_encode_honor_cuda_device_and_cache_key(monkeypatch: pyt
     assert pix_cpu == "rgb24"
     assert "libx264" in args_cpu
     assert len(seen_cmds) == 3
+
+
+def test_probe_exact_frame_count_mkv_audio_longer_and_skip_past_end(tmp_path: Path):
+    from _ffmpeg import probe_exact_frame_count
+
+    mkv = tmp_path / "longer_audio.mkv"
+    cmd = [
+        find_ffmpeg(),
+        "-v",
+        "error",
+        "-y",
+        "-f",
+        "lavfi",
+        "-i",
+        "color=c=blue:s=64x64:d=1.0:r=24",
+        "-f",
+        "lavfi",
+        "-i",
+        "sine=frequency=440:duration=3.0",
+        "-c:v",
+        "libx264",
+        "-pix_fmt",
+        "yuv420p",
+        "-c:a",
+        "aac",
+        str(mkv),
+    ]
+    subprocess.run(cmd, check=True)
+    probe = probe_video(str(mkv))
+    assert probe["has_stream_duration"] is False
+    assert probe["nb_frames"] is None
+    assert probe["duration"] > 2.5
+
+    assert probe_exact_frame_count(str(mkv), probe, 24.0, 0, 0) == 24
+    assert probe_exact_frame_count(str(mkv), probe, 12.0, 0, 0) == 12
+    assert probe_exact_frame_count(str(mkv), probe, 24.0, 10, 0) == 14
+    assert probe_exact_frame_count(str(mkv), probe, 24.0, 10, 5) == 5
+
+    with pytest.raises(ValueError, match="No video frames remaining"):
+        probe_exact_frame_count(str(mkv), probe, 24.0, 24, 0)
+    with pytest.raises(ValueError, match="No video frames remaining"):
+        probe_exact_frame_count(str(mkv), probe, 24.0, 100, 0)
+
+
+def test_probe_exact_frame_count_mocked_missing_stream_duration(monkeypatch: pytest.MonkeyPatch):
+    import _ffmpeg
+
+    monkeypatch.setattr(_ffmpeg, "_count_video_packets", lambda _p: 48)
+    probe = {
+        "width": 64,
+        "height": 64,
+        "fps": 24.0,
+        "duration": 10.0,  # container audio duration much longer than video
+        "has_stream_duration": False,
+        "nb_frames": None,
+        "has_audio": True,
+        "rotation": 0,
+    }
+    assert _ffmpeg.probe_exact_frame_count("dummy.mkv", probe, 12.0, 0, 0) == 24
+    assert _ffmpeg.probe_exact_frame_count("dummy.mkv", probe, 24.0, 0, 0) == 48
+    with pytest.raises(ValueError, match="No video frames remaining"):
+        _ffmpeg.probe_exact_frame_count("dummy.mkv", probe, 12.0, 24, 0)

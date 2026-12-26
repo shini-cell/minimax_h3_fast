@@ -262,6 +262,25 @@ def _extract_rotation(vstream: dict[str, Any]) -> int:
     return 0
 
 
+def _count_video_packets(video_path: str) -> int:
+    cmd = [
+        find_ffprobe(),
+        "-v",
+        "error",
+        "-select_streams",
+        "v:0",
+        "-count_packets",
+        "-show_entries",
+        "stream=nb_read_packets",
+        "-of",
+        "csv=p=0",
+        str(video_path),
+    ]
+    res = subprocess.run(cmd, capture_output=True, encoding="utf-8", errors="replace")
+    raw = res.stdout.strip().splitlines()
+    return int(raw[0].strip()) if res.returncode == 0 and raw and raw[0].strip().isdigit() else 0
+
+
 def probe_exact_frame_count(
     video_path: str,
     probe: dict[str, Any],
@@ -273,30 +292,27 @@ def probe_exact_frame_count(
     src_fps = float(probe.get("fps") or out_fps)
     dur = float(probe.get("duration") or 0.0)
     nb_frames = probe.get("nb_frames")
+    has_stream_dur = probe.get("has_stream_duration")
     same_fps = abs(out_fps - src_fps) <= 1e-3
 
     if same_fps:
         if nb_frames and int(nb_frames) > 0:
             total = int(nb_frames)
         else:
-            cmd = [
-                find_ffprobe(),
-                "-v",
-                "error",
-                "-select_streams",
-                "v:0",
-                "-count_packets",
-                "-show_entries",
-                "stream=nb_read_packets",
-                "-of",
-                "csv=p=0",
-                str(video_path),
-            ]
-            res = subprocess.run(cmd, capture_output=True, encoding="utf-8", errors="replace")
-            raw = res.stdout.strip().splitlines()
-            parsed = int(raw[0].strip()) if res.returncode == 0 and raw and raw[0].strip().isdigit() else 0
+            parsed = _count_video_packets(video_path)
             if parsed > 0:
                 total = parsed
+            elif dur > 0.0:
+                total = int(round(dur * out_fps))
+            else:
+                total = frame_load_cap if frame_load_cap > 0 else 1
+    elif has_stream_dur is False:
+        if nb_frames and int(nb_frames) > 0:
+            total = int(round(float(nb_frames) * out_fps / max(src_fps, 1e-6)))
+        else:
+            parsed = _count_video_packets(video_path)
+            if parsed > 0:
+                total = int(round(parsed * out_fps / max(src_fps, 1e-6)))
             elif dur > 0.0:
                 total = int(round(dur * out_fps))
             else:
@@ -308,9 +324,12 @@ def probe_exact_frame_count(
     else:
         total = frame_load_cap if frame_load_cap > 0 else 1
 
-    frames = max(1, total - max(0, int(skip_first_frames)))
-    if frame_load_cap > 0:
-        frames = min(frames, int(frame_load_cap))
+    remaining = total - max(0, int(skip_first_frames))
+    if remaining <= 0:
+        raise ValueError(
+            f"No video frames remaining in {video_path} after skip_first_frames={skip_first_frames} (total={total})"
+        )
+    frames = min(remaining, int(frame_load_cap)) if frame_load_cap > 0 else remaining
     return max(1, frames)
 
 
@@ -351,7 +370,8 @@ def probe_video(path: str) -> dict[str, Any]:
         fps = _parse_rate(vstream.get("r_frame_rate"))
 
     nb_frames = _parse_int(vstream.get("nb_frames"))
-    duration = _parse_float(vstream.get("duration"))
+    vstream_duration = _parse_float(vstream.get("duration"))
+    duration = vstream_duration
     if duration is None:
         duration = _parse_float(fmt.get("duration"))
     if duration is None:
@@ -362,6 +382,7 @@ def probe_video(path: str) -> dict[str, Any]:
         "height": height,
         "fps": fps,
         "duration": duration,
+        "has_stream_duration": vstream_duration is not None,
         "nb_frames": nb_frames,
         "has_audio": has_audio,
         "rotation": rotation,

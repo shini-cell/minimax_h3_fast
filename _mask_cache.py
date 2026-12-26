@@ -229,9 +229,19 @@ def load_packed_masks(
         ):
             return None
         if dtype_tag == "zlib_blob":
-            if len(shape) != 1 or not isinstance(shape[0], int) or isinstance(shape[0], bool) or shape[0] < 0:
+            if (
+                len(shape) != 1
+                or not isinstance(shape[0], int)
+                or isinstance(shape[0], bool)
+                or shape[0] < 0
+                or shape[0] > DEFAULT_MAX_CACHE_BYTES
+            ):
                 return None
-        elif any(not isinstance(d, int) or isinstance(d, bool) or d <= 0 for d in shape):
+        elif (
+            any(not isinstance(d, int) or isinstance(d, bool) or d <= 0 for d in shape)
+            or math.prod(shape) <= 0
+            or math.prod(shape) > DEFAULT_MAX_CACHE_BYTES
+        ):
             return None
         expected += nbytes
     if len(payload) != expected:
@@ -253,6 +263,8 @@ def load_packed_masks(
             result[name] = raw
             continue
         if dtype_tag == "u8_raw":
+            if len(shape) == 3 and target_frames > 0 and target_frames < shape[0]:
+                return None
             numel = math.prod(shape)
             if len(chunk) != numel:
                 return None

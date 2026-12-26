@@ -27,6 +27,7 @@ import numbers
 import os
 import subprocess
 import tempfile
+import threading
 import time
 import weakref
 
@@ -86,18 +87,27 @@ logger = logging.getLogger("MiniMaxH3FastRef")
 
 _MAX_VIT_BLOCKS = 8
 _VAE_LATENT_CACHE_MAX = 4
+_VAE_LATENT_CACHE_LOCK = threading.Lock()
 _VAE_LATENT_CACHE: OrderedDict[tuple, tuple[object, torch.Tensor]] = OrderedDict()
 _QWEN_VIT_CACHE_MAX_BYTES = 128 * 1024 * 1024
+_QWEN_VIT_CACHE_LOCK = threading.Lock()
 _QWEN_VIT_CACHE: OrderedDict[tuple, tuple[object, torch.Tensor, list[torch.Tensor], torch.Tensor, int]] = OrderedDict()
 _QWEN_VIT_CACHE_BYTES = 0
 
 
+def _clear_vae_latent_cache() -> None:
+    with _VAE_LATENT_CACHE_LOCK:
+        _VAE_LATENT_CACHE.clear()
+
+
 def _clear_qwen_vit_cache() -> None:
     global _QWEN_VIT_CACHE_BYTES
-    _QWEN_VIT_CACHE.clear()
-    _QWEN_VIT_CACHE_BYTES = 0
+    with _QWEN_VIT_CACHE_LOCK:
+        _QWEN_VIT_CACHE.clear()
+        _QWEN_VIT_CACHE_BYTES = 0
 
 
+register_global_clear_hook(_clear_vae_latent_cache)
 register_global_clear_hook(_clear_qwen_vit_cache)
 
 
@@ -182,27 +192,30 @@ def _vae_cache_key(
 
 
 def _vae_cache_get(key: tuple, vae) -> torch.Tensor | None:
-    entry = _VAE_LATENT_CACHE.get(key)
-    if entry is None:
-        return None
-    ref, cached = entry
-    if ref is not None:
-        cur = getattr(vae, "first_stage_model", None) or vae
-        if ref() is not cur:
-            _VAE_LATENT_CACHE.pop(key, None)
+    with _VAE_LATENT_CACHE_LOCK:
+        entry = _VAE_LATENT_CACHE.get(key)
+        if entry is None:
             return None
-    _VAE_LATENT_CACHE.move_to_end(key)
-    return cached.clone()
+        ref, cached = entry
+        if ref is not None:
+            cur = getattr(vae, "first_stage_model", None) or vae
+            if ref() is not cur:
+                _VAE_LATENT_CACHE.pop(key, None)
+                return None
+        _VAE_LATENT_CACHE.move_to_end(key)
+        return cached.clone()
 
 
 def _vae_cache_put(key: tuple, vae, latent: torch.Tensor) -> None:
     if not isinstance(latent, torch.Tensor):
         return
     _, ref = _vae_model_token(vae)
-    _VAE_LATENT_CACHE[key] = (ref, latent.detach().cpu().clone())
-    _VAE_LATENT_CACHE.move_to_end(key)
-    while len(_VAE_LATENT_CACHE) > _VAE_LATENT_CACHE_MAX:
-        _VAE_LATENT_CACHE.popitem(last=False)
+    cached = latent.detach().cpu().clone()
+    with _VAE_LATENT_CACHE_LOCK:
+        _VAE_LATENT_CACHE[key] = (ref, cached)
+        _VAE_LATENT_CACHE.move_to_end(key)
+        while len(_VAE_LATENT_CACHE) > _VAE_LATENT_CACHE_MAX:
+            _VAE_LATENT_CACHE.popitem(last=False)
 
 
 def _visual_model_token(visual):
@@ -240,6 +253,13 @@ def _qwen_vit_cache_key(
     )
 
 
+def _cpu_tight(t: torch.Tensor, dtype: torch.dtype | None = None) -> torch.Tensor:
+    c = t.detach().to(device="cpu", dtype=dtype).contiguous() if dtype is not None else t.detach().cpu().contiguous()
+    if c.untyped_storage().nbytes() > _tensor_nbytes(c):
+        c = c.clone()
+    return c
+
+
 def _qwen_vit_cache_get(
     key: tuple,
     visual,
@@ -247,15 +267,16 @@ def _qwen_vit_cache_get(
     target_dtype: torch.dtype,
 ) -> tuple[torch.Tensor, list[torch.Tensor], torch.Tensor] | None:
     global _QWEN_VIT_CACHE_BYTES
-    entry = _QWEN_VIT_CACHE.get(key)
-    if entry is None:
-        return None
-    ref, merged_cpu, ds_cpu, grid_cpu, nbytes = entry
-    if ref is not None and ref() is not visual:
-        _QWEN_VIT_CACHE.pop(key, None)
-        _QWEN_VIT_CACHE_BYTES = max(0, _QWEN_VIT_CACHE_BYTES - nbytes)
-        return None
-    _QWEN_VIT_CACHE.move_to_end(key)
+    with _QWEN_VIT_CACHE_LOCK:
+        entry = _QWEN_VIT_CACHE.get(key)
+        if entry is None:
+            return None
+        ref, merged_cpu, ds_cpu, grid_cpu, nbytes = entry
+        if ref is not None and ref() is not visual:
+            _QWEN_VIT_CACHE.pop(key, None)
+            _QWEN_VIT_CACHE_BYTES = max(0, _QWEN_VIT_CACHE_BYTES - nbytes)
+            return None
+        _QWEN_VIT_CACHE.move_to_end(key)
     return (
         merged_cpu.to(device=device, dtype=target_dtype),
         [d.to(device=device, dtype=target_dtype) for d in ds_cpu],
@@ -274,21 +295,22 @@ def _qwen_vit_cache_put(
     global _QWEN_VIT_CACHE_BYTES
     if not isinstance(merged, torch.Tensor) or not isinstance(grid, torch.Tensor):
         return
-    merged_cpu = merged.detach().to(device="cpu", dtype=target_dtype).contiguous()
-    ds_cpu = [d.detach().to(device="cpu", dtype=target_dtype).contiguous() for d in (deepstack or ())]
-    grid_cpu = grid.detach().cpu().contiguous()
+    merged_cpu = _cpu_tight(merged, target_dtype)
+    ds_cpu = [_cpu_tight(d, target_dtype) for d in (deepstack or ())]
+    grid_cpu = _cpu_tight(grid)
     nbytes = _tensor_nbytes(merged_cpu) + sum(_tensor_nbytes(d) for d in ds_cpu) + _tensor_nbytes(grid_cpu)
     if nbytes > _QWEN_VIT_CACHE_MAX_BYTES:
         return
-    old = _QWEN_VIT_CACHE.pop(key, None)
-    if old is not None:
-        _QWEN_VIT_CACHE_BYTES = max(0, _QWEN_VIT_CACHE_BYTES - old[4])
-    while _QWEN_VIT_CACHE and _QWEN_VIT_CACHE_BYTES + nbytes > _QWEN_VIT_CACHE_MAX_BYTES:
-        _, evicted = _QWEN_VIT_CACHE.popitem(last=False)
-        _QWEN_VIT_CACHE_BYTES = max(0, _QWEN_VIT_CACHE_BYTES - evicted[4])
     _, ref = _visual_model_token(visual)
-    _QWEN_VIT_CACHE[key] = (ref, merged_cpu, ds_cpu, grid_cpu, nbytes)
-    _QWEN_VIT_CACHE_BYTES += nbytes
+    with _QWEN_VIT_CACHE_LOCK:
+        old = _QWEN_VIT_CACHE.pop(key, None)
+        if old is not None:
+            _QWEN_VIT_CACHE_BYTES = max(0, _QWEN_VIT_CACHE_BYTES - old[4])
+        while _QWEN_VIT_CACHE and _QWEN_VIT_CACHE_BYTES + nbytes > _QWEN_VIT_CACHE_MAX_BYTES:
+            _, evicted = _QWEN_VIT_CACHE.popitem(last=False)
+            _QWEN_VIT_CACHE_BYTES = max(0, _QWEN_VIT_CACHE_BYTES - evicted[4])
+        _QWEN_VIT_CACHE[key] = (ref, merged_cpu, ds_cpu, grid_cpu, nbytes)
+        _QWEN_VIT_CACHE_BYTES += nbytes
 
 
 def _cuda_sync(device=None):
@@ -494,6 +516,7 @@ def _make_fast_process_tokens(target_dtype, use_prefetch, stats, *, patcher=None
             vit_done = 0
             if visual is not None and hasattr(visual, "fast_pos_embed_interpolate"):
                 shape_groups = {}
+                seen_in_batch: dict[tuple, list[int]] = {}
                 ungrouped_imgs = 0
                 for pos_i, (_, raw_emb) in enumerate(other_embeds):
                     if isinstance(raw_emb, dict) and raw_emb.get("type") == "image":
@@ -512,6 +535,11 @@ def _make_fast_process_tokens(target_dtype, use_prefetch, stats, *, patcher=None
                                     merged_h, ds_h, grid_h = hit
                                     precomputed[pos_i] = (merged_h, {"grid": grid_h, "deepstack": ds_h})
                                     continue
+                                if ckey in seen_in_batch:
+                                    seen_in_batch[ckey].append(pos_i)
+                                    stats["vit_cache_hits"] += 1
+                                    continue
+                                seen_in_batch[ckey] = [pos_i]
                             key = tuple(grid[0].tolist())
                             shape_groups.setdefault(key, []).append((pos_i, flatten, grid, ckey))
                         else:
@@ -544,7 +572,10 @@ def _make_fast_process_tokens(target_dtype, use_prefetch, stats, *, patcher=None
                             ds_i = [c[idx_in_group] for c in ds_chunks]
                             if ckey is not None:
                                 _qwen_vit_cache_put(ckey, visual, merged_chunks[idx_in_group], ds_i, single_grid, target_dtype)
-                            precomputed[pos_i] = (merged_chunks[idx_in_group], {"grid": single_grid, "deepstack": ds_i})
+                                for dup_pos in seen_in_batch.get(ckey, (pos_i,)):
+                                    precomputed[dup_pos] = (merged_chunks[idx_in_group], {"grid": single_grid, "deepstack": ds_i})
+                            else:
+                                precomputed[pos_i] = (merged_chunks[idx_in_group], {"grid": single_grid, "deepstack": ds_i})
 
             # Assemble tokens_embed in a single torch.cat (bit-exact indices with stock SDClipModel).
             embed_parts = []
@@ -1607,6 +1638,7 @@ class MiniMaxH3ReferenceToVideoFast(io.ComfyNode):
             th = max(CANVAS_MULTIPLE, round(h * scale / CANVAS_MULTIPLE) * CANVAS_MULTIPLE)
             resized = _resize_fast(img[:1], tw, th, mode=resize_mode)
             if img_src_key is not None:
+                resized._minimax_source_key = (img_src_key, "img", tw, th)
                 source_keys[id(resized)] = (img_src_key, "img", tw, th)
             ref_items.append({"type": "image", "data": resized})
             if vae is not None:
@@ -1657,10 +1689,15 @@ class MiniMaxH3ReferenceToVideoFast(io.ComfyNode):
             }
             source_keys[id(spec)] = rv0_src_key
 
-            cw, ch = adapt_canvas(vw, vh)
-            if vw * vh < cw * ch:
-                cw = max(CANVAS_MULTIPLE, round(vw / CANVAS_MULTIPLE) * CANVAS_MULTIPLE)
-                ch = max(CANVAS_MULTIPLE, round(vh / CANVAS_MULTIPLE) * CANVAS_MULTIPLE)
+            eff_vw, eff_vh = vw, vh
+            if width > 0 and height > 0 and (vw > width or vh > height):
+                s = min(width / vw, height / vh)
+                eff_vw = max(CANVAS_MULTIPLE, round(vw * s / CANVAS_MULTIPLE) * CANVAS_MULTIPLE)
+                eff_vh = max(CANVAS_MULTIPLE, round(vh * s / CANVAS_MULTIPLE) * CANVAS_MULTIPLE)
+            cw, ch = adapt_canvas(eff_vw, eff_vh)
+            if eff_vw * eff_vh < cw * ch:
+                cw = max(CANVAS_MULTIPLE, round(eff_vw / CANVAS_MULTIPLE) * CANVAS_MULTIPLE)
+                ch = max(CANVAS_MULTIPLE, round(eff_vh / CANVAS_MULTIPLE) * CANVAS_MULTIPLE)
 
             soundtrack = ref_video_audios.get("ref_video_audio_0")
             if soundtrack is not None:
@@ -1703,10 +1740,15 @@ class MiniMaxH3ReferenceToVideoFast(io.ComfyNode):
                 source_keys[id(trimmed)] = (vid_src_key, n)
 
             vh, vw = trimmed.shape[1], trimmed.shape[2]
-            cw, ch = adapt_canvas(vw, vh)
-            if vw * vh < cw * ch:
-                cw = max(CANVAS_MULTIPLE, round(vw / CANVAS_MULTIPLE) * CANVAS_MULTIPLE)
-                ch = max(CANVAS_MULTIPLE, round(vh / CANVAS_MULTIPLE) * CANVAS_MULTIPLE)
+            eff_vw, eff_vh = vw, vh
+            if width > 0 and height > 0 and (vw > width or vh > height):
+                s = min(width / vw, height / vh)
+                eff_vw = max(CANVAS_MULTIPLE, round(vw * s / CANVAS_MULTIPLE) * CANVAS_MULTIPLE)
+                eff_vh = max(CANVAS_MULTIPLE, round(vh * s / CANVAS_MULTIPLE) * CANVAS_MULTIPLE)
+            cw, ch = adapt_canvas(eff_vw, eff_vh)
+            if eff_vw * eff_vh < cw * ch:
+                cw = max(CANVAS_MULTIPLE, round(eff_vw / CANVAS_MULTIPLE) * CANVAS_MULTIPLE)
+                ch = max(CANVAS_MULTIPLE, round(eff_vh / CANVAS_MULTIPLE) * CANVAS_MULTIPLE)
 
             if soundtrack is not None:
                 ref_items.append({"type": "audio"})
@@ -1940,7 +1982,10 @@ class MiniMaxH3ReferenceToVideoFast(io.ComfyNode):
         else:
             ref_video_latent = {"samples": latent["samples"].tensors[0]}
 
-        cache_mb = sum(t.numel() * t.element_size() for _, t in _VAE_LATENT_CACHE.values()) / 1e6
+        with _VAE_LATENT_CACHE_LOCK:
+            cache_mb = sum(t.numel() * t.element_size() for _, t in _VAE_LATENT_CACHE.values()) / 1e6
+        with _QWEN_VIT_CACHE_LOCK:
+            vit_mb = _QWEN_VIT_CACHE_BYTES / (1024 * 1024)
         dev = torch.device(vae.device) if vae is not None else torch.device(comfy.model_management.get_torch_device())
         if dev.type == "cuda" and torch.cuda.is_available():
             gpu_name = torch.cuda.get_device_name(dev.index if dev.index is not None else 0)
@@ -1951,7 +1996,7 @@ class MiniMaxH3ReferenceToVideoFast(io.ComfyNode):
         vit_hit = vit_tot > 0 and vit_hits == vit_tot
         logger.info(
             "[MiniMaxH3FastRef] VAE cache: %d/%d hit (%.1f MB); ViT cache: %d/%d hit (%.1f MiB)",
-            cache_hits, cache_total, cache_mb, vit_hits, vit_tot, _QWEN_VIT_CACHE_BYTES / (1024 * 1024),
+            cache_hits, cache_total, cache_mb, vit_hits, vit_tot, vit_mb,
         )
         logger.info(
             "[MiniMaxH3FastRef] [%s] prep=%.2fs clip=%.2fs(load=%.2f vit=%.2f lm=%.2f tok=%d q=%d %s) "

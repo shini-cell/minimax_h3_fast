@@ -829,3 +829,108 @@ def test_fg_gate_cache_key_invalidates_on_batch3_inputs(tmp_path, monkeypatch):
 
     ForegroundGateFast.execute(**base, target_mode="largest", reseed_on_empty=False, reseed_on_shot_cut=True)
     assert called == {"yolo": 4, "sam3": 4}
+
+
+def test_fg_gate_lock_pbar_total_and_no_slice_aliasing(monkeypatch):
+    import threading
+    import time
+    from comfy.ldm.sam3 import tracker as sam3_tracker
+    from comfy.ldm.sam3.tracker import pack_masks
+
+    # #8: _watch_empty_track serializes concurrent patching & restores orig cleanly
+    orig_pack = sam3_tracker.pack_masks
+    active = []
+    overlap = []
+
+    def _worker(idx: int):
+        with foreground_gate_nodes._watch_empty_track(True, 4, 0.002):
+            active.append(idx)
+            if len(active) > 1:
+                overlap.append(len(active))
+            time.sleep(0.05)
+            active.remove(idx)
+
+    t1 = threading.Thread(target=_worker, args=(1,))
+    t2 = threading.Thread(target=_worker, args=(2,))
+    t1.start()
+    t2.start()
+    t1.join()
+    t2.join()
+    assert not overlap
+    assert sam3_tracker.pack_masks is orig_pack
+
+    # #11 & #12: pbar.total expands on reseed and first full slice is cloned (no aliasing)
+    seen_pbars = []
+    held_packed = []
+    call_i = [0]
+
+    class _Sam:
+        def forward_video(self, images, initial_masks, pbar=None, **kw):
+            call_i[0] += 1
+            n = images.shape[0]
+            raw = torch.zeros((n, 1, 16, 16), dtype=torch.float32)
+            raw[0, 0, 4:12, 4:12] = 1.0
+            if call_i[0] == 1:
+                # 1st call valid for 2 frames then empty -> triggers reseed on remaining 6
+                raw[1, 0, 4:12, 4:12] = 1.0
+            else:
+                raw[:, 0, 4:12, 4:12] = 1.0
+            for _ in range(n):
+                if pbar is not None:
+                    pbar.update(1)
+            seen_pbars.append((pbar.current, pbar.total))
+            pk = pack_masks(raw)
+            held_packed.append(pk)
+            return {"packed_masks": pk}
+
+    model = SimpleNamespace(
+        model=SimpleNamespace(get_dtype=lambda: torch.float32, diffusion_model=_Sam()),
+        patches=None,
+        object_patches=None,
+        patches_uuid="u",
+    )
+    imgs = torch.zeros((10, 16, 16, 3), dtype=torch.float32)
+    monkeypatch.setattr(foreground_gate_nodes, "_load_yolo", lambda *a, **kw: object())
+    monkeypatch.setattr(
+        foreground_gate_nodes,
+        "_yolo_person_masks",
+        lambda ym, frame, imgsz=640, conf=0.25, target_mode="center_largest": np.ones((1, 16, 16), dtype=bool),
+    )
+    ForegroundGateFast.execute(
+        model=model,
+        image=imgs,
+        backward_fix_frames=0,
+        reseed_on_empty=True,
+        reseed_on_shot_cut=False,
+        disk_cache=False,
+    )
+    assert len(seen_pbars) >= 2
+    assert seen_pbars[-1][1] > 10, f"Expected pbar.total > 10 after reseed, got {seen_pbars}"
+
+    # Single full slice clone check
+    call_i[0] = 0
+    held_packed.clear()
+    class _SingleSam:
+        def forward_video(self, images, initial_masks, pbar=None, **kw):
+            raw = torch.ones((images.shape[0], 1, 16, 16), dtype=torch.float32)
+            pk = pack_masks(raw)
+            held_packed.append(pk)
+            return {"packed_masks": pk}
+
+    s_model = SimpleNamespace(
+        model=SimpleNamespace(get_dtype=lambda: torch.float32, diffusion_model=_SingleSam()),
+        patches=None,
+        object_patches=None,
+        patches_uuid="u2",
+    )
+    out_s = ForegroundGateFast.execute(
+        model=s_model,
+        image=torch.zeros((4, 16, 16, 3)),
+        backward_fix_frames=0,
+        reseed_on_empty=False,
+        reseed_on_shot_cut=False,
+        disk_cache=False,
+    )[0]
+    assert held_packed[0].data_ptr() != 0
+    held_packed[0].zero_()
+    assert float(out_s.mean()) == 1.0

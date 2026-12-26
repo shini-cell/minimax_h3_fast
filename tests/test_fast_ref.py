@@ -1347,3 +1347,186 @@ def test_qwen_vit_cache_lru_cap_and_status_pill(monkeypatch: pytest.MonkeyPatch,
         assert out2.ui["minimax_status"][0]["tone"] == "ok"
     finally:
         minimax_fast_ref._clear_qwen_vit_cache()
+
+
+def test_qwen_vit_cache_thread_safety_and_tight_storage():
+    import threading
+
+    minimax_fast_ref._clear_qwen_vit_cache()
+    try:
+        class _Vis:
+            pass
+
+        vis = _Vis()
+        grid = torch.tensor([[1, 2, 2]], dtype=torch.long)
+
+        # #6: sliced view of larger 8-block CPU buffer is cloned so storage == exact nbytes
+        big = torch.arange(8 * 16, dtype=torch.float32).reshape(8, 16)
+        sliced_view = big[2:3]
+        assert sliced_view.is_contiguous()
+        assert sliced_view.untyped_storage().nbytes() > minimax_fast_ref._tensor_nbytes(sliced_view)
+        key_s = minimax_fast_ref._qwen_vit_cache_key(vis, None, "bf16", torch.float32, "video_block", torch.zeros(1, 2, 2, 3), grid)
+        minimax_fast_ref._qwen_vit_cache_put(key_s, vis, sliced_view, [big[4:5]], grid, torch.float32)
+        _, cached_m, cached_ds, cached_g, _ = minimax_fast_ref._QWEN_VIT_CACHE[key_s]
+        assert cached_m.untyped_storage().nbytes() == minimax_fast_ref._tensor_nbytes(cached_m)
+        assert cached_ds[0].untyped_storage().nbytes() == minimax_fast_ref._tensor_nbytes(cached_ds[0])
+        assert cached_g.untyped_storage().nbytes() == minimax_fast_ref._tensor_nbytes(cached_g)
+
+        # #3: concurrent get/put/clear must not raise KeyError/RuntimeError
+        errors: list[BaseException] = []
+        stop = threading.Event()
+        keys = [
+            minimax_fast_ref._qwen_vit_cache_key(vis, None, "bf16", torch.float32, "video_block", torch.full((1, 2, 2, 3), float(i)), grid)
+            for i in range(6)
+        ]
+
+        def _rw():
+            try:
+                i = 0
+                while not stop.is_set():
+                    k = keys[i % len(keys)]
+                    minimax_fast_ref._qwen_vit_cache_put(k, vis, torch.ones((1, 8)), [], grid, torch.float32)
+                    minimax_fast_ref._qwen_vit_cache_get(k, vis, torch.device("cpu"), torch.float32)
+                    i += 1
+            except BaseException as exc:
+                errors.append(exc)
+
+        def _clr():
+            try:
+                while not stop.is_set():
+                    minimax_fast_ref._clear_qwen_vit_cache()
+            except BaseException as exc:
+                errors.append(exc)
+
+        t1 = threading.Thread(target=_rw)
+        t2 = threading.Thread(target=_clr)
+        t1.start()
+        t2.start()
+        threading.Event().wait(0.15)
+        stop.set()
+        t1.join()
+        t2.join()
+        assert not errors, f"Concurrent ViT cache errors: {errors}"
+    finally:
+        minimax_fast_ref._clear_qwen_vit_cache()
+
+
+def test_vae_latent_cache_cleared_by_global_clear_hook(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    import _mask_cache
+    import folder_paths
+
+    monkeypatch.setattr(folder_paths, "get_user_directory", lambda: str(tmp_path))
+    minimax_fast_ref._clear_vae_latent_cache()
+    minimax_fast_ref._clear_qwen_vit_cache()
+    vae = SimpleNamespace(first_stage_model=SimpleNamespace())
+    minimax_fast_ref._vae_cache_put(("k",), vae, torch.zeros((1, 4, 2, 2, 2)))
+    assert len(minimax_fast_ref._VAE_LATENT_CACHE) == 1
+    _mask_cache.clear_cache(None, base_dir=str(tmp_path))
+    assert len(minimax_fast_ref._VAE_LATENT_CACHE) == 0
+
+
+def test_streamed_ref_video_caps_canvas_for_decode_images_parity(monkeypatch: pytest.MonkeyPatch):
+    import _ffmpeg
+
+    monkeypatch.setattr(sys.modules["comfy_extras.nodes_minimax_h3"], "adapt_canvas", _real_adapt_canvas)
+    monkeypatch.setattr(sys.modules["comfy_extras.nodes_minimax_h3"], "_empty_av_latent", _real_empty_av_latent)
+
+    for (raw_w, raw_h), (w, h), expect_cw_ch in [
+        ((1920, 1080), (1024, 576), (1024, 576)),
+        ((1920, 1080), (960, 544), (960, 544)),
+        ((1080, 1920), (928, 1664), (768, 1376)),
+        ((1080, 1920), (1088, 1920), (768, 1344)),
+    ]:
+        seen_qwen_sizes = []
+        monkeypatch.setattr(
+            minimax_fast_ref,
+            "probe_video",
+            lambda _p, rw=raw_w, rh=raw_h: {"width": rw, "height": rh, "fps": 24.0, "duration": 1.0, "nb_frames": 22, "has_audio": False, "rotation": 0},
+        )
+        monkeypatch.setattr(
+            minimax_fast_ref,
+            "_decode_qwen_video_subset",
+            lambda _p, qw, qh, **_kw: seen_qwen_sizes.append((qw, qh)) or torch.zeros((2, qh, qw, 3)),
+        )
+        clip = _FakeClip()
+        MiniMaxH3ReferenceToVideoFast.execute(
+            clip=clip,
+            prompt="p",
+            width=w,
+            height=h,
+            length=22,
+            vae=None,
+            ref_videos={"ref_video_0": _ffmpeg.make_probe_image()},
+            ref_video_0_path="dummy.mp4",
+            ref_video_0_fps=24.0,
+            ref_video_0_orig_frames=22,
+        )
+        assert seen_qwen_sizes == [expect_cw_ch], f"{(raw_w, raw_h)} @ {(w, h)}: got {seen_qwen_sizes}, expected {[expect_cw_ch]}"
+
+
+def test_vit_batch_dedup_and_ref_image_source_key(monkeypatch: pytest.MonkeyPatch):
+    minimax_fast_ref._clear_qwen_vit_cache()
+    fwd_calls = []
+
+    class _Vis:
+        def fast_pos_embed_interpolate(self, g):
+            return g
+
+    def _fake_fwd(visual, cat_flatten, cat_grid, equal_blocks, **kw):
+        fwd_calls.append(int(equal_blocks))
+        return torch.arange(equal_blocks * 4, dtype=torch.float32).reshape(equal_blocks * 4, 1).expand(-1, 8).clone(), []
+
+    monkeypatch.setattr(minimax_fast_ref, "_fast_process_video_block", lambda f: (torch.ones((4, 8)), torch.tensor([[1, 2, 2]])))
+    monkeypatch.setattr(minimax_fast_ref, "_fast_vision_forward", _fake_fwd)
+    monkeypatch.setattr(sys.modules["comfy_extras.nodes_minimax_h3"], "adapt_canvas", _real_adapt_canvas)
+    monkeypatch.setattr(sys.modules["comfy_extras.nodes_minimax_h3"], "_empty_av_latent", _real_empty_av_latent)
+
+    captured_ref_items = []
+    class _DupClip(_FakeClip):
+        def __init__(self):
+            super().__init__()
+            self.cond_stage_model.qwen3vl = SimpleNamespace(
+                special_tokens={"pad": 0, "end": 1},
+                transformer=SimpleNamespace(
+                    model=None,
+                    visual=_Vis(),
+                    get_input_embeddings=lambda: (lambda ids, out_dtype=None: torch.zeros((ids.shape[0], ids.shape[1], 8), dtype=out_dtype or torch.float32)),
+                ),
+            )
+            self.cond_stage_model.qwen3vl.process_tokens = lambda tokens, dev: None
+
+        def tokenize(self, prompt, minimax_ref_items=None):
+            captured_ref_items.extend(minimax_ref_items or [])
+            return {"text": prompt}
+
+        def encode_from_tokens_scheduled(self, tokens, *args, **kwargs):
+            self.load_model(tokens)
+            dup = torch.zeros((2, 16, 16, 3))
+            self.cond_stage_model.qwen3vl.process_tokens(
+                [[
+                    {"type": "image", "minimax_video_block": True, "data": dup},
+                    {"type": "image", "minimax_video_block": True, "data": dup.clone()},
+                ]],
+                torch.device("cpu"),
+            )
+            return [[torch.ones((1, 4, 8)), {"minimax_token_tags": torch.zeros((1, 4), dtype=torch.long)}]]
+
+    try:
+        ref_img = torch.zeros((1, 128, 128, 3))
+        ref_img._minimax_source_key = ("img_file", 123)
+        MiniMaxH3ReferenceToVideoFast.execute(
+            clip=_DupClip(),
+            prompt="dup",
+            width=64,
+            height=64,
+            length=22,
+            vae=None,
+            ref_images={"ref_image_0": ref_img},
+        )
+        # Identical consecutive video blocks computed once, not twice
+        assert fwd_calls == [1]
+        # Resized ref_image carries _minimax_source_key with resized (tw, th) suffix
+        img_item = next(it for it in captured_ref_items if it["type"] == "image")
+        assert getattr(img_item["data"], "_minimax_source_key", None) == (("img_file", 123), "img", 64, 64)
+    finally:
+        minimax_fast_ref._clear_qwen_vit_cache()

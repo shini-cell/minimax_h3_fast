@@ -787,3 +787,67 @@ def test_rfdetr_disk_streaming_miss_and_zero_decode_hit(tmp_path: Path, monkeypa
     )
     assert hit.ui["minimax_cache"][0]["status"] == "hit"
     assert torch.equal(hit.args[0], miss.args[0])
+
+
+def test_rfdetr_small_video_hits_cache_first_lookup(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    import subprocess
+    import _mask_cache
+    import rfdetr_nodes
+    from _ffmpeg import find_ffmpeg, make_probe_image
+
+    monkeypatch.setattr(_mask_cache, "get_cache_root", lambda base_dir=None: str(tmp_path / "cache"))
+    vp = tmp_path / "small.mp4"
+    subprocess.run(
+        [find_ffmpeg(), "-v", "error", "-y", "-f", "lavfi", "-i", "color=c=white:s=240x320:d=0.5:r=24", "-frames:v", "6", "-c:v", "libx264", "-pix_fmt", "yuv420p", str(vp)],
+        check=True,
+    )
+
+    class _Det:
+        def __init__(self):
+            self.class_id = np.array([14], dtype=np.int32)
+            self.confidence = np.array([0.8], dtype=np.float32)
+            m = np.zeros((320, 240), dtype=bool)
+            m[10:40, 10:40] = True
+            self.mask = m[None]
+        def __len__(self):
+            return 1
+
+    class _Pred:
+        def predict(self, frames, threshold=0.30, include_source_image=False, batch=None):
+            return [SimpleNamespace(detections=_Det()) for _ in frames]
+
+    monkeypatch.setattr(rfdetr_nodes, "_load_rfdetr_predictor", lambda *a, **kw: _Pred())
+    miss = RFDetrAccessoryFast.execute(
+        image=make_probe_image(),
+        protect_classes=["hat"],
+        active_frames=4,
+        target_frames=5,
+        output_native_res=True,
+        source_video_path=str(vp),
+        target_fps=24.0,
+        disk_cache=True,
+    )
+    assert miss.ui["minimax_cache"][0]["status"] == "miss"
+    assert miss.args[0].shape == (5, 320, 240)
+
+    load_calls = []
+    real_load = rfdetr_nodes.load_packed_masks
+    def _spy_load(*a, **kw):
+        load_calls.append(a[0])
+        return real_load(*a, **kw)
+
+    monkeypatch.setattr(rfdetr_nodes, "load_packed_masks", _spy_load)
+    monkeypatch.setattr(rfdetr_nodes, "_load_rfdetr_predictor", lambda *a, **kw: (_ for _ in ()).throw(AssertionError("hit")))
+    hit = RFDetrAccessoryFast.execute(
+        image=make_probe_image(),
+        protect_classes=["hat"],
+        active_frames=4,
+        target_frames=5,
+        output_native_res=True,
+        source_video_path=str(vp),
+        target_fps=24.0,
+        disk_cache=True,
+    )
+    assert hit.ui["minimax_cache"][0]["status"] == "hit"
+    assert len(load_calls) == 1, f"Expected single cache lookup, got {len(load_calls)}"
+    assert torch.equal(hit.args[0], miss.args[0])

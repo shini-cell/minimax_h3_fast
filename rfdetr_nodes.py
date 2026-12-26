@@ -894,21 +894,15 @@ class RFDetrAccessoryFast(io.ComfyNode):
         if use_stream:
             if not raw_path:
                 raise ValueError("RFDetrAccessoryFast requires source_video_path when image is unwired or probe-only")
-            if not output_native_res or not active_frames or active_frames <= 0:
-                src_info = probe_video(raw_path)
+            src_info = probe_video(raw_path)
             if active_frames and active_frames > 0:
                 eff_b = int(active_frames)
             else:
-                assert src_info is not None
                 eff_fps = float(target_fps) if target_fps and target_fps > 0 else float(src_info["fps"] or 24.0)
                 eff_b = probe_exact_frame_count(raw_path, src_info, eff_fps, skip_first_frames, 0)
             b = max(int(target_frames), eff_b) if target_frames and target_frames > 0 else eff_b
-            if src_info is not None:
-                h, w = int(src_info["height"]), int(src_info["width"])
-                native_hw = (min(h, 384), min(w, 384))
-            else:
-                h, w = 384, 384
-                native_hw = (384, 384)
+            h, w = int(src_info["height"]), int(src_info["width"])
+            native_hw = (min(h, 384), min(w, 384))
             out_size = None if output_native_res else (h, w)
         else:
             assert image is not None
@@ -940,60 +934,6 @@ class RFDetrAccessoryFast(io.ComfyNode):
                 active_frames=eff_b,
             )
             if vid_id is not None:
-                key = build_cache_key(
-                    "RFDetrAccessoryFast",
-                    {
-                        "vid": vid_id,
-                        "model": model,
-                        "active_frames": int(active_frames),
-                        "run_dtype": str(run_dtype),
-                        "native_hw": list(native_hw),
-                        "fmt": "rfdetr_dets_v1",
-                    },
-                )
-                cpath = cache_path("RFDetrAccessoryFast", key)
-                loaded = load_packed_masks(cpath, target_frames=b)
-                if loaded is not None:
-                    got, meta = loaded
-                    min_thresh_raw = meta.get("min_thresh")
-                    saved_n = meta.get("saved_n")
-                    dets_blob = got.get("dets")
-                    if (
-                        isinstance(dets_blob, bytes)
-                        and isinstance(min_thresh_raw, (int, float))
-                        and not isinstance(min_thresh_raw, bool)
-                        and isinstance(saved_n, int)
-                        and not isinstance(saved_n, bool)
-                        and saved_n == eff_b
-                        and meta.get("h") == native_hw[0]
-                        and meta.get("w") == native_hw[1]
-                        and float(threshold) >= float(min_thresh_raw) - 1e-6
-                    ):
-                        parsed = deserialize_rfdetr_detections(dets_blob, expected_hw=native_hw, max_frames=eff_b)
-                        if parsed is not None:
-                            dets, det_hw = parsed
-                            masks = build_rfdetr_masks_from_detections(
-                                dets,
-                                eff_b,
-                                det_hw,
-                                always_ids,
-                                glove_enabled=glove_enabled,
-                                threshold=threshold,
-                                glove_min_consec_frames=glove_min_consec_frames,
-                                target_frames=b,
-                                out_size=out_size,
-                                device=comfy.model_management.intermediate_device(),
-                            )
-                            return io.NodeOutput(
-                                masks,
-                                ui=make_cache_ui("hit", (time.perf_counter() - t0) * 1000.0, file_size_safe(cpath)),
-                            )
-
-        if use_stream and src_info is None:
-            src_info = probe_video(raw_path)
-            h, w = int(src_info["height"]), int(src_info["width"])
-            native_hw = (min(h, 384), min(w, 384))
-            if disk_cache and vid_id is not None and native_hw != (384, 384):
                 key = build_cache_key(
                     "RFDetrAccessoryFast",
                     {

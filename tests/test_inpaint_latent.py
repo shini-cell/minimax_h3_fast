@@ -183,3 +183,73 @@ def test_inpaint_latent_plain_video_and_passthrough(tmp_path: Path):
         MiniMaxH3InpaintLatentFast.execute(av_latent=plain_av, ref_video_latent=ref_v, vae=vae, mask=make_mask_stub(), mask_path=missing)
     fb = MiniMaxH3InpaintLatentFast.execute(av_latent=plain_av, ref_video_latent=ref_v, vae=vae, mask=mask, mask_path=missing)[0]
     assert fb["noise_mask"].shape == (7, 1, 4, 4)
+
+
+def test_inpaint_latent_non_commuting_grow_temporal_fuzz_vs_mvex():
+    mvex = _load_mvex_node()
+    vae = _make_h3_vae()
+    torch.manual_seed(123)
+    mask = (torch.rand((22, 64, 64), dtype=torch.float32) > 0.65).float()
+    ref_v = {"samples": torch.ones((1, 24, 7, 4, 4))}
+    av_lat = {"samples": torch.zeros((1, 24, 7, 4, 4))}
+
+    mismatches = 0
+    max_diff = 0.0
+    for spatial_method in ("max", "min", "mean", "nearest"):
+        for grow_temporal in (-2, -1, 0, 1, 2):
+            for mode in ("both", "forward", "backward"):
+                gs = -1 if (grow_temporal == 1 and spatial_method == "mean") else 0
+                ref_m = mvex.execute(
+                    masks=mask,
+                    compression={"compression": "auto"},
+                    spatial_method=spatial_method,
+                    temporal_method="max",
+                    grow_spatial=gs,
+                    grow_temporal=grow_temporal,
+                    grow_temp_mode=mode,
+                    vae=vae,
+                )[0]
+                got = MiniMaxH3InpaintLatentFast.execute(
+                    av_latent=av_lat,
+                    ref_video_latent=ref_v,
+                    vae=vae,
+                    mask=mask,
+                    spatial_method=spatial_method,
+                    temporal_method="max",
+                    token_snap=True,
+                    grow_spatial=gs,
+                    grow_temporal=grow_temporal,
+                    grow_temp_mode=mode,
+                )[0]["noise_mask"][:, 0]
+                diff = float((got - ref_m).abs().max().item())
+                if diff > 0.0:
+                    mismatches += 1
+                    max_diff = max(max_diff, diff)
+                    raise AssertionError(
+                        f"Mismatch spatial={spatial_method} gs={gs} gt={grow_temporal} mode={mode}: max_diff={diff}"
+                    )
+    assert mismatches == 0 and max_diff == 0.0
+
+
+def test_inpaint_latent_batch_gt_1_preserves_5d():
+    vae = _make_h3_vae()
+    mask = torch.ones((22, 64, 64), dtype=torch.float32)
+
+    # B=1 stays 4D [T_lat, 1, H_lat, W_lat]
+    av1 = {"samples": torch.zeros((1, 24, 7, 4, 4))}
+    ref1 = {"samples": torch.ones((1, 24, 7, 4, 4))}
+    out1 = MiniMaxH3InpaintLatentFast.execute(av_latent=av1, ref_video_latent=ref1, vae=vae, mask=mask)[0]
+    assert out1["noise_mask"].shape == (7, 1, 4, 4)
+
+    # B=2 preserves 5D [2, 1, T_lat, H_lat, W_lat] instead of collapsing batch into temporal
+    av2 = {
+        "samples": comfy.nested_tensor.NestedTensor((
+            torch.zeros((2, 24, 7, 4, 4)),
+            torch.randn((2, 32, 2, 8)),
+        ))
+    }
+    ref2 = {"samples": torch.ones((2, 24, 7, 4, 4))}
+    out2 = MiniMaxH3InpaintLatentFast.execute(av_latent=av2, ref_video_latent=ref2, vae=vae, mask=mask)[0]
+    vm2, am2 = out2["noise_mask"].unbind()
+    assert vm2.shape == (2, 1, 7, 4, 4)
+    assert am2.shape == (2, 32, 2, 8)

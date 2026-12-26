@@ -239,14 +239,57 @@ def _reduce_mask_streamed(
 
     with torch.no_grad():
         if grow_temporal != 0 and grow_temp_mode != "chunks":
-            # Pool spatially first into tiny [T, lh, lw] (<5 MiB at 300f 1.5 MP), then grow temporally.
-            pooled = torch.empty((t, lh, lw), dtype=torch.float32, device=device)
-            for s in range(0, t, micro_b):
-                e = min(s + micro_b, t)
-                c = read_slice(s, e).to(device=device, dtype=torch.float32)
-                pooled[s:e] = _spatial_reduce_chunk(c, lh, lw, token, spatial_method, grow_spatial)
-                del c
-            pooled = _grow_temporal(pooled, grow_temporal, grow_temp_mode)
+            commutes_with_pool = (
+                (spatial_method == "max" and grow_temporal > 0)
+                or (spatial_method == "min" and grow_temporal < 0)
+            )
+            if commutes_with_pool:
+                # Pool spatially first into tiny [T, lh, lw] (<5 MiB at 300f 1.5 MP), then grow temporally.
+                pooled = torch.empty((t, lh, lw), dtype=torch.float32, device=device)
+                for s in range(0, t, micro_b):
+                    e = min(s + micro_b, t)
+                    c = read_slice(s, e).to(device=device, dtype=torch.float32)
+                    pooled[s:e] = _spatial_reduce_chunk(c, lh, lw, token, spatial_method, grow_spatial)
+                    del c
+                pooled = _grow_temporal(pooled, grow_temporal, grow_temp_mode)
+            else:
+                # Non-commuting combo: apply _grow_spatial + _grow_temporal in pixel space over a
+                # minimal rolling window matching MVEx_MaskToLatentSpace boundary semantics.
+                r = abs(grow_temporal)
+                pad_left = r if grow_temp_mode in ("both", "forward") else 0
+                pad_right = r if grow_temp_mode in ("both", "backward") else 0
+                win_dev = device if (pad_left + pad_right + 1) * frame_bytes <= 12 * 1024 * 1024 else torch.device("cpu")
+
+                def _read_spatial(rs: int, re: int) -> torch.Tensor:
+                    chunk = read_slice(rs, re).to(device=device if grow_spatial != 0 else win_dev, dtype=torch.float32)
+                    if grow_spatial != 0:
+                        chunk = _grow_spatial(chunk, grow_spatial)
+                    return chunk.to(device=win_dev, dtype=torch.float32)
+
+                pooled = torch.empty((t, lh, lw), dtype=torch.float32, device=device)
+                win_start = 0
+                win_end = 0
+                win_buf: torch.Tensor | None = None
+                for s in range(0, t, micro_b):
+                    e = min(s + micro_b, t)
+                    ws = max(0, s - pad_left)
+                    we = min(t, e + pad_right)
+                    if win_buf is None or ws >= win_end:
+                        win_buf = _read_spatial(ws, we)
+                    else:
+                        keep_from = ws - win_start
+                        if we > win_end:
+                            win_buf = torch.cat([win_buf[keep_from:], _read_spatial(win_end, we)], dim=0)
+                        else:
+                            win_buf = win_buf[keep_from:]
+                    win_start, win_end = ws, we
+                    grown = _grow_temporal(win_buf, grow_temporal, grow_temp_mode)[s - ws : e - ws]
+                    for ps in range(0, grown.shape[0], micro_b):
+                        pe = min(ps + micro_b, grown.shape[0])
+                        fg = grown[ps:pe].to(device=device, dtype=torch.float32)
+                        pooled[s + ps : s + pe] = _spatial_reduce_chunk(fg, lh, lw, token, spatial_method, 0)
+                    del grown
+                del win_buf
             if groups_fn is None or t <= 1:
                 return pooled.cpu()
             out = torch.stack([reduce_fn(pooled[s:e]) for s, e in groups_fn(t)])
@@ -428,8 +471,22 @@ def _reduce_mask_tensor_or_path(
 
 def _pack_inpaint_latent(av_latent: dict, ref_video_latent: dict, reduced_mask: torch.Tensor) -> dict:
     """Match LTXVSeparateAVLatent -> SetLatentNoiseMask -> LTXVConcatAVLatent output dict exactly."""
-    video_noise_mask = reduced_mask.reshape((-1, 1, reduced_mask.shape[-2], reduced_mask.shape[-1]))
     ref_samples = ref_video_latent["samples"]
+    batch_size = int(ref_samples.shape[0]) if isinstance(ref_samples, torch.Tensor) and ref_samples.ndim >= 1 else 1
+    t_lat, h_lat, w_lat = int(reduced_mask.shape[-3]), int(reduced_mask.shape[-2]), int(reduced_mask.shape[-1])
+    if batch_size > 1:
+        if reduced_mask.ndim == 5 and reduced_mask.shape[0] == batch_size:
+            video_noise_mask = reduced_mask
+        elif reduced_mask.ndim == 4 and reduced_mask.shape[0] == batch_size:
+            video_noise_mask = reduced_mask.unsqueeze(1)
+        else:
+            video_noise_mask = (
+                reduced_mask.reshape((1, 1, t_lat, h_lat, w_lat))
+                .expand((batch_size, 1, t_lat, h_lat, w_lat))
+                .contiguous()
+            )
+    else:
+        video_noise_mask = reduced_mask.reshape((-1, 1, h_lat, w_lat))
     av_samples = av_latent["samples"]
 
     if getattr(av_samples, "is_nested", False):

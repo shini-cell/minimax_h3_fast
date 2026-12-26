@@ -1004,3 +1004,74 @@ def test_maskprep_qa_anomaly_telemetry(monkeypatch: pytest.MonkeyPatch, caplog):
     assert len(cov_cpu) == 3
     assert cov_cpu[1] == 0.0
     assert cov_cpu[0] > 0.25
+
+
+def test_maskprep_exact_half_and_tail_pad_pct_qa_parity(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    import mask_nodes
+    import comfy.model_management as mm
+
+    # Exact 0.5 boundary: > 0.5 is False (0%), while round(0.5 * 255) == 128 > 127 used to report 100%!
+    # Use target_frames=6 on src_n=4 with frame 3 = 1.0 so tail-pad (frames 4,5) = 1.0 (50% overall if padded).
+    src = torch.full((4, 16, 16), 0.5, dtype=torch.float32)
+    src[3] = 1.0
+
+    # CPU path (skip_mask_tensor=False and True)
+    orig_get_dev = mm.get_torch_device
+    monkeypatch.setattr(mm, "get_torch_device", lambda: torch.device("cpu"))
+    res_cpu = MaskPrepFast.execute(
+        mask=src, target_frames=6, blur=1, save_mask_path=True, skip_mask_tensor=False
+    )
+    pct_cpu = res_cpu.ui["minimax_status"][0]["text"].split("%")[0]
+    res_cpu_skip = MaskPrepFast.execute(
+        mask=src, target_frames=6, blur=1, save_mask_path=True, skip_mask_tensor=True
+    )
+    pct_cpu_skip = res_cpu_skip.ui["minimax_status"][0]["text"].split("%")[0]
+    assert pct_cpu == pct_cpu_skip
+
+    # Direct exact 0.5 with threshold=0.4? Wait: with threshold=0.5, b=(f>0.5) is 0 for 0.5;
+    # test exact 0.5 post-op via invert=False, blur=0, grow=0 on zero-copy AND CUDA/rmk without cov_out
+    half = torch.full((2, 16, 16), 0.5, dtype=torch.float32)
+    cov_zc: list[float] = []
+    pct_zc: list[float] = []
+    mask_nodes.prep_mask_single_channel(half, _cov_out=cov_zc, _pct_out=pct_zc)
+    assert cov_zc == [0.0, 0.0]
+    assert pct_zc == [0.0]
+
+    # Verify _prep_mask_cuda (when CUDA is available) matches > 0.5 on exact 0.5 values with rmk_file
+    monkeypatch.setattr(mm, "get_torch_device", orig_get_dev)
+    if torch.cuda.is_available():
+        rmk_p = tmp_path / "half.rmk"
+        # Use target_width=32 to bypass zero-copy noop; half.shape=(2,16,16) stays 0.5 after bilinear resize!
+        # Wait: threshold=0.4 gives 1.0 before blur; invert=False, threshold=0.5 gives 0.0.
+        # Directly call _prep_mask_cuda with a 0.5 frame via gate_mask=0.5!
+        ones = torch.ones((2, 16, 16), dtype=torch.float32)
+        rmk_fh = open(rmk_p, "wb")
+        try:
+            pct_only = mask_nodes._prep_mask_cuda(
+                ones, None, 2, 16, 16, 16, 16, 0.5, 0, 0, False,
+                gate_ext=half, rmk_file=rmk_fh, cov_out=None,
+            )
+        finally:
+            rmk_fh.close()
+        assert pct_only == 0.0, f"Expected 0.0% at exact 0.5 boundary, got {pct_only}"
+
+        cov_both: list[float] = []
+        pct_both: list[float] = []
+        mask_nodes.prep_mask_single_channel(
+            ones, gate_mask=half, target_frames=4,
+            _rmk_out_path=str(tmp_path / "half2.rmk"), skip_out_tensor=True,
+            _cov_out=cov_both, _pct_out=pct_both,
+        )
+        assert cov_both == [0.0, 0.0, 0.0, 0.0]
+        assert pct_both == [0.0]
+
+    # Tail-padded CPU path: pct_out matches cov_out (including padded frames)
+    cov_pad: list[float] = []
+    pct_pad: list[float] = []
+    monkeypatch.setattr(mm, "get_torch_device", lambda: torch.device("cpu"))
+    mask_nodes.prep_mask_single_channel(
+        src, target_frames=6, _rmk_out_path=str(tmp_path / "pad.rmk"),
+        skip_out_tensor=True, _cov_out=cov_pad, _pct_out=pct_pad,
+    )
+    assert len(cov_pad) == 6
+    assert pct_pad == [sum(cov_pad) / len(cov_pad) * 100.0]

@@ -490,9 +490,10 @@ def _prep_mask_cuda(
             if out is not None:
                 out[s:e].copy_(tf3)
             if rmk_file is not None:
+                if cov_out is None:
+                    mask_sum_t += (tf3 > 0.5).sum()
+                    mask_px += int(tf3.numel())
                 u8 = tf3.clamp(0.0, 1.0).mul_(255.0).round_().to(torch.uint8)
-                mask_sum_t += (u8 > 127).sum()
-                mask_px += int(u8.numel())
                 u8_cpu = u8.cpu().contiguous().numpy()
                 rmk_file.write(memoryview(u8_cpu))
                 if e == copy_n and u8_cpu.shape[0] > 0:
@@ -874,7 +875,7 @@ def prep_mask_single_channel(
                 rmk_written = True
             if _cov_out is not None and cuda_cov is not None:
                 _cov_out.extend(cuda_cov)
-            if _pct_out is not None and pct >= 0.0:
+            elif _pct_out is not None and pct >= 0.0:
                 _pct_out.append(pct)
             ran_cuda = True
         except RuntimeError as exc:
@@ -997,8 +998,6 @@ def prep_mask_single_channel(
                     except OSError:
                         pass
                 raise
-            if _pct_out is not None and _cov_out:
-                _pct_out.append(sum(_cov_out) / len(_cov_out) * 100.0)
         else:
             prot: torch.Tensor | None = None
             if need_prot:
@@ -1065,17 +1064,19 @@ def prep_mask_single_channel(
                 for s in range(0, copy_n, 16):
                     e = min(s + 16, copy_n)
                     _cov_out.extend((out[s:e] > 0.5).float().mean(dim=(1, 2)).tolist())
-                if _pct_out is not None and _cov_out:
-                    _pct_out.append(sum(_cov_out) / len(_cov_out) * 100.0)
 
     if out is None:
         if out_n > src_n and src_n > 0 and _cov_out is not None and _cov_out:
             _cov_out.extend([_cov_out[-1]] * (out_n - src_n))
+        if _pct_out is not None and not _pct_out and _cov_out:
+            _pct_out.append(sum(_cov_out) / len(_cov_out) * 100.0)
         return make_mask_stub()
     if out_n > src_n and src_n > 0:
         out[src_n:out_n] = out[src_n - 1]
         if _cov_out is not None and _cov_out:
             _cov_out.extend([_cov_out[-1]] * (out_n - src_n))
+    if _pct_out is not None and not _pct_out and _cov_out:
+        _pct_out.append(sum(_cov_out) / len(_cov_out) * 100.0)
     if _rmk_out_path and not rmk_written:
         write_raw_mask_u8(out, _rmk_out_path)
     return out
@@ -1749,10 +1750,10 @@ class MaskPrepFast(io.ComfyNode):
                     os.unlink(prev_path)
                 except OSError:
                     pass
-        if pct_out:
-            pct = pct_out[0]
-        elif cov_out:
+        if cov_out:
             pct = sum(cov_out) / len(cov_out) * 100.0
+        elif pct_out:
+            pct = pct_out[0]
         else:
             n_m = int(out_mask.shape[0]) if out_mask.ndim >= 1 else 0
             if n_m > 0:
