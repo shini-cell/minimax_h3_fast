@@ -225,6 +225,21 @@ const statusExt = registered["minimax_h3_fast.status_ui"];
         assert.equal(prev.options.getMinHeight, origGetMin);
         assert.equal(Object.prototype.hasOwnProperty.call(prev, "computeSize"), false);
     }
+
+    // Async computeLayoutSize attached by ComfyUI while widget is hidden must NOT be deleted on unhide
+    const nodeAsync = new NT();
+    nodeAsync.properties.hidePreview = true;
+    const prevAsync = nodeAsync.addDOMWidget("video-preview", "preview", makeFakeElement("div"));
+    delete prevAsync.computeSize;
+    delete prevAsync.computeLayoutSize;
+    await Promise.resolve(); // hidden before ComfyUI's onLoaded runs
+    const lateLayout = () => ({ minHeight: 222, minWidth: 88 });
+    prevAsync.computeLayoutSize = lateLayout;
+    const showOpts = [];
+    nodeAsync.getExtraMenuOptions(null, showOpts);
+    showOpts[0].callback(); // Show preview
+    assert.equal(prevAsync.visibility.suppression.byExtension, false);
+    assert.equal(prevAsync.computeLayoutSize, lateLayout);
 }
 
 // #2: decorate native BaseWidget in-place, ignore invalid prompt, skip in vueNodesMode

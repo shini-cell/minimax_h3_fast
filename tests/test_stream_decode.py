@@ -831,6 +831,32 @@ def test_pipe_writer_interrupt_on_full_queue_and_abort(monkeypatch: pytest.Monke
         pw.abort(timeout=2.0)
     assert not pw._thread.is_alive()
 
+    # Also verify close() is interruptible while _thread is blocked draining the final frame.
+    gate2 = threading.Event()
+
+    class _BlockingStream2:
+        def write(self, data):
+            gate2.wait(timeout=5.0)
+
+    pw2 = _PipeWriter(_BlockingStream2(), qsize=2)
+    assert pw2.write(arr) is True  # popped into _run, blocks in write(); queue has free slot for sentinel
+    close_calls = 0
+
+    def _interrupt_on_close():
+        nonlocal close_calls
+        close_calls += 1
+        if close_calls >= 2:
+            raise _FakeInterrupt()
+
+    monkeypatch.setattr(_ffmpeg, "check_interrupted", _interrupt_on_close)
+    try:
+        with pytest.raises(_FakeInterrupt):
+            pw2.close()
+    finally:
+        gate2.set()
+        pw2.abort(timeout=2.0)
+    assert not pw2._thread.is_alive()
+
 
 def test_first_chunk_broken_pipe_reports_ffmpeg_error(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     import stream_decode as sd

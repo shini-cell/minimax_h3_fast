@@ -929,7 +929,10 @@ class _PipeWriter:
             except queue.Full:
                 check_interrupted()
                 continue
-        self._thread.join()
+        while self._thread.is_alive():
+            self._thread.join(timeout=0.1)
+            if self._thread.is_alive():
+                check_interrupted()
         if self.error is not None:
             raise self.error
 

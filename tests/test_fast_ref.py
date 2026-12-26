@@ -856,15 +856,32 @@ def test_encode_video_resized_chunked_native_progress_and_cpu_lanczos(monkeypatc
     assert seen_ranges[1] == pytest.approx((0.5, 0.8))
 
     lanczos_calls = []
+    norm_inputs = []
+    orig_norm = vae.first_stage_model._normalize_pixels
+
+    def _spy_norm(x):
+        norm_inputs.append(x.detach().clone())
+        return orig_norm(x)
 
     def _spy_resize(img, w, h, crop):
-        lanczos_calls.append((tuple(img.shape), w, h, crop))
-        return torch.zeros((img.shape[0], h, w, img.shape[-1]), dtype=img.dtype)
+        lanczos_calls.append((tuple(img.shape), float(img.min()), float(img.max()), w, h, crop))
+        # Mimic PIL Lanczos: expects [0, 1], clips to [0, 1], returns [0, 1]
+        return torch.nn.functional.interpolate(
+            img.clamp(0.0, 1.0).permute(0, 3, 1, 2), size=(h, w), mode="bilinear", align_corners=False
+        ).permute(0, 2, 3, 1)
 
+    monkeypatch.setattr(vae.first_stage_model, "_normalize_pixels", _spy_norm)
     monkeypatch.setattr(minimax_fast_ref, "_resize", _spy_resize)
-    minimax_fast_ref._encode_video_resized_chunked(vae, frames, 32, 32, stats=stats, resize_mode="cpu_lanczos")
+    grad_frames = torch.linspace(0.1, 0.9, 22 * 64 * 64 * 3, dtype=torch.float32).reshape(22, 64, 64, 3)
+    minimax_fast_ref._encode_video_resized_chunked(vae, grad_frames, 32, 32, stats=stats, resize_mode="cpu_lanczos")
     assert len(lanczos_calls) == 2
-    assert lanczos_calls[0][1:] == (32, 32, "disabled")
+    assert lanczos_calls[0][3:] == (32, 32, "disabled")
+    # _resize must receive [0, 1] pixels (not [-1, 1]) and _normalize_pixels must receive [-1, 1] back
+    assert lanczos_calls[0][1] == pytest.approx(0.1, abs=1e-3)
+    assert lanczos_calls[0][2] <= 0.9 + 1e-3
+    assert len(norm_inputs) == 2
+    assert float(norm_inputs[0].min()) == pytest.approx(-0.8, abs=2e-2)
+    assert float(norm_inputs[1].max()) == pytest.approx(0.8, abs=2e-2)
 
 
 def test_fast_vae_context_enters_cuda_device_context(monkeypatch: pytest.MonkeyPatch):
@@ -955,6 +972,8 @@ def test_vae_cache_key_patches_uuid_and_source_key_memo(monkeypatch: pytest.Monk
     vae.patcher.patches_uuid = "p-2"
     k2 = minimax_fast_ref._vae_cache_key("video", t, 32, 32, vae, "tiled_768", True)
     assert k1 != k2
+    k3 = minimax_fast_ref._vae_cache_key("video", t, 32, 32, vae, "tiled_768", True, resize_mode="cpu_lanczos")
+    assert k2 != k3
 
     fp_a = minimax_fast_ref._tensor_fingerprint(t, source_key=("a.mp4", 1, 100))
     fp_b = minimax_fast_ref._tensor_fingerprint(t, source_key=("a.mp4", 2, 100))

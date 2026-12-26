@@ -750,8 +750,17 @@ def test_compute_preview_size_always_even_and_renders_odd_mask(tmp_path: Path):
 
 def test_mask_preview_probes_source_video_aspect(tmp_path: Path, rotated_mp4: Path, monkeypatch: pytest.MonkeyPatch):
     import folder_paths
+    import mask_nodes
     from _ffmpeg import probe_video
 
+    probe_calls = {"n": 0}
+    real_probe = mask_nodes.probe_video
+
+    def _spy_probe(path):
+        probe_calls["n"] += 1
+        return real_probe(path)
+
+    monkeypatch.setattr(mask_nodes, "probe_video", _spy_probe)
     monkeypatch.setattr(folder_paths, "get_temp_directory", lambda: str(tmp_path))
     square_mask = torch.ones((4, 64, 64), dtype=torch.float32)
     res = MaskVideoPreviewFast.execute(
@@ -762,6 +771,7 @@ def test_mask_preview_probes_source_video_aspect(tmp_path: Path, rotated_mp4: Pa
         use_gpu_codec=False,
         save_metadata=False,
     )
+    assert probe_calls["n"] == 1
     info = res.ui.as_dict()["images"][0]
     out_mp4 = tmp_path / info["subfolder"] / info["filename"] if info["subfolder"] else tmp_path / info["filename"]
     probed = probe_video(str(out_mp4))
@@ -838,3 +848,17 @@ def test_render_mask_preview_video_uses_gpu_yuv_pipe_and_metadata_png(tmp_path, 
     assert yuv_calls["n"] == 1
     assert out.is_file() and out.stat().st_size > 0
     assert (tmp_path / "preview_yuv.png").is_file()
+
+    # Sidecar PNG write failure must not delete the rendered preview MP4.
+    monkeypatch.setattr(mask_nodes, "write_metadata_png", lambda *a, **kw: (_ for _ in ()).throw(OSError("disk full")))
+    out2 = tmp_path / "preview_png_fail.mp4"
+    mask_nodes.render_mask_preview_video(
+        mask=mask,
+        out_path=str(out2),
+        fps=24.0,
+        video=video,
+        prompt={"1": {}},
+        save_metadata=True,
+        use_gpu_codec=False,
+    )
+    assert out2.is_file() and out2.stat().st_size > 0

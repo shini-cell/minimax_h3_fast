@@ -111,6 +111,7 @@ def _vae_cache_key(
     *,
     source_key: object = None,
     fingerprint: str | None = None,
+    resize_mode: str = "gpu_bicubic",
 ) -> tuple:
     obj_id, _ = _vae_model_token(vae)
     patcher = getattr(vae, "patcher", None)
@@ -128,6 +129,7 @@ def _vae_cache_key(
         obj_id,
         str(getattr(vae, "vae_dtype", None)),
         patches_uuid,
+        str(resize_mode),
     )
 
 
@@ -1038,8 +1040,15 @@ def _encode_video_resized_chunked(vae, video_frames, cw, ch, stats=None, resize_
             b, c, t, h, w = clip_x.shape
             if h != ch or w != cw:
                 if resize_mode == "cpu_lanczos":
-                    hwc = clip_x.permute(0, 2, 3, 4, 1).reshape(b * t, h, w, c).cpu()
-                    resized = _resize(hwc, cw, ch, "disabled").clamp_(0.0, 1.0).to(device=clip_x.device, dtype=clip_x.dtype)
+                    # vae.process_input already mapped [0, 1] -> [-1, 1], while _resize (PIL Lanczos) expects [0, 1].
+                    hwc = clip_x.permute(0, 2, 3, 4, 1).reshape(b * t, h, w, c).float().add(1.0).mul_(0.5).cpu()
+                    resized = (
+                        _resize(hwc, cw, ch, "disabled")
+                        .mul_(2.0)
+                        .sub_(1.0)
+                        .clamp_(-1.0, 1.0)
+                        .to(device=clip_x.device, dtype=clip_x.dtype)
+                    )
                     clip_x = resized.reshape(b, t, ch, cw, c).permute(0, 4, 1, 2, 3)
                 else:
                     resized = F.interpolate(
@@ -1377,7 +1386,7 @@ class MiniMaxH3ReferenceToVideoFast(io.ComfyNode):
                 kind = item[0]
                 if kind == "image":
                     _, data, lh, lw, _ = item
-                    key = _vae_cache_key("image", data, lw * 16, lh * 16, vae, vae_tiling, vae_fp16_accum, fingerprint=_memo_fp(data))
+                    key = _vae_cache_key("image", data, lw * 16, lh * 16, vae, vae_tiling, vae_fp16_accum, fingerprint=_memo_fp(data), resize_mode=resize_mode)
                     hit = _vae_cache_get(key, vae)
                     cached_results[(idx, "main")] = (key, hit)
                     cache_total += 1
@@ -1389,7 +1398,7 @@ class MiniMaxH3ReferenceToVideoFast(io.ComfyNode):
                 elif kind == "video":
                     _, data, lh, lw, audio, cw, ch = item
                     fp = _memo_fp(data)
-                    key = _vae_cache_key("video", data, cw, ch, vae, vae_tiling, vae_fp16_accum, fingerprint=fp)
+                    key = _vae_cache_key("video", data, cw, ch, vae, vae_tiling, vae_fp16_accum, fingerprint=fp, resize_mode=resize_mode)
                     hit = _vae_cache_get(key, vae)
                     cached_results[(idx, "main")] = (key, hit)
                     cache_total += 1
@@ -1401,7 +1410,7 @@ class MiniMaxH3ReferenceToVideoFast(io.ComfyNode):
                     if not pre_seen_first_video:
                         pre_seen_first_video = True
                         if (cw, ch) != (width, height) and encode_inpaint_latent:
-                            ikey = _vae_cache_key("video", data, width, height, vae, vae_tiling, vae_fp16_accum, fingerprint=fp)
+                            ikey = _vae_cache_key("video", data, width, height, vae, vae_tiling, vae_fp16_accum, fingerprint=fp, resize_mode=resize_mode)
                             ihit = _vae_cache_get(ikey, vae)
                             cached_results[(idx, "inpaint")] = (ikey, ihit)
                             cache_total += 1

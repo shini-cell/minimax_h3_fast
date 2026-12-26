@@ -327,8 +327,6 @@ function applyWidgetSizing(w, hidden, node) {
             savedWidgetSizing.set(w, {
                 hasComputeSize: Object.prototype.hasOwnProperty.call(w, "computeSize"),
                 computeSize: w.computeSize,
-                hasComputeLayoutSize: Object.prototype.hasOwnProperty.call(w, "computeLayoutSize"),
-                computeLayoutSize: w.computeLayoutSize,
                 hasGetMinHeight: Boolean(w.options && Object.prototype.hasOwnProperty.call(w.options, "getMinHeight")),
                 getMinHeight: w.options?.getMinHeight,
             });
@@ -348,11 +346,6 @@ function applyWidgetSizing(w, hidden, node) {
                 w.computeSize = saved.computeSize;
             } else {
                 delete w.computeSize;
-            }
-            if (saved.hasComputeLayoutSize) {
-                w.computeLayoutSize = saved.computeLayoutSize;
-            } else {
-                delete w.computeLayoutSize;
             }
             if (w.options && typeof w.options === "object") {
                 if (saved.hasGetMinHeight) {

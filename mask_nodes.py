@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import functools
+import logging
 import os
 import re
 import subprocess
@@ -22,6 +23,7 @@ from comfy_api.latest import io, ui
 if __package__:
     from ._ffmpeg import (
         FfmpegFrameReader,
+        _PipeWriter,
         bt709_color_tags,
         bt709_input_args,
         bt709_output_vf_args,
@@ -41,6 +43,7 @@ if __package__:
 else:
     from _ffmpeg import (
         FfmpegFrameReader,
+        _PipeWriter,
         bt709_color_tags,
         bt709_input_args,
         bt709_output_vf_args,
@@ -57,6 +60,9 @@ else:
         write_metadata_png,
     )
     from _mask_cache import file_size_safe, format_bytes_short, format_duration_short, make_status_ui, preview_with_status
+
+
+logger = logging.getLogger("MaskNodesFast")
 
 
 def _to_3d_mask(mask_or_image: torch.Tensor) -> torch.Tensor:
@@ -875,6 +881,7 @@ def render_mask_preview_video(
     skip_first_frames: int = 0,
     min_dim: int = 0,
     frame_stride: int = 1,
+    src_size: tuple[int, int] | None = None,
 ) -> str:
     """Stream mask overlay (with video or source_video_path) or raw B&W mask to an H.264 MP4."""
     mask3 = _to_3d_mask(mask)
@@ -882,8 +889,11 @@ def render_mask_preview_video(
     use_path = bool(source_video_path and str(source_video_path).strip())
 
     if use_path:
-        info = probe_video(str(source_video_path))
-        src_w, src_h = int(info["width"]), int(info["height"])
+        if src_size is not None:
+            src_w, src_h = int(src_size[0]), int(src_size[1])
+        else:
+            info = probe_video(str(source_video_path))
+            src_w, src_h = int(info["width"]), int(info["height"])
     elif video is not None:
         video = _normalize_video(video)
         n = min(n, int(video.shape[0]))
@@ -960,7 +970,10 @@ def render_mask_preview_video(
     )
     stderr_file = tempfile.TemporaryFile()
     proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stderr=stderr_file)
+    assert proc.stdin is not None
+    pipe_writer: _PipeWriter | None = _PipeWriter(proc.stdin, qsize=2)
     broken_pipe = False
+    failed = False
     first_frame_u8: np.ndarray | None = None
     try:
         with torch.no_grad():
@@ -1016,14 +1029,17 @@ def render_mask_preview_video(
                     pipe_arr = chunk_u8.cpu().contiguous().numpy()
                     if save_metadata and first_frame_u8 is None and (prompt or extra_pnginfo):
                         first_frame_u8 = pipe_arr[0].copy()
-                try:
-                    assert proc.stdin is not None
-                    proc.stdin.write(memoryview(pipe_arr))
-                except BrokenPipeError:
+                if not pipe_arr.flags.c_contiguous:
+                    pipe_arr = np.ascontiguousarray(pipe_arr)
+                if not pipe_writer.write(pipe_arr):
                     broken_pipe = True
                     break
                 pbar.update_absolute(out_e, total=n_out)
 
+        pipe_writer.close()
+        if pipe_writer.broken_pipe:
+            broken_pipe = True
+        pipe_writer = None
         if proc.stdin is not None and not proc.stdin.closed:
             proc.stdin.close()
         rc = wait_process_cancellable(proc)
@@ -1034,20 +1050,29 @@ def render_mask_preview_video(
             raise RuntimeError(f"ffmpeg mask preview failed ({rc}): {err}")
         if save_metadata and (prompt or extra_pnginfo) and first_frame_u8 is not None:
             png_path = os.path.splitext(out_path)[0] + ".png"
-            write_metadata_png(first_frame_u8, png_path, prompt, extra_pnginfo)
+            try:
+                write_metadata_png(first_frame_u8, png_path, prompt, extra_pnginfo)
+            except OSError as exc:
+                logger.warning("[MaskVideoPreviewFast] Failed to write sidecar metadata PNG %s: %s", png_path, exc)
     except BaseException:
+        failed = True
+        raise
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+        if pipe_writer is not None:
+            pipe_writer.abort()
         if proc.stdin is not None and not proc.stdin.closed:
             try:
                 proc.stdin.close()
             except OSError:
                 pass
-        if proc.poll() is None:
-            proc.kill()
         proc.wait()
-        if os.path.exists(out_path):
-            os.unlink(out_path)
-        raise
-    finally:
+        if failed and os.path.exists(out_path):
+            try:
+                os.unlink(out_path)
+            except OSError:
+                pass
         if src_reader is not None:
             src_reader.close()
         stderr_file.close()
@@ -1591,14 +1616,14 @@ class MaskVideoPreviewFast(io.ComfyNode):
         use_path = bool(source_video_path and str(source_video_path).strip())
         if use_path:
             info = probe_video(str(source_video_path))
-            w, h = int(info["width"]), int(info["height"])
+            src_w, src_h = int(info["width"]), int(info["height"])
         elif video is not None:
             video = _normalize_video(video)
-            w, h = int(video.shape[2]), int(video.shape[1])
+            src_w, src_h = int(video.shape[2]), int(video.shape[1])
         else:
-            w, h = int(mask3.shape[2]), int(mask3.shape[1])
+            src_w, src_h = int(mask3.shape[2]), int(mask3.shape[1])
 
-        w, h = _compute_preview_size(w, h, int(min_dim))
+        w, h = _compute_preview_size(src_w, src_h, int(min_dim))
 
         folder_type = io.FolderType.output if save_output else io.FolderType.temp
         base_dir = folder_paths.get_output_directory() if save_output else folder_paths.get_temp_directory()
@@ -1629,6 +1654,7 @@ class MaskVideoPreviewFast(io.ComfyNode):
             skip_first_frames=skip_first_frames,
             min_dim=min_dim,
             frame_stride=frame_stride,
+            src_size=(src_w, src_h) if use_path else None,
         )
         dur = format_duration_short(time.perf_counter() - t0)
         sz = format_bytes_short(file_size_safe(out_path))
