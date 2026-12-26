@@ -796,3 +796,45 @@ def test_mask_nodes_use_comfy_get_torch_device(monkeypatch: pytest.MonkeyPatch, 
         save_metadata=False,
     )
     assert "get" in seen
+
+
+def test_make_gaussian_1d_is_cached():
+    import mask_nodes
+
+    mask_nodes._make_gaussian_1d_cached.cache_clear()
+    g1 = mask_nodes._make_gaussian_1d(4, torch.device("cpu"))
+    g2 = mask_nodes._make_gaussian_1d(4, torch.device("cpu"))
+    assert g1[0] is g2[0] and g1[1] is g2[1]
+    assert mask_nodes._make_gaussian_1d_cached.cache_info().hits >= 1
+
+
+def test_render_mask_preview_video_uses_gpu_yuv_pipe_and_metadata_png(tmp_path, monkeypatch):
+    import mask_nodes
+
+    yuv_calls = {"n": 0}
+    real_yuv = mask_nodes.rgb_to_yuv_bytes
+
+    def _spy_yuv(rgb, fmt):
+        yuv_calls["n"] += 1
+        assert fmt == "yuv420p"
+        return real_yuv(rgb, fmt)
+
+    monkeypatch.setattr(mask_nodes, "rgb_to_yuv_bytes", _spy_yuv)
+    out = tmp_path / "preview_yuv.mp4"
+    video = torch.full((4, 32, 48, 3), 0.25, dtype=torch.float32)
+    mask = torch.zeros((4, 32, 48), dtype=torch.float32)
+    mask[:, 8:24, 12:36] = 1.0
+    mask_nodes.render_mask_preview_video(
+        mask=mask,
+        out_path=str(out),
+        fps=24.0,
+        video=video,
+        color="8, 143, 143",
+        crf=23,
+        prompt={"1": {}},
+        save_metadata=True,
+        use_gpu_codec=False,
+    )
+    assert yuv_calls["n"] == 1
+    assert out.is_file() and out.stat().st_size > 0
+    assert (tmp_path / "preview_yuv.png").is_file()

@@ -52,8 +52,10 @@ class _FakePredictor:
     def __init__(self, per_frame: list[SimpleNamespace]):
         self._per_frame = per_frame
         self._idx = 0
+        self.batch_args: list[int | None] = []
 
-    def predict(self, frames, threshold=0.30, include_source_image=False):
+    def predict(self, frames, threshold=0.30, include_source_image=False, batch=None):
+        self.batch_args.append(batch)
         n = len(frames)
         out = self._per_frame[self._idx : self._idx + n]
         self._idx += n
@@ -174,7 +176,7 @@ def test_rfdetr_cache_hit_and_param_invalidation(tmp_path, monkeypatch):
     m_hat[100:200, 100:200] = True
     calls = {"load": 0}
 
-    def _fake_load(model_name, batch_size, run_dtype):
+    def _fake_load(model_name, batch_size, run_dtype, run_device=None):
         calls["load"] += 1
         preds = [SimpleNamespace(detections=_FakeDet(np.array([14], dtype=np.int32), m_hat[None])) for _ in range(3)]
         return _FakePredictor(preds)
@@ -284,3 +286,55 @@ def test_rfdetr_loads_on_cpu_and_frees_memory_before_device_move(tmp_path, monke
         device=torch.device("cpu"),
     )
     assert events[:2] == [("free", torch.device("cpu")), ("set_dev", torch.device("cpu"))]
+    assert pred.batch_args == [8]
+
+
+def test_rfdetr_passes_batch_and_cache_key_ignores_batch_size(tmp_path, monkeypatch):
+    import sys
+    from types import ModuleType
+    import folder_paths
+    import rfdetr_nodes
+
+    ckpt_dir = tmp_path / "models" / "rfdetr"
+    ckpt_dir.mkdir(parents=True)
+    (ckpt_dir / "rfdetr_seg.pth").write_bytes(b"ckpt")
+    monkeypatch.setattr(folder_paths, "models_dir", str(tmp_path / "models"))
+    rfdetr_nodes._PREDICTOR_CACHE = None
+
+    loads = {"n": 0}
+
+    class _FakeRFDETR:
+        @classmethod
+        def from_checkpoint(cls, path, **kwargs):
+            loads["n"] += 1
+            return cls()
+
+        def inference(self, compile=False, batch_size=1, dtype=None):
+            return _FakePredictor([SimpleNamespace(detections=_FakeDet(np.array([], dtype=np.int32), np.zeros((0, 16, 16), dtype=bool)))])
+
+    fake_mod = ModuleType("rfdetr")
+    fake_mod.RFDETR = _FakeRFDETR
+    monkeypatch.setitem(sys.modules, "rfdetr", fake_mod)
+
+    p1 = rfdetr_nodes._load_rfdetr_predictor("rfdetr_seg.pth", batch_size=8, run_dtype=torch.float32, run_device="cpu")
+    p2 = rfdetr_nodes._load_rfdetr_predictor("rfdetr_seg.pth", batch_size=16, run_dtype=torch.float32, run_device="cpu")
+    assert p1 is p2
+    assert loads["n"] == 1
+
+    # Different run_device misses cache
+    p3 = rfdetr_nodes._load_rfdetr_predictor("rfdetr_seg.pth", batch_size=16, run_dtype=torch.float32, run_device="cuda:0")
+    assert p3 is not p1
+    assert loads["n"] == 2
+
+    # batch=bs passed through to predictor.predict
+    preds = [SimpleNamespace(detections=_FakeDet(np.array([], dtype=np.int32), np.zeros((0, 16, 16), dtype=bool))) for _ in range(12)]
+    spy = _FakePredictor(preds)
+    run_rfdetr_accessory_masks(
+        spy,
+        torch.zeros((12, 16, 16, 3)),
+        always_ids={14},
+        glove_enabled=False,
+        batch_size=12,
+        device=torch.device("cpu"),
+    )
+    assert spy.batch_args == [12]

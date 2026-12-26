@@ -364,3 +364,66 @@ def test_fg_gate_empty_image_batch_returns_zero_tensor(monkeypatch):
     assert out.shape == (0, 64, 64)
     assert out.dtype == torch.float32
     assert called["sam3"] == 0
+
+
+def test_fg_gate_output_native_res_and_meta_hw_skips_probe(tmp_path, monkeypatch):
+    schema = ForegroundGateFast.define_schema()
+    inputs = list(schema.inputs)
+    assert inputs[-1].id == "output_native_res"
+    assert inputs[-1].default is False
+    assert inputs[-1].optional is True
+    assert inputs[-1].advanced is True
+
+    vid = tmp_path / "clip_meta.mp4"
+    vid.write_bytes(b"video-meta-bytes")
+    monkeypatch.setattr(folder_paths, "get_temp_directory", lambda: str(tmp_path / "cache"))
+    called = {"yolo": 0, "sam3": 0, "probe": 0}
+    model = _make_fake_sam3(called)
+
+    monkeypatch.setattr(foreground_gate_nodes, "_load_video_u8", lambda *a, **kw: np.zeros((3, 1008, 568, 3), dtype=np.uint8))
+    monkeypatch.setattr(foreground_gate_nodes, "_load_yolo", lambda path, use_cache: called.__setitem__("yolo", called["yolo"] + 1) or object())
+    monkeypatch.setattr(foreground_gate_nodes, "_yolo_f0_person_mask", lambda ym, frame, imgsz=640, conf=0.25: np.ones(frame.shape[:2], dtype=bool))
+    monkeypatch.setattr(
+        foreground_gate_nodes,
+        "probe_video",
+        lambda path: called.__setitem__("probe", called["probe"] + 1) or {"width": 568, "height": 1008},
+    )
+
+    out_full = ForegroundGateFast.execute(
+        model=model,
+        source_video_path=str(vid),
+        backward_fix_frames=0,
+        feather_px=0,
+        disk_cache=True,
+        output_native_res=False,
+    )[0]
+    assert out_full.shape == (3, 1008, 568)
+    assert called["probe"] == 0
+
+    # Cache hit uses stored meta h/w (no probe_video) and supports output_native_res=True
+    monkeypatch.setattr(foreground_gate_nodes, "_load_video_u8", lambda *a, **kw: (_ for _ in ()).throw(AssertionError("hit")))
+    monkeypatch.setattr(foreground_gate_nodes, "_load_yolo", lambda *a, **kw: (_ for _ in ()).throw(AssertionError("hit")))
+    monkeypatch.setattr(model.model.diffusion_model, "forward_video", lambda *a, **kw: (_ for _ in ()).throw(AssertionError("hit")))
+
+    out_compact = ForegroundGateFast.execute(
+        model=model,
+        source_video_path=str(vid),
+        backward_fix_frames=0,
+        feather_px=0,
+        disk_cache=True,
+        output_native_res=True,
+    )[0]
+    assert called["probe"] == 0
+    assert out_compact.shape == (3, 288, 162)
+
+    # feather_px > 0 stays full resolution even with output_native_res=True
+    out_feathered = ForegroundGateFast.execute(
+        model=model,
+        source_video_path=str(vid),
+        backward_fix_frames=0,
+        feather_px=2,
+        disk_cache=True,
+        output_native_res=True,
+    )[0]
+    assert out_feathered.shape == (3, 1008, 568)
+    assert called["probe"] == 0

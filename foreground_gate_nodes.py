@@ -313,6 +313,15 @@ def _default_load_video_u8(
 _load_video_u8 = _default_load_video_u8
 
 
+_NATIVE_GATE_MAX_DIM = 288
+
+
+def _native_gate_dims(h: int, w: int, max_dim: int = _NATIVE_GATE_MAX_DIM) -> tuple[int, int]:
+    """Return compact aspect-preserving (h, w) matching SAM 3.1's low-res decoder grid."""
+    gw, gh = _capped_dims(w, h, max_dim=max_dim)
+    return gh, gw
+
+
 def _unpack_packed_to_mask_chunked(
     packed: torch.Tensor | None,
     n_frames: int,
@@ -509,6 +518,13 @@ class ForegroundGateFast(io.ComfyNode):
                     advanced=True,
                     tooltip="Save raw tracking masks to disk so reruns skip this node when you only change feathering, mask prep, or resolution.",
                 ),
+                io.Boolean.Input(
+                    "output_native_res",
+                    default=False,
+                    optional=True,
+                    advanced=True,
+                    tooltip="When feather_px is 0, return a compact 288px-max mask to save RAM; Prep Mask (Fast) rescales it on GPU.",
+                ),
             ],
             outputs=[
                 io.Mask.Output("fg_gate", tooltip="Main foreground person silhouette mask (wire to Prep Mask gate_mask)."),
@@ -537,6 +553,7 @@ class ForegroundGateFast(io.ComfyNode):
         skip_first_frames: int = 0,
         frame_load_cap: int = 0,
         disk_cache: bool = True,
+        output_native_res: bool = False,
     ) -> io.NodeOutput:
         t0 = time.perf_counter()
         use_path = bool(source_video_path and str(source_video_path).strip())
@@ -581,21 +598,28 @@ class ForegroundGateFast(io.ComfyNode):
                     got, meta = loaded
                     if "n" in meta:
                         n_cached = int(meta["n"])
-                        if use_path:
+                        if "h" in meta and "w" in meta:
+                            h_hit, w_hit = int(meta["h"]), int(meta["w"])
+                        elif use_path:
                             probe = probe_video(src_path)
                             w_hit, h_hit = _capped_dims(int(probe["width"]), int(probe["height"]))
                         else:
                             h_hit, w_hit = int(src_img.shape[1]), int(src_img.shape[2])
+                        out_h, out_w = (
+                            _native_gate_dims(h_hit, w_hit)
+                            if (output_native_res and int(feather_px) == 0)
+                            else (h_hit, w_hit)
+                        )
                         if meta.get("empty"):
                             idev = comfy.model_management.intermediate_device()
                             return io.NodeOutput(
-                                torch.zeros((n_cached, h_hit, w_hit), dtype=torch.float32, device=idev),
+                                torch.zeros((n_cached, out_h, out_w), dtype=torch.float32, device=idev),
                                 ui=make_cache_ui("hit", (time.perf_counter() - t0) * 1000.0, file_size_safe(cpath)),
                             )
                         if "packed" in got and "fwd_indices" in meta:
                             fwd_idx = np.asarray(meta["fwd_indices"], dtype=np.int64)
                             return io.NodeOutput(
-                                _materialize_packed_gate(got["packed"], fwd_idx, n_cached, h_hit, w_hit, int(feather_px)),
+                                _materialize_packed_gate(got["packed"], fwd_idx, n_cached, out_h, out_w, int(feather_px)),
                                 ui=make_cache_ui("hit", (time.perf_counter() - t0) * 1000.0, file_size_safe(cpath)),
                             )
 
@@ -624,9 +648,14 @@ class ForegroundGateFast(io.ComfyNode):
             n = int(frames_u8.shape[0])
 
         h, w = int(frames_u8.shape[1]), int(frames_u8.shape[2])
+        out_h, out_w = (
+            _native_gate_dims(h, w)
+            if (output_native_res and int(feather_px) == 0)
+            else (h, w)
+        )
         if n == 0:
             return io.NodeOutput(
-                torch.zeros((0, h, w), dtype=torch.float32, device=comfy.model_management.intermediate_device()),
+                torch.zeros((0, out_h, out_w), dtype=torch.float32, device=comfy.model_management.intermediate_device()),
                 ui=make_cache_ui("off", (time.perf_counter() - t0) * 1000.0, 0),
             )
 
@@ -643,10 +672,10 @@ class ForegroundGateFast(io.ComfyNode):
 
         if not f0_mask.any():
             if cpath is not None:
-                save_packed_masks(cpath, {}, meta={"empty": True, "n": n}, prune_base_dir=get_cache_root())
+                save_packed_masks(cpath, {}, meta={"empty": True, "n": n, "h": h, "w": w}, prune_base_dir=get_cache_root())
             status = "miss" if cpath is not None else "off"
             return io.NodeOutput(
-                torch.zeros((n, h, w), dtype=torch.float32, device=comfy.model_management.intermediate_device()),
+                torch.zeros((n, out_h, out_w), dtype=torch.float32, device=comfy.model_management.intermediate_device()),
                 ui=make_cache_ui(status, (time.perf_counter() - t0) * 1000.0, file_size_safe(cpath) if cpath else 0),
             )
 
@@ -708,16 +737,16 @@ class ForegroundGateFast(io.ComfyNode):
 
         if cpath is not None:
             if packed is None or packed.numel() == 0:
-                save_packed_masks(cpath, {}, meta={"empty": True, "n": n}, prune_base_dir=get_cache_root())
+                save_packed_masks(cpath, {}, meta={"empty": True, "n": n, "h": h, "w": w}, prune_base_dir=get_cache_root())
             else:
                 save_packed_masks(
                     cpath,
                     {"packed": packed.detach().cpu().to(torch.uint8)},
-                    meta={"empty": False, "n": n, "n_fwd": n_fwd, "fwd_indices": fwd_indices.tolist()},
+                    meta={"empty": False, "n": n, "h": h, "w": w, "n_fwd": n_fwd, "fwd_indices": fwd_indices.tolist()},
                     prune_base_dir=get_cache_root(),
                 )
 
-        out = _materialize_packed_gate(packed, fwd_indices, n, h, w, int(feather_px))
+        out = _materialize_packed_gate(packed, fwd_indices, n, out_h, out_w, int(feather_px))
         if not keep_model_cached:
             comfy.model_management.soft_empty_cache()
         status = "miss" if cpath is not None else "off"

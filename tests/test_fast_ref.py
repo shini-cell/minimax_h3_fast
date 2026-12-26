@@ -944,3 +944,80 @@ def test_execute_logs_active_gpu_device_name(monkeypatch: pytest.MonkeyPatch, ca
         )
     assert seen_indices == []
     assert "[cpu]" in caplog.text
+
+
+def test_vae_cache_key_patches_uuid_and_source_key_memo(monkeypatch: pytest.MonkeyPatch):
+    vae = _FakeVAE()
+    vae.patcher = SimpleNamespace(patches_uuid="p-1")
+    t = torch.zeros((22, 32, 32, 3), dtype=torch.float32)
+
+    k1 = minimax_fast_ref._vae_cache_key("video", t, 32, 32, vae, "tiled_768", True)
+    vae.patcher.patches_uuid = "p-2"
+    k2 = minimax_fast_ref._vae_cache_key("video", t, 32, 32, vae, "tiled_768", True)
+    assert k1 != k2
+
+    fp_a = minimax_fast_ref._tensor_fingerprint(t, source_key=("a.mp4", 1, 100))
+    fp_b = minimax_fast_ref._tensor_fingerprint(t, source_key=("a.mp4", 2, 100))
+    assert fp_a != fp_b
+
+    # Verify >8 frame unkeyed fingerprint does not copy 8 full frames via fancy indexing
+    calls: list[int] = []
+    real_fp = minimax_fast_ref._tensor_fingerprint
+
+    def _spy_fp(data, source_key=None):
+        calls.append(id(data))
+        return real_fp(data, source_key=source_key)
+
+    monkeypatch.setattr(minimax_fast_ref, "_tensor_fingerprint", _spy_fp)
+    monkeypatch.setattr(minimax_fast_ref, "_VAE_LATENT_CACHE", minimax_fast_ref.OrderedDict())
+    monkeypatch.setattr(comfy_extras_mh3 := sys.modules["comfy_extras.nodes_minimax_h3"], "adapt_canvas", _real_adapt_canvas)
+    monkeypatch.setattr(comfy_extras_mh3, "_empty_av_latent", _real_empty_av_latent)
+
+    clip = _FakeClip()
+    vid = torch.zeros((22, 64, 64, 3), dtype=torch.float32)
+    vid._minimax_source_key = ("clip.mp4", 1.0, 123, 24.0, 0, 0)
+    MiniMaxH3ReferenceToVideoFast.execute(
+        clip=clip,
+        prompt="memo test",
+        width=256,
+        height=256,
+        length=22,
+        vae=vae,
+        encode_inpaint_latent=True,
+        ref_videos={"ref_video_0": vid},
+    )
+    assert len(calls) == 1  # memoized across main + inpaint cache key checks
+
+
+def test_estimate_vae_reserve_bytes_and_target_memory_used_encode(monkeypatch: pytest.MonkeyPatch):
+    img_reserve = minimax_fast_ref._estimate_vae_reserve_bytes(
+        [("image", None, 48, 48)], "off", 4, torch.float16
+    )
+    assert img_reserve < 2 ** 30  # < 1 GiB for image-only miss even when vae_tiling == "off"
+
+    vid_reserve = minimax_fast_ref._estimate_vae_reserve_bytes(
+        [("video", None, 48, 84)], "off", 4, torch.float16
+    )
+    assert vid_reserve == 16 * (2 ** 30)
+
+    # _encode_video_resized_chunked reports target (ch, cw) to vae.memory_used_encode
+    vae = _FakeVAE()
+    seen_shapes: list[tuple[int, ...]] = []
+
+    def _spy_mem_used(shape, dtype):
+        seen_shapes.append(tuple(shape))
+        return 1234
+
+    vae.memory_used_encode = _spy_mem_used
+    orig_encode = vae.encode
+
+    def _encode_with_mem(pixels):
+        b, h, w, c = pixels.shape
+        vae.memory_used_encode((b, c, pixels.shape[0], h, w), vae.vae_dtype)
+        return orig_encode(pixels)
+
+    vae.encode = _encode_with_mem
+    frames = torch.zeros((22, 128, 128, 3), dtype=torch.float32)
+    minimax_fast_ref._encode_video_resized_chunked(vae, frames, 64, 32)
+    assert seen_shapes and seen_shapes[0][-2:] == (32, 64)
+    assert vae.memory_used_encode is _spy_mem_used  # restored in finally

@@ -82,7 +82,7 @@ DEFAULT_ENABLED_CLASSES: frozenset[str] = frozenset({
 DEFAULT_RFDETR_CLASSES: list[str] = [k for k in RFDETR_CLASS_OPTIONS if k in DEFAULT_ENABLED_CLASSES]
 
 _GLOVE_CLASS_ID = RFDETR_CLASS_IDS["glove"]
-_PREDICTOR_CACHE: tuple[tuple[str, int, torch.dtype], Any] | None = None
+_PREDICTOR_CACHE: tuple[tuple[str, torch.dtype, str], Any] | None = None
 
 
 def resolve_rfdetr_class_ids(**flags: bool) -> tuple[set[int], bool]:
@@ -168,10 +168,18 @@ def _set_predictor_device(predictor: Any, device: torch.device | str) -> None:
         wrapper.device = dev
 
 
-def _load_rfdetr_predictor(model_name: str, batch_size: int, run_dtype: torch.dtype) -> Any:
+def _load_rfdetr_predictor(
+    model_name: str,
+    batch_size: int = 8,
+    run_dtype: torch.dtype = torch.float32,
+    run_device: torch.device | str | None = None,
+) -> Any:
     global _PREDICTOR_CACHE
     path = os.path.join(_rfdetr_dir(), model_name.replace("/", os.sep))
-    key = (path, int(batch_size), run_dtype)
+    dev_str = str(torch.device(run_device)) if run_device is not None else "cpu"
+    # compile=False ignores batch_size at predictor construction (_optimized_batch_size=None),
+    # so omit batch_size from the cache key; eager batching is passed as predict(..., batch=bs).
+    key = (path, run_dtype, dev_str)
     if _PREDICTOR_CACHE is not None and _PREDICTOR_CACHE[0] == key:
         return _PREDICTOR_CACHE[1]
 
@@ -248,7 +256,7 @@ def run_rfdetr_accessory_masks(
                         .numpy()
                     )
                 frames = [chunk_u8[k] for k in range(chunk_u8.shape[0])]
-                batch_out = predictor.predict(frames, threshold=float(threshold), include_source_image=False)
+                batch_out = predictor.predict(frames, threshold=float(threshold), include_source_image=False, batch=bs)
                 if not isinstance(batch_out, list):
                     batch_out = [batch_out]
 
@@ -489,7 +497,7 @@ class RFDetrAccessoryFast(io.ComfyNode):
                         )
 
         global _PREDICTOR_CACHE
-        predictor = _load_rfdetr_predictor(model, batch_size=batch_size, run_dtype=run_dtype)
+        predictor = _load_rfdetr_predictor(model, batch_size=batch_size, run_dtype=run_dtype, run_device=run_device)
         infer_native = True if cpath is not None else output_native_res
         try:
             masks = run_rfdetr_accessory_masks(

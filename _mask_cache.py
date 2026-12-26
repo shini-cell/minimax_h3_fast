@@ -203,7 +203,7 @@ def load_packed_masks(
         name = str(item["name"])
         shape = tuple(int(d) for d in item["shape"])
         nbytes = int(item["nbytes"])
-        chunk = payload[offset : offset + nbytes]
+        chunk = memoryview(payload)[offset : offset + nbytes]
         offset += nbytes
         if item["dtype"] == "u8_raw":
             numel = int(np.prod(shape))

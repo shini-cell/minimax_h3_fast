@@ -122,7 +122,6 @@ if __package__:
     from ._ffmpeg import (
         FfmpegFrameReader,
         _PipeWriter,
-        _encode_audio_f32le,
         bt709_color_tags,
         bt709_input_args,
         bt709_output_vf_args,
@@ -143,7 +142,6 @@ else:
     from _ffmpeg import (
         FfmpegFrameReader,
         _PipeWriter,
-        _encode_audio_f32le,
         bt709_color_tags,
         bt709_input_args,
         bt709_output_vf_args,
@@ -501,7 +499,7 @@ def stream_decode_composite_save(
     out_dir = os.path.dirname(os.path.abspath(out_path))
     if out_dir:
         os.makedirs(out_dir, exist_ok=True)
-    has_audio = _encode_audio_f32le(audio) is not None
+    has_audio = bool(audio and audio.get("waveform") is not None and audio["waveform"].numel() > 0)
     single_pass = not has_audio
     tmp_mp4 = f"{out_path}.raw.tmp.mp4"
     meta_path: str | None = (

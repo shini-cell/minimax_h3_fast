@@ -926,3 +926,33 @@ def test_vit16_seam_lift_unaligned_and_sidecar_png_failure_keeps_mp4(tmp_path: P
         anti_brick=False,
     )
     assert out_mp4.is_file()
+
+
+def test_stream_decode_encodes_audio_at_most_once(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    import _ffmpeg
+
+    calls = {"n": 0}
+    real_enc = _ffmpeg._encode_audio_f32le
+
+    def _spy_enc(audio):
+        calls["n"] += 1
+        return real_enc(audio)
+
+    monkeypatch.setattr(_ffmpeg, "_encode_audio_f32le", _spy_enc)
+    vae, _ = _make_fake_sol_vae((0.5, 0.5, 0.5), block_frames=(4,))
+    z_vid = torch.zeros((1, 24, 2, 4, 4), dtype=torch.float32)
+    audio = {"waveform": torch.zeros((1, 2, 8000), dtype=torch.float32), "sample_rate": 44100}
+    out_mp4 = tmp_path / "audio_once.mp4"
+    stream_decode_composite_save(
+        vae=vae,
+        samples={"samples": z_vid},
+        out_path=str(out_mp4),
+        fps=24.0,
+        codec="h264-8bit",
+        orig_frames=4,
+        audio=audio,
+        save_metadata=False,
+        anti_brick=False,
+    )
+    assert out_mp4.is_file()
+    assert calls["n"] == 1

@@ -560,3 +560,23 @@ def test_save_video_fast_honors_get_torch_device(tmp_path: Path, monkeypatch: py
         save_video_fast(frames, str(out), fps=24.0, codec="h264-8bit", crf=23, save_metadata=False, use_gpu_codec=False)
         assert target in seen_devices
         assert out.exists() and out.stat().st_size > 0
+
+
+def test_save_video_fast_encodes_audio_at_most_once(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    import _ffmpeg
+    from video_io import save_video_fast
+
+    calls = {"n": 0}
+    real_enc = _ffmpeg._encode_audio_f32le
+
+    def _spy_enc(audio):
+        calls["n"] += 1
+        return real_enc(audio)
+
+    monkeypatch.setattr(_ffmpeg, "_encode_audio_f32le", _spy_enc)
+    frames = torch.full((4, 64, 64, 3), 0.5, dtype=torch.float32)
+    audio = {"waveform": torch.zeros((1, 2, 8000), dtype=torch.float32), "sample_rate": 44100}
+    out = tmp_path / "save_audio_once.mp4"
+    save_video_fast(frames, str(out), fps=24.0, codec="h264-8bit", crf=23, audio=audio, save_metadata=False, use_gpu_codec=False)
+    assert out.exists() and out.stat().st_size > 0
+    assert calls["n"] == 1

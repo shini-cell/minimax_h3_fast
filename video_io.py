@@ -18,7 +18,6 @@ from comfy_api.latest import io, ui
 try:
     from ._ffmpeg import (
         _PipeWriter,
-        _encode_audio_f32le,
         bt709_color_tags,
         bt709_input_args,
         bt709_output_vf_args,
@@ -44,7 +43,6 @@ try:
 except ImportError:
     from _ffmpeg import (
         _PipeWriter,
-        _encode_audio_f32le,
         bt709_color_tags,
         bt709_input_args,
         bt709_output_vf_args,
@@ -665,7 +663,7 @@ def save_video_fast(
     parent = os.path.dirname(os.path.abspath(out_path))
     if parent:
         os.makedirs(parent, exist_ok=True)
-    has_audio = _encode_audio_f32le(audio) is not None
+    has_audio = bool(audio and audio.get("waveform") is not None and audio["waveform"].numel() > 0)
     single_pass = not has_audio
     tmp_mp4 = out_path + ".tmp.mp4"
     meta_path: str | None = (

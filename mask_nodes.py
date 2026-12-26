@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import functools
 import os
 import re
 import subprocess
@@ -21,12 +22,16 @@ from comfy_api.latest import io, ui
 if __package__:
     from ._ffmpeg import (
         FfmpegFrameReader,
+        bt709_color_tags,
         bt709_input_args,
         bt709_output_vf_args,
+        bt709_yuv_input_args,
         check_interrupted,
+        encoder_yuv_pix_fmt,
         expand_filename_prefix,
         find_ffmpeg,
         probe_video,
+        rgb_to_yuv_bytes,
         video_encoder_args,
         wait_process_cancellable,
         write_ffmetadata_file,
@@ -36,12 +41,16 @@ if __package__:
 else:
     from _ffmpeg import (
         FfmpegFrameReader,
+        bt709_color_tags,
         bt709_input_args,
         bt709_output_vf_args,
+        bt709_yuv_input_args,
         check_interrupted,
+        encoder_yuv_pix_fmt,
         expand_filename_prefix,
         find_ffmpeg,
         probe_video,
+        rgb_to_yuv_bytes,
         video_encoder_args,
         wait_process_cancellable,
         write_ffmetadata_file,
@@ -87,10 +96,15 @@ def _make_diamond_kernel(radius: int, device: torch.device, dtype: torch.dtype) 
     return (yy.abs() + xx.abs() <= radius).to(dtype).view(1, 1, size, size)
 
 
-def _make_gaussian_1d(blur: int, device: torch.device) -> tuple[torch.Tensor, torch.Tensor]:
+@functools.lru_cache(maxsize=64)
+def _make_gaussian_1d_cached(blur: int, device_str: str) -> tuple[torch.Tensor, torch.Tensor]:
     ksize = blur * 2 + 1
-    g = torch.tensor(cv2.getGaussianKernel(ksize, 0).reshape(-1), device=device, dtype=torch.float32)
+    g = torch.tensor(cv2.getGaussianKernel(ksize, 0).reshape(-1), device=torch.device(device_str), dtype=torch.float32)
     return g.view(1, 1, 1, ksize), g.view(1, 1, ksize, 1)
+
+
+def _make_gaussian_1d(blur: int, device: torch.device) -> tuple[torch.Tensor, torch.Tensor]:
+    return _make_gaussian_1d_cached(int(blur), str(torch.device(device)))
 
 
 def _gpu_dilate_blur_4d(x: torch.Tensor, radius: int, blur: int) -> torch.Tensor:
@@ -898,14 +912,21 @@ def render_mask_preview_video(
     )
     pix_fmt = "rgb24" if has_overlay else "gray"
     _, enc_args = video_encoder_args("h264-8bit", crf, w, h, use_gpu=use_gpu_codec, fast_preview=True)
+    yuv_fmt = encoder_yuv_pix_fmt(enc_args) if (has_overlay and w % 2 == 0 and h % 2 == 0) else None
+    if yuv_fmt is not None:
+        in_args = bt709_yuv_input_args(w, h, out_fps, yuv_fmt)
+        out_color_args = bt709_color_tags()
+    else:
+        in_args = bt709_input_args(w, h, out_fps, pix_fmt)
+        out_color_args = bt709_output_vf_args()
     cmd = [
         find_ffmpeg(),
-        *bt709_input_args(w, h, out_fps, pix_fmt),
+        *in_args,
     ]
     if meta_path is not None:
         cmd.extend(["-f", "ffmetadata", "-i", meta_path, "-map", "0:v", "-map_metadata", "1"])
     cmd.extend([
-        *bt709_output_vf_args(),
+        *out_color_args,
         *enc_args,
         "-movflags",
         "+faststart+use_metadata_tags" if meta_path is not None else "+faststart",
@@ -957,8 +978,12 @@ def render_mask_preview_video(
                     alpha = m_c.clamp(0.0, 1.0).unsqueeze(-1)
                     if src_reader is not None:
                         vid_c = src_reader.read_chunk_u8(cur_n).to(device=device, dtype=torch.float32)
-                        assert color_255 is not None
-                        chunk_u8 = (vid_c * (1.0 - alpha) + color_255 * alpha).clamp_(0.0, 255.0).round_().to(torch.uint8)
+                        if yuv_fmt is not None:
+                            assert color_t is not None
+                            chunk_f32 = (vid_c.mul_(1.0 / 255.0) * (1.0 - alpha) + color_t * alpha).clamp_(0.0, 1.0)
+                        else:
+                            assert color_255 is not None
+                            chunk_u8 = (vid_c * (1.0 - alpha) + color_255 * alpha).clamp_(0.0, 255.0).round_().to(torch.uint8)
                     else:
                         assert video is not None
                         assert color_t is not None
@@ -974,15 +999,26 @@ def render_mask_preview_video(
                             )
                         if vid_c.shape[-1] == 1:
                             vid_c = vid_c.expand(-1, -1, -1, 3)
-                        chunk_u8 = (vid_c * (1.0 - alpha) + color_t * alpha).clamp_(0.0, 1.0).mul_(255.0).round_().to(torch.uint8)
+                        if yuv_fmt is not None:
+                            chunk_f32 = (vid_c * (1.0 - alpha) + color_t * alpha).clamp_(0.0, 1.0)
+                        else:
+                            chunk_u8 = (vid_c * (1.0 - alpha) + color_t * alpha).clamp_(0.0, 1.0).mul_(255.0).round_().to(torch.uint8)
+                    if yuv_fmt is not None:
+                        if save_metadata and first_frame_u8 is None and (prompt or extra_pnginfo):
+                            first_frame_u8 = chunk_f32[0].mul(255.0).round().to(torch.uint8).cpu().contiguous().numpy().copy()
+                        pipe_arr = rgb_to_yuv_bytes(chunk_f32, yuv_fmt)
+                    else:
+                        pipe_arr = chunk_u8.cpu().contiguous().numpy()
+                        if save_metadata and first_frame_u8 is None and (prompt or extra_pnginfo):
+                            first_frame_u8 = pipe_arr[0].copy()
                 else:
                     chunk_u8 = m_c.clamp(0.0, 1.0).mul(255.0).round().to(torch.uint8)
-                u8_arr = chunk_u8.cpu().contiguous().numpy()
-                if save_metadata and first_frame_u8 is None and (prompt or extra_pnginfo):
-                    first_frame_u8 = u8_arr[0].copy()
+                    pipe_arr = chunk_u8.cpu().contiguous().numpy()
+                    if save_metadata and first_frame_u8 is None and (prompt or extra_pnginfo):
+                        first_frame_u8 = pipe_arr[0].copy()
                 try:
                     assert proc.stdin is not None
-                    proc.stdin.write(memoryview(u8_arr))
+                    proc.stdin.write(memoryview(pipe_arr))
                 except BrokenPipeError:
                     broken_pipe = True
                     break

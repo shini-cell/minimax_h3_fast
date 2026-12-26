@@ -445,3 +445,24 @@ def test_mask_cache_clear_route_empty_json_falls_back_to_query_node(monkeypatch)
     assert status == 200
     assert cleared == ["Sapiens2SegFast"]
     assert resp == {"cleared": "Sapiens2SegFast"}
+
+
+def test_load_packed_masks_uses_memoryview_slice(tmp_path, monkeypatch):
+    import _mask_cache
+    import numpy as np
+
+    seen_types: list[type] = []
+    real_frombuffer = np.frombuffer
+
+    def _spy_frombuffer(buf, *args, **kwargs):
+        seen_types.append(type(buf))
+        return real_frombuffer(buf, *args, **kwargs)
+
+    m = (torch.rand(3, 8, 8) > 0.5).float()
+    p = cache_path("Sapiens2SegFast", "f" * 64, base_dir=str(tmp_path))
+    save_packed_masks(p, {"mask": m}, meta={"n": 3})
+
+    monkeypatch.setattr(_mask_cache.np, "frombuffer", _spy_frombuffer)
+    got, _ = load_packed_masks(p)
+    assert memoryview in seen_types
+    assert torch.equal(got["mask"], m)

@@ -60,23 +60,32 @@ _VAE_LATENT_CACHE_MAX = 4
 _VAE_LATENT_CACHE: OrderedDict[tuple, tuple[object, torch.Tensor]] = OrderedDict()
 
 
-def _tensor_fingerprint(t: torch.Tensor) -> str:
-    """Fast deterministic digest of tensor contents without hashing multi-GB videos end-to-end."""
+def _tensor_fingerprint(t: torch.Tensor, source_key: object = None) -> str:
+    """Fast deterministic digest of tensor contents without copying multi-GB video frames."""
     h = hashlib.blake2b(digest_size=16)
     h.update(f"{tuple(t.shape)}|{t.dtype}".encode())
+    if source_key is not None:
+        h.update(f"|src:{source_key!r}".encode())
+        return h.hexdigest()
     if t.numel() == 0:
         return h.hexdigest()
     view = t.detach()
     if view.ndim >= 1 and view.shape[0] > 8:
         n = view.shape[0]
         idxs = sorted({0, n - 1, *[round(i * (n - 1) / 7) for i in range(8)]})
-        view = view[idxs]
+        per_frame_budget = max(1, 65536 // len(idxs))
+        for idx in idxs:
+            flat = view[idx].reshape(-1)
+            if flat.numel() > per_frame_budget:
+                stride = max(1, flat.numel() // per_frame_budget)
+                flat = flat[::stride]
+            h.update(flat.contiguous().cpu().view(torch.uint8).numpy().tobytes())
+        return h.hexdigest()
     flat = view.reshape(-1)
     if flat.numel() > 65536:
         stride = max(1, flat.numel() // 65536)
         flat = flat[::stride]
-    raw = flat.contiguous().cpu().view(torch.uint8).numpy().tobytes()
-    h.update(raw)
+    h.update(flat.contiguous().cpu().view(torch.uint8).numpy().tobytes())
     return h.hexdigest()
 
 
@@ -91,19 +100,34 @@ def _vae_model_token(vae):
     return id(obj), ref
 
 
-def _vae_cache_key(kind: str, data: torch.Tensor, cw: int, ch: int, vae, vae_tiling: str, vae_fp16_accum: bool) -> tuple:
+def _vae_cache_key(
+    kind: str,
+    data: torch.Tensor,
+    cw: int,
+    ch: int,
+    vae,
+    vae_tiling: str,
+    vae_fp16_accum: bool,
+    *,
+    source_key: object = None,
+    fingerprint: str | None = None,
+) -> tuple:
     obj_id, _ = _vae_model_token(vae)
+    patcher = getattr(vae, "patcher", None)
+    patches_uuid = getattr(patcher, "patches_uuid", None)
+    fp = fingerprint if fingerprint is not None else _tensor_fingerprint(data, source_key=source_key)
     return (
         kind,
         int(cw),
         int(ch),
         tuple(data.shape),
         str(data.dtype),
-        _tensor_fingerprint(data),
+        fp,
         str(vae_tiling),
         bool(vae_fp16_accum),
         obj_id,
         str(getattr(vae, "vae_dtype", None)),
+        patches_uuid,
     )
 
 
@@ -904,8 +928,37 @@ def _make_fast_adaptive_encode(vae_tiling, max_batch, stats):
     return fast_adaptive_encode
 
 
+def _estimate_vae_reserve_bytes(
+    missing_items: list[tuple],
+    vae_tiling: str,
+    vae_tile_batch: int,
+    vae_dtype=None,
+) -> int:
+    """Size VRAM headroom from actual cache misses (images need <1 GiB; videos use tiling tiers)."""
+    has_video_miss = any(kind == "video" for kind, *_ in missing_items)
+    if not has_video_miss:
+        elem_bytes = 2
+        if vae_dtype == torch.float32:
+            elem_bytes = 4
+        max_img_bytes = 0
+        for kind, _, lh, lw in missing_items:
+            if kind == "image":
+                h, w = int(lh) * 16, int(lw) * 16
+                est = int((7 * h * w + 110_000_000) * elem_bytes * 1.03)
+                if est > max_img_bytes:
+                    max_img_bytes = est
+        return max(256 * (2 ** 20), max_img_bytes)
+    if vae_tiling == "off":
+        return 16 * (2 ** 30)
+    if vae_tiling == "tiled_768":
+        return 10 * (2 ** 30)
+    if vae_tiling == "tiled_512":
+        return 6 * (2 ** 30)
+    return max(3, min(vae_tile_batch, 8)) * 1500 * (2 ** 20)
+
+
 @contextlib.contextmanager
-def _fast_vae_context(vae, vae_tiling, vae_tile_batch, vae_fp16_accum, stats):
+def _fast_vae_context(vae, vae_tiling, vae_tile_batch, vae_fp16_accum, stats, reserve_bytes: int | None = None):
     if vae is None:
         yield
         return
@@ -920,17 +973,11 @@ def _fast_vae_context(vae, vae_tiling, vae_tile_batch, vae_fp16_accum, stats):
     with cuda_ctx:
         # Pre-reserve headroom for untiled / batched encode so idle Qwen3-VL is evicted cleanly before encoding.
         t_load = time.perf_counter()
-        if vae_tiling == "off":
-            reserve_bytes = 16 * (2 ** 30)
-        elif vae_tiling == "tiled_768":
-            reserve_bytes = 10 * (2 ** 30)
-        elif vae_tiling == "tiled_512":
-            reserve_bytes = 6 * (2 ** 30)
-        else:
-            reserve_bytes = max(3, min(vae_tile_batch, 8)) * 1500 * (2 ** 20)
+        if reserve_bytes is None:
+            reserve_bytes = _estimate_vae_reserve_bytes([("video", None, 0, 0)], vae_tiling, vae_tile_batch, getattr(vae, "vae_dtype", None))
         max_budget = int(comfy.model_management.get_total_memory(vae.device) * 0.75)
         comfy.model_management.load_models_gpu(
-            [vae.patcher], memory_required=min(reserve_bytes, max_budget), force_full_load=vae.disable_offload
+            [vae.patcher], memory_required=min(int(reserve_bytes), max_budget), force_full_load=vae.disable_offload
         )
         _cuda_sync(vae.device)
         stats["vae_load"] = time.perf_counter() - t_load
@@ -973,6 +1020,7 @@ def _encode_video_resized_chunked(vae, video_frames, cw, ch, stats=None, resize_
 
     saved_encode_temporal = _save_instance_attr(fsm, "encode_temporal")
     saved_crop = _save_instance_attr(vae, "crop_input")
+    saved_mem_used = _save_instance_attr(vae, "memory_used_encode")
 
     def encode_temporal_resized(self, x, device):
         z_list = []
@@ -1012,11 +1060,21 @@ def _encode_video_resized_chunked(vae, video_frames, cw, ch, stats=None, resize_
     try:
         if hasattr(vae, "crop_input"):
             vae.crop_input = False
+        if not is_native and callable(getattr(vae, "memory_used_encode", None)):
+            orig_mem_used = vae.memory_used_encode
+
+            def _memory_used_target(shape, dtype):
+                if len(shape) >= 2:
+                    shape = tuple(shape[:-2]) + (ch, cw)
+                return orig_mem_used(shape, dtype)
+
+            vae.memory_used_encode = _memory_used_target
         fsm.encode_temporal = encode_temporal_resized.__get__(fsm, type(fsm))
         return vae.encode(video_frames)
     finally:
         _restore_instance_attr(fsm, "encode_temporal", saved_encode_temporal)
         _restore_instance_attr(vae, "crop_input", saved_crop)
+        _restore_instance_attr(vae, "memory_used_encode", saved_mem_used)
 
 
 class MiniMaxH3ReferenceToVideoFast(io.ComfyNode):
@@ -1171,11 +1229,13 @@ class MiniMaxH3ReferenceToVideoFast(io.ComfyNode):
 
         ref_items = []
         pending_vae = []
+        source_keys: dict[int, object] = {}
 
         # 1. Prep reference images
         for img in (ref_images or {}).values():
             if img is None:
                 continue
+            img_src_key = getattr(img, "_minimax_source_key", None)
             h, w = img.shape[1], img.shape[2]
             if ref_image_size == "match":
                 scale = min(1.0, math.sqrt((width * height) / (w * h)))
@@ -1184,6 +1244,8 @@ class MiniMaxH3ReferenceToVideoFast(io.ComfyNode):
             tw = max(CANVAS_MULTIPLE, round(w * scale / CANVAS_MULTIPLE) * CANVAS_MULTIPLE)
             th = max(CANVAS_MULTIPLE, round(h * scale / CANVAS_MULTIPLE) * CANVAS_MULTIPLE)
             resized = _resize_fast(img[:1], tw, th, mode=resize_mode)
+            if img_src_key is not None:
+                source_keys[id(resized)] = (img_src_key, "img", tw, th)
             ref_items.append({"type": "image", "data": resized})
             if vae is not None:
                 pending_vae.append(("image", resized, th // 16, tw // 16, None))
@@ -1193,6 +1255,7 @@ class MiniMaxH3ReferenceToVideoFast(io.ComfyNode):
         for name, video_frames in (ref_videos or {}).items():
             if video_frames is None:
                 continue
+            vid_src_key = getattr(video_frames, "_minimax_source_key", None)
             soundtrack = ref_video_audios.get("ref_video_audio_" + name.rsplit("_", 1)[-1])
             n = min(video_frames.shape[0], frame_count)
             if n < 5:
@@ -1200,6 +1263,8 @@ class MiniMaxH3ReferenceToVideoFast(io.ComfyNode):
             while n % 17 != 5:
                 n -= 1
             trimmed = video_frames[:n]
+            if vid_src_key is not None:
+                source_keys[id(trimmed)] = (vid_src_key, n)
 
             vh, vw = trimmed.shape[1], trimmed.shape[2]
             cw, ch = adapt_canvas(vw, vh)
@@ -1292,16 +1357,27 @@ class MiniMaxH3ReferenceToVideoFast(io.ComfyNode):
         # Pre-check CPU latent cache before entering _fast_vae_context so a full hit
         # avoids staging/loading MiniMaxH3VideoVAE into VRAM altogether.
         cached_results: dict[tuple[int, str], tuple[tuple, torch.Tensor | None]] = {}
+        fp_memo: dict[int, str] = {}
+        missing_items: list[tuple] = []
         cache_hits = 0
         cache_total = 0
         has_vae_miss = False
+
+        def _memo_fp(data: torch.Tensor) -> str:
+            did = id(data)
+            fp = fp_memo.get(did)
+            if fp is None:
+                fp = _tensor_fingerprint(data, source_key=source_keys.get(did))
+                fp_memo[did] = fp
+            return fp
+
         if vae is not None:
             pre_seen_first_video = False
             for idx, item in enumerate(pending_vae):
                 kind = item[0]
                 if kind == "image":
                     _, data, lh, lw, _ = item
-                    key = _vae_cache_key("image", data, lw * 16, lh * 16, vae, vae_tiling, vae_fp16_accum)
+                    key = _vae_cache_key("image", data, lw * 16, lh * 16, vae, vae_tiling, vae_fp16_accum, fingerprint=_memo_fp(data))
                     hit = _vae_cache_get(key, vae)
                     cached_results[(idx, "main")] = (key, hit)
                     cache_total += 1
@@ -1309,9 +1385,11 @@ class MiniMaxH3ReferenceToVideoFast(io.ComfyNode):
                         cache_hits += 1
                     else:
                         has_vae_miss = True
+                        missing_items.append(("image", data, lh, lw))
                 elif kind == "video":
                     _, data, lh, lw, audio, cw, ch = item
-                    key = _vae_cache_key("video", data, cw, ch, vae, vae_tiling, vae_fp16_accum)
+                    fp = _memo_fp(data)
+                    key = _vae_cache_key("video", data, cw, ch, vae, vae_tiling, vae_fp16_accum, fingerprint=fp)
                     hit = _vae_cache_get(key, vae)
                     cached_results[(idx, "main")] = (key, hit)
                     cache_total += 1
@@ -1319,10 +1397,11 @@ class MiniMaxH3ReferenceToVideoFast(io.ComfyNode):
                         cache_hits += 1
                     else:
                         has_vae_miss = True
+                        missing_items.append(("video", data, ch // 16, cw // 16))
                     if not pre_seen_first_video:
                         pre_seen_first_video = True
                         if (cw, ch) != (width, height) and encode_inpaint_latent:
-                            ikey = _vae_cache_key("video", data, width, height, vae, vae_tiling, vae_fp16_accum)
+                            ikey = _vae_cache_key("video", data, width, height, vae, vae_tiling, vae_fp16_accum, fingerprint=fp)
                             ihit = _vae_cache_get(ikey, vae)
                             cached_results[(idx, "inpaint")] = (ikey, ihit)
                             cache_total += 1
@@ -1330,10 +1409,16 @@ class MiniMaxH3ReferenceToVideoFast(io.ComfyNode):
                                 cache_hits += 1
                             else:
                                 has_vae_miss = True
+                                missing_items.append(("video", data, height // 16, width // 16))
 
         _check_interrupted()
+        reserve_bytes = (
+            _estimate_vae_reserve_bytes(missing_items, vae_tiling, vae_tile_batch, getattr(vae, "vae_dtype", None))
+            if has_vae_miss
+            else None
+        )
         vae_ctx = (
-            _fast_vae_context(vae, vae_tiling, vae_tile_batch, vae_fp16_accum, stats)
+            _fast_vae_context(vae, vae_tiling, vae_tile_batch, vae_fp16_accum, stats, reserve_bytes=reserve_bytes)
             if has_vae_miss
             else contextlib.nullcontext()
         )
