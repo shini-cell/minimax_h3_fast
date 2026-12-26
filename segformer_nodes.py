@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import time
+import numpy as np
 import torch
 import torch.nn.functional as F
 import comfy.model_management
@@ -21,7 +22,6 @@ try:
         get_cache_root,
         load_packed_masks,
         make_cache_ui,
-        resize_mask_chunked,
         save_packed_masks,
         unwrap_multicombo,
         video_identity,
@@ -36,7 +36,6 @@ except ImportError:
         get_cache_root,
         load_packed_masks,
         make_cache_ui,
-        resize_mask_chunked,
         save_packed_masks,
         unwrap_multicombo,
         video_identity,
@@ -245,6 +244,116 @@ def _load_segformer_model(model_name: str):
     return model
 
 
+def build_segformer_masks_from_preds(
+    preds_u8: torch.Tensor,
+    class_ids: list[int],
+    *,
+    protect_class_ids: list[int] | None = None,
+    target_frames: int = 0,
+    out_size: tuple[int, int] | None = None,
+    device: torch.device | None = None,
+) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+    """Reconstruct mask (and optional protect_mask) from [N, ih, iw] uint8 argmax class IDs; include wins."""
+    n, ih, iw = int(preds_u8.shape[0]), int(preds_u8.shape[1]), int(preds_u8.shape[2])
+    oh, ow = (int(out_size[0]), int(out_size[1])) if out_size is not None else (ih, iw)
+    need_resize = (ih, iw) != (oh, ow)
+    final_n = int(target_frames) if target_frames > n else n
+    idev = device if device is not None else comfy.model_management.intermediate_device()
+    want_protect = bool(protect_class_ids)
+    out = torch.zeros((final_n, oh, ow), dtype=torch.float32, device=idev)
+    prot = torch.zeros((final_n, oh, ow), dtype=torch.float32, device=idev) if want_protect else None
+    if n == 0 or (not class_ids and not want_protect):
+        return (out, prot) if want_protect else out
+
+    lut = np.zeros(256, dtype=bool)
+    for cid in class_ids:
+        if 0 <= cid < 256:
+            lut[cid] = True
+    prot_lut: np.ndarray | None = None
+    if want_protect:
+        prot_lut = np.zeros(256, dtype=bool)
+        for cid in protect_class_ids or ():
+            if cid not in class_ids and 0 <= cid < 256:
+                prot_lut[cid] = True
+
+    preds_np = preds_u8.detach().cpu().numpy()
+
+    def _to_out(arr_b: np.ndarray) -> torch.Tensor:
+        t = torch.from_numpy(arr_b).to(dtype=torch.float32)
+        if need_resize:
+            t = F.interpolate(t.unsqueeze(1), size=(oh, ow), mode="bilinear", align_corners=False)[:, 0]
+        return t.to(device=idev)
+
+    for s in range(0, n, 16):
+        e = min(s + 16, n)
+        p_c = preds_np[s:e]
+        if class_ids:
+            out[s:e] = _to_out(lut[p_c])
+        if want_protect and prot_lut is not None and prot is not None:
+            prot[s:e] = _to_out(prot_lut[p_c])
+
+    if 0 < n < final_n:
+        out[n:] = out[n - 1]
+        if want_protect and prot is not None:
+            prot[n:] = prot[n - 1]
+    return (out, prot) if want_protect else out
+
+
+def run_segformer_preds(
+    model,
+    image: torch.Tensor,
+    *,
+    infer_size: int = 512,
+    batch_size: int = 8,
+    active_frames: int = 0,
+    device: torch.device | None = None,
+    offload_to_cpu: bool = True,
+) -> torch.Tensor:
+    """Run batched SegFormer inference and return [eff_b, infer_size, infer_size] uint8 argmax class IDs on CPU."""
+    b = int(image.shape[0])
+    eff_b = b if not active_frames or active_frames <= 0 else min(int(active_frames), b)
+    if eff_b == 0:
+        return torch.empty((0, infer_size, infer_size), dtype=torch.uint8)
+
+    run_device = device if device is not None else comfy.model_management.get_torch_device()
+    run_dtype = torch.float16 if run_device.type == "cuda" else torch.float32
+    mean = torch.tensor(_IMAGENET_MEAN, device=run_device, dtype=torch.float32).view(1, 3, 1, 1)
+    std = torch.tensor(_IMAGENET_STD, device=run_device, dtype=torch.float32).view(1, 3, 1, 1)
+    preds_u8 = torch.empty((eff_b, infer_size, infer_size), dtype=torch.uint8)
+
+    pbar = comfy.utils.ProgressBar(eff_b)
+    comfy.model_management.free_memory(int(1.5 * 1024**3), run_device)
+    model.to(device=run_device, dtype=run_dtype)
+    try:
+        with torch.inference_mode():
+            bs = max(1, int(batch_size))
+            for start in range(0, eff_b, bs):
+                comfy.model_management.throw_exception_if_processing_interrupted()
+                end = min(start + bs, eff_b)
+
+                chunk = image[start:end, :, :, :3].to(device=run_device, dtype=torch.float32).movedim(-1, 1)
+                if (int(chunk.shape[2]), int(chunk.shape[3])) != (infer_size, infer_size):
+                    chunk = F.interpolate(
+                        chunk, size=(infer_size, infer_size), mode="bilinear", align_corners=False
+                    )
+                chunk = ((chunk - mean) / std).to(dtype=run_dtype)
+
+                logits = model(pixel_values=chunk).logits
+                del chunk
+                if (int(logits.shape[2]), int(logits.shape[3])) != (infer_size, infer_size):
+                    logits = F.interpolate(logits, size=(infer_size, infer_size), mode="bilinear", align_corners=False)
+                preds_u8[start:end].copy_(logits.argmax(dim=1).to(torch.uint8), non_blocking=False)
+                del logits
+                pbar.update(end - start)
+    finally:
+        if offload_to_cpu:
+            # Keep cached weights in run_dtype on CPU (~2x less RAM vs fp32).
+            model.to(device="cpu")
+        if run_device.type == "cuda":
+            comfy.model_management.soft_empty_cache()
+    return preds_u8
+
+
 def run_segformer_masks(
     model,
     image: torch.Tensor,
@@ -260,71 +369,33 @@ def run_segformer_masks(
 ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
     """Run batched SegFormer inference and return [B, H, W] float32 mask (or (mask, protect_mask))."""
     b, h, w = int(image.shape[0]), int(image.shape[1]), int(image.shape[2])
-    out_h, out_w = (infer_size, infer_size) if output_native_res else (h, w)
-    idev = comfy.model_management.intermediate_device()
-    eff_b = b if not active_frames or active_frames <= 0 else min(active_frames, b)
+    out_size = None if output_native_res else (h, w)
+    eff_b = b if not active_frames or active_frames <= 0 else min(int(active_frames), b)
     want_protect = bool(protect_class_ids)
-    out = torch.zeros((b, out_h, out_w), dtype=torch.float32, device=idev)
-    prot = torch.zeros((b, out_h, out_w), dtype=torch.float32, device=idev) if want_protect else None
     if eff_b == 0 or (not class_ids and not want_protect):
-        return (out, prot) if want_protect else out
-
-    run_device = device if device is not None else comfy.model_management.get_torch_device()
-    use_fp16 = run_device.type == "cuda"
-    run_dtype = torch.float16 if use_fp16 else torch.float32
-
-    all_ids = class_ids + (protect_class_ids or [])
-    num_labels = max(int(getattr(getattr(model, "config", None), "num_labels", max(all_ids) + 1)), max(all_ids) + 1)
-    lut = torch.zeros(num_labels, dtype=torch.bool, device=run_device)
-    if class_ids:
-        lut[torch.tensor(class_ids, dtype=torch.long, device=run_device)] = True
-    prot_lut = None
-    if want_protect:
-        prot_lut = torch.zeros(num_labels, dtype=torch.bool, device=run_device)
-        prot_lut[torch.tensor(protect_class_ids, dtype=torch.long, device=run_device)] = True
-
-    mean = torch.tensor(_IMAGENET_MEAN, device=run_device, dtype=torch.float32).view(1, 3, 1, 1)
-    std = torch.tensor(_IMAGENET_STD, device=run_device, dtype=torch.float32).view(1, 3, 1, 1)
-
-    pbar = comfy.utils.ProgressBar(eff_b)
-    comfy.model_management.free_memory(int(1.5 * 1024**3), run_device)
-    model.to(device=run_device, dtype=run_dtype)
-    try:
-        with torch.inference_mode():
-            for start in range(0, eff_b, max(1, int(batch_size))):
-                comfy.model_management.throw_exception_if_processing_interrupted()
-                end = min(start + max(1, int(batch_size)), eff_b)
-
-                chunk = image[start:end, :, :, :3].to(device=run_device, dtype=torch.float32).movedim(-1, 1)
-                if (int(chunk.shape[2]), int(chunk.shape[3])) != (infer_size, infer_size):
-                    chunk = F.interpolate(
-                        chunk, size=(infer_size, infer_size), mode="bilinear", align_corners=False
-                    )
-                chunk = ((chunk - mean) / std).to(dtype=run_dtype)
-
-                logits = model(pixel_values=chunk).logits
-                del chunk
-                if (int(logits.shape[2]), int(logits.shape[3])) != (out_h, out_w):
-                    logits = F.interpolate(logits, size=(out_h, out_w), mode="bilinear", align_corners=False)
-                preds = logits.argmax(dim=1)
-                del logits
-                if class_ids:
-                    out[start:end] = lut[preds].float().to(idev)
-                if want_protect:
-                    prot[start:end] = prot_lut[preds].float().to(idev)
-                pbar.update(end - start)
-    finally:
-        if offload_to_cpu:
-            # Keep cached weights in run_dtype on CPU (~2x less RAM vs fp32).
-            model.to(device="cpu")
-        if run_device.type == "cuda":
-            comfy.model_management.soft_empty_cache()
-
-    if 0 < eff_b < b:
-        out[eff_b:] = out[eff_b - 1]
-        if want_protect:
-            prot[eff_b:] = prot[eff_b - 1]
-    return (out, prot) if want_protect else out
+        return build_segformer_masks_from_preds(
+            torch.empty((0, infer_size, infer_size), dtype=torch.uint8),
+            class_ids,
+            protect_class_ids=protect_class_ids,
+            target_frames=b,
+            out_size=out_size,
+        )
+    preds_u8 = run_segformer_preds(
+        model,
+        image,
+        infer_size=infer_size,
+        batch_size=batch_size,
+        active_frames=active_frames,
+        device=device,
+        offload_to_cpu=offload_to_cpu,
+    )
+    return build_segformer_masks_from_preds(
+        preds_u8,
+        class_ids,
+        protect_class_ids=protect_class_ids,
+        target_frames=b,
+        out_size=out_size,
+    )
 
 
 class SegFormerClothesFast(io.ComfyNode):
@@ -483,6 +554,7 @@ class SegFormerClothesFast(io.ComfyNode):
             return io.NodeOutput(zeros, zeros.clone(), ui=make_cache_ui("off", (time.perf_counter() - t0) * 1000.0))
 
         eff_b = b if not active_frames or active_frames <= 0 else min(int(active_frames), b)
+        out_size = None if output_native_res else (h, w)
         cpath: str | None = None
         if disk_cache:
             vid_id = video_identity(
@@ -501,23 +573,35 @@ class SegFormerClothesFast(io.ComfyNode):
                         "vid": vid_id,
                         "model": model,
                         "infer_size": sz,
-                        "class_ids": class_ids,
-                        "protect_class_ids": protect_class_ids,
-                        "active_frames": int(active_frames),
                         "run_dtype": run_dtype,
+                        "active_frames": int(active_frames),
+                        "fmt": "class_map_v1",
                     },
                 )
                 cpath = cache_path("SegFormerClothesFast", key)
-                loaded = load_packed_masks(cpath, out_size=None if output_native_res else (h, w), target_frames=b)
+                loaded = load_packed_masks(cpath, target_frames=b)
                 if loaded is not None:
                     got, _ = loaded
-                    if "mask" in got and (not protect_class_ids or "protect_mask" in got):
-                        m = got["mask"].to(device=idev)
-                        pm = (
-                            got["protect_mask"].to(device=idev)
-                            if protect_class_ids
-                            else torch.zeros((b, oh, ow), dtype=torch.float32, device=idev)
+                    preds_cached = got.get("preds")
+                    if (
+                        isinstance(preds_cached, torch.Tensor)
+                        and preds_cached.dtype == torch.uint8
+                        and preds_cached.ndim == 3
+                        and tuple(preds_cached.shape) == (eff_b, sz, sz)
+                    ):
+                        res = build_segformer_masks_from_preds(
+                            preds_cached,
+                            class_ids,
+                            protect_class_ids=protect_class_ids,
+                            target_frames=b,
+                            out_size=out_size,
+                            device=idev,
                         )
+                        if protect_class_ids:
+                            m, pm = res
+                        else:
+                            m = res
+                            pm = torch.zeros((b, oh, ow), dtype=torch.float32, device=idev)
                         return io.NodeOutput(
                             m,
                             pm,
@@ -526,25 +610,15 @@ class SegFormerClothesFast(io.ComfyNode):
 
         global _MODEL_CACHE
         seg_model = _load_segformer_model(model)
-        infer_native = True if cpath is not None else output_native_res
         try:
-            res = run_segformer_masks(
+            preds_u8 = run_segformer_preds(
                 seg_model,
                 image,
-                class_ids,
-                protect_class_ids=protect_class_ids,
                 infer_size=sz,
                 batch_size=batch_size,
                 active_frames=active_frames,
-                output_native_res=infer_native,
                 offload_to_cpu=keep_model_cached,
             )
-            if protect_class_ids:
-                masks, protect_mask = res
-            else:
-                masks = res
-                p_oh, p_ow = (sz, sz) if infer_native else (h, w)
-                protect_mask = torch.zeros((b, p_oh, p_ow), dtype=torch.float32, device=idev)
         finally:
             if not keep_model_cached:
                 _MODEL_CACHE = None
@@ -555,17 +629,26 @@ class SegFormerClothesFast(io.ComfyNode):
                 comfy.model_management.soft_empty_cache()
 
         if cpath is not None:
-            to_save = {"mask": masks[:eff_b]}
-            if protect_class_ids:
-                to_save["protect_mask"] = protect_mask[:eff_b]
-            save_packed_masks(cpath, to_save, meta={"saved_n": eff_b}, prune_base_dir=get_cache_root())
-            if not output_native_res and (sz, sz) != (h, w):
-                masks = resize_mask_chunked(masks, (h, w))
-                protect_mask = (
-                    resize_mask_chunked(protect_mask, (h, w))
-                    if protect_class_ids
-                    else torch.zeros((b, h, w), dtype=torch.float32, device=idev)
-                )
+            save_packed_masks(
+                cpath,
+                {"preds": preds_u8},
+                meta={"saved_n": eff_b, "fmt": "class_map_v1"},
+                compress_u8=True,
+                prune_base_dir=get_cache_root(),
+            )
+        res = build_segformer_masks_from_preds(
+            preds_u8,
+            class_ids,
+            protect_class_ids=protect_class_ids,
+            target_frames=b,
+            out_size=out_size,
+            device=idev,
+        )
+        if protect_class_ids:
+            masks, protect_mask = res
+        else:
+            masks = res
+            protect_mask = torch.zeros((b, oh, ow), dtype=torch.float32, device=idev)
         status = "miss" if cpath is not None else "off"
         return io.NodeOutput(
             masks,
