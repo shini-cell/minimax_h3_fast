@@ -2,6 +2,8 @@
 
 Drop-in fast ComfyUI custom nodes for **MiniMax H3 Reference-to-Video / Inpainting**, **zero-prompt garment/accessory masking** (`ForegroundGateFast`, `Sapiens2SegFast`, `RFDetrAccessoryFast`, `SegFormerClothesFast`), **native SAM 3.1 detection**, and **low-RAM streaming video/mask I/O**. All optimizations are scoped to node execution with zero ComfyUI core edits.
 
+**Jump to:** [Nodes](#nodes) · [Caching Overview](#caching-overview) · [Mask Disk Cache](#per-node-mask-disk-cache-disk_cachetrue) · [Progress Bars](#node-progress-bars) · [UI Controls](#ui-controls--status-indicators) · [Installation](#installation) · [Requirements](#requirements) · [Breaking Changes (v4.0.0)](#breaking-changes-in-v400) · [(v3.0.0)](#breaking-changes-in-v300)
+
 ## Breaking Changes in `v4.0.0`
 
 - **Schema cleanups:**
