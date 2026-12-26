@@ -44,14 +44,14 @@ def test_fg_gate_cache_hit_skips_decode_yolo_sam3_and_reapplies_feather(tmp_path
         called["decode"] += 1
         return np.zeros((4, 24, 32, 3), dtype=np.uint8)
 
-    def _fake_yolo_mask(ym, frame, imgsz=640, conf=0.25):
-        m = np.zeros(frame.shape[:2], dtype=bool)
-        m[6:18, 8:24] = True
+    def _fake_yolo_masks(ym, frame, imgsz=640, conf=0.25, target_mode="center_largest"):
+        m = np.zeros((1, frame.shape[0], frame.shape[1]), dtype=bool)
+        m[0, 6:18, 8:24] = True
         return m
 
     monkeypatch.setattr(foreground_gate_nodes, "_load_video_u8", _fake_decode)
     monkeypatch.setattr(foreground_gate_nodes, "_load_yolo", lambda path, use_cache: called.__setitem__("yolo", called["yolo"] + 1) or object())
-    monkeypatch.setattr(foreground_gate_nodes, "_yolo_f0_person_mask", _fake_yolo_mask)
+    monkeypatch.setattr(foreground_gate_nodes, "_yolo_person_masks", _fake_yolo_masks)
     monkeypatch.setattr(foreground_gate_nodes, "probe_video", lambda path: {"width": 32, "height": 24})
 
     out1 = ForegroundGateFast.execute(
@@ -95,7 +95,11 @@ def test_fg_gate_cache_empty_f0_and_stride(tmp_path, monkeypatch):
     model = _make_fake_sam3(called)
     monkeypatch.setattr(foreground_gate_nodes, "_load_video_u8", lambda *a, **kw: np.zeros((4, 24, 32, 3), dtype=np.uint8))
     monkeypatch.setattr(foreground_gate_nodes, "_load_yolo", lambda path, use_cache: called.__setitem__("yolo", called["yolo"] + 1) or object())
-    monkeypatch.setattr(foreground_gate_nodes, "_yolo_f0_person_mask", lambda ym, frame, imgsz=640, conf=0.25: np.zeros(frame.shape[:2], dtype=bool))
+    monkeypatch.setattr(
+        foreground_gate_nodes,
+        "_yolo_person_masks",
+        lambda ym, frame, imgsz=640, conf=0.25, target_mode="center_largest": np.zeros((0, frame.shape[0], frame.shape[1]), dtype=bool),
+    )
     monkeypatch.setattr(foreground_gate_nodes, "probe_video", lambda path: {"width": 32, "height": 24})
 
     out1 = ForegroundGateFast.execute(model=model, source_video_path=str(vid), frame_stride=1, disk_cache=True)[0]
@@ -120,13 +124,13 @@ def test_fg_gate_cache_with_image_tensor_input(tmp_path, monkeypatch):
     called = {"yolo": 0, "sam3": 0}
     model = _make_fake_sam3(called)
 
-    def _fake_yolo_mask(ym, frame, imgsz=640, conf=0.25):
-        m = np.zeros(frame.shape[:2], dtype=bool)
-        m[4:20, 6:26] = True
+    def _fake_yolo_masks(ym, frame, imgsz=640, conf=0.25, target_mode="center_largest"):
+        m = np.zeros((1, frame.shape[0], frame.shape[1]), dtype=bool)
+        m[0, 4:20, 6:26] = True
         return m
 
     monkeypatch.setattr(foreground_gate_nodes, "_load_yolo", lambda path, use_cache: called.__setitem__("yolo", called["yolo"] + 1) or object())
-    monkeypatch.setattr(foreground_gate_nodes, "_yolo_f0_person_mask", _fake_yolo_mask)
+    monkeypatch.setattr(foreground_gate_nodes, "_yolo_person_masks", _fake_yolo_masks)
 
     img1 = torch.zeros((4, 24, 32, 3), dtype=torch.float32)
     out1 = ForegroundGateFast.execute(
@@ -190,7 +194,11 @@ def test_fg_gate_caps_4k_and_1080p_source_decode_at_1008(tmp_path, monkeypatch):
     model = _make_fake_sam3(called)
     monkeypatch.setattr(foreground_gate_nodes, "_load_video_u8", _fake_decode)
     monkeypatch.setattr(foreground_gate_nodes, "_load_yolo", lambda path, use_cache: called.__setitem__("yolo", called["yolo"] + 1) or object())
-    monkeypatch.setattr(foreground_gate_nodes, "_yolo_f0_person_mask", lambda ym, frame, imgsz=640, conf=0.25: np.ones(frame.shape[:2], dtype=bool))
+    monkeypatch.setattr(
+        foreground_gate_nodes,
+        "_yolo_person_masks",
+        lambda ym, frame, imgsz=640, conf=0.25, target_mode="center_largest": np.ones((1, frame.shape[0], frame.shape[1]), dtype=bool),
+    )
 
     out1 = ForegroundGateFast.execute(model=model, source_video_path=str(vid), backward_fix_frames=0, disk_cache=True)[0]
     assert seen_dims == [(1008, 568)]
@@ -209,11 +217,13 @@ def test_fg_gate_v3_visibility_and_tooltips():
     schema = ForegroundGateFast.define_schema()
     inputs = {i.id: i for i in schema.inputs}
 
-    visible = {"model", "image", "source_video_path", "yolo_model", "yolo_imgsz", "yolo_conf"}
+    visible = {"model", "image", "source_video_path", "yolo_model", "yolo_imgsz", "yolo_conf", "target_mode"}
     assert {k for k, v in inputs.items() if not getattr(v, "advanced", False)} == visible
     assert all(getattr(inputs[k], "advanced", False) is True for k in inputs if k not in visible)
     assert inputs["skip_fill_holes"].default is True
     assert inputs["disk_cache"].default is True
+    assert inputs["reseed_on_empty"].default is True
+    assert inputs["reseed_on_shot_cut"].default is False
 
 
 def test_fg_gate_empty_backward_seed_preserves_forward_masks(monkeypatch):
@@ -238,8 +248,8 @@ def test_fg_gate_empty_backward_seed_preserves_forward_masks(monkeypatch):
     monkeypatch.setattr(foreground_gate_nodes, "_load_yolo", lambda path, use_cache: object())
     monkeypatch.setattr(
         foreground_gate_nodes,
-        "_yolo_f0_person_mask",
-        lambda ym, frame, imgsz=640, conf=0.25: np.ones(frame.shape[:2], dtype=bool),
+        "_yolo_person_masks",
+        lambda ym, frame, imgsz=640, conf=0.25, target_mode="center_largest": np.ones((1, frame.shape[0], frame.shape[1]), dtype=bool),
     )
 
     img = torch.zeros((4, 16, 16, 3), dtype=torch.float32)
@@ -277,8 +287,8 @@ def test_fg_gate_empty_backward_result_does_not_wipe_forward_masks(monkeypatch):
     monkeypatch.setattr(foreground_gate_nodes, "_load_yolo", lambda path, use_cache: object())
     monkeypatch.setattr(
         foreground_gate_nodes,
-        "_yolo_f0_person_mask",
-        lambda ym, frame, imgsz=640, conf=0.25: np.ones(frame.shape[:2], dtype=bool),
+        "_yolo_person_masks",
+        lambda ym, frame, imgsz=640, conf=0.25, target_mode="center_largest": np.ones((1, frame.shape[0], frame.shape[1]), dtype=bool),
     )
 
     img = torch.zeros((4, 16, 16, 3), dtype=torch.float32)
@@ -338,7 +348,11 @@ def test_fg_gate_patches_uuid_cross_restart_and_invalidation(tmp_path, monkeypat
 
     monkeypatch.setattr(foreground_gate_nodes, "_load_video_u8", lambda *a, **kw: np.zeros((3, 16, 16, 3), dtype=np.uint8))
     monkeypatch.setattr(foreground_gate_nodes, "_load_yolo", lambda path, use_cache: called.__setitem__("yolo", called["yolo"] + 1) or object())
-    monkeypatch.setattr(foreground_gate_nodes, "_yolo_f0_person_mask", lambda ym, frame, imgsz=640, conf=0.25: np.ones(frame.shape[:2], dtype=bool))
+    monkeypatch.setattr(
+        foreground_gate_nodes,
+        "_yolo_person_masks",
+        lambda ym, frame, imgsz=640, conf=0.25, target_mode="center_largest": np.ones((1, frame.shape[0], frame.shape[1]), dtype=bool),
+    )
     monkeypatch.setattr(foreground_gate_nodes, "probe_video", lambda path: {"width": 16, "height": 16})
 
     ForegroundGateFast.execute(model=model, source_video_path=str(vid), backward_fix_frames=0, disk_cache=True)
@@ -381,10 +395,14 @@ def test_fg_gate_empty_image_batch_returns_zero_tensor(monkeypatch):
 def test_fg_gate_output_native_res_and_meta_hw_skips_probe(tmp_path, monkeypatch):
     schema = ForegroundGateFast.define_schema()
     inputs = list(schema.inputs)
-    assert inputs[-1].id == "output_native_res"
-    assert inputs[-1].default is False
-    assert inputs[-1].optional is True
-    assert inputs[-1].advanced is True
+    ids = [i.id for i in inputs]
+    onr_idx = ids.index("output_native_res")
+    assert inputs[onr_idx].default is False
+    assert inputs[onr_idx].optional is True
+    assert inputs[onr_idx].advanced is True
+    # Batch 3 inputs must be appended after output_native_res with optional=True to preserve widget indices.
+    assert ids[onr_idx + 1 :] == ["target_mode", "reseed_on_empty", "reseed_on_shot_cut"]
+    assert all(inputs[i].optional is True for i in range(onr_idx + 1, len(inputs)))
 
     vid = tmp_path / "clip_meta.mp4"
     vid.write_bytes(b"video-meta-bytes")
@@ -394,7 +412,11 @@ def test_fg_gate_output_native_res_and_meta_hw_skips_probe(tmp_path, monkeypatch
 
     monkeypatch.setattr(foreground_gate_nodes, "_load_video_u8", lambda *a, **kw: np.zeros((3, 1008, 568, 3), dtype=np.uint8))
     monkeypatch.setattr(foreground_gate_nodes, "_load_yolo", lambda path, use_cache: called.__setitem__("yolo", called["yolo"] + 1) or object())
-    monkeypatch.setattr(foreground_gate_nodes, "_yolo_f0_person_mask", lambda ym, frame, imgsz=640, conf=0.25: np.ones(frame.shape[:2], dtype=bool))
+    monkeypatch.setattr(
+        foreground_gate_nodes,
+        "_yolo_person_masks",
+        lambda ym, frame, imgsz=640, conf=0.25, target_mode="center_largest": np.ones((1, frame.shape[0], frame.shape[1]), dtype=bool),
+    )
     monkeypatch.setattr(
         foreground_gate_nodes,
         "probe_video",
@@ -439,3 +461,371 @@ def test_fg_gate_output_native_res_and_meta_hw_skips_probe(tmp_path, monkeypatch
     )[0]
     assert out_feathered.shape == (3, 1008, 568)
     assert called["probe"] == 0
+
+
+
+def _make_fake_yolo_multi(boxes_xyxy: list[tuple[float, float, float, float]], h: int = 100, w: int = 100):
+    masks_arr = np.zeros((len(boxes_xyxy), h, w), dtype=np.float32)
+    for i, (x0, y0, x1, y1) in enumerate(boxes_xyxy):
+        masks_arr[i, int(y0) : int(y1), int(x0) : int(x1)] = 1.0
+    boxes_t = torch.tensor(boxes_xyxy, dtype=torch.float32)
+    masks_t = torch.from_numpy(masks_arr)
+
+    class _FakeBoxes:
+        def __init__(self, xyxy):
+            self.xyxy = xyxy
+
+        def __len__(self):
+            return int(self.xyxy.shape[0])
+
+    class _FakeYolo:
+        def predict(self, img, **kwargs):
+            return [SimpleNamespace(boxes=_FakeBoxes(boxes_t), masks=SimpleNamespace(data=masks_t))]
+
+    return _FakeYolo()
+
+
+def test_yolo_person_masks_target_modes(monkeypatch):
+    import comfy.model_management as mm
+
+    monkeypatch.setattr(mm, "get_torch_device", lambda: torch.device("cpu"))
+    monkeypatch.setattr(mm, "free_memory", lambda nbytes, dev: None)
+
+    frame = np.zeros((100, 100, 3), dtype=np.uint8)
+    # 0: tiny far-left background speck (area=25, <0.15*max_area=300)
+    # 1: medium leftmost foreground person (area=800, x=20)
+    # 2: center-weighted person (area=1200, x=50 -> score=1200)
+    # 3: largest rightmost person (area=2000, x=90 -> score=2000*0.52=1040)
+    ym = _make_fake_yolo_multi(
+        [
+            (0, 45, 5, 50),
+            (10, 30, 30, 70),
+            (40, 20, 60, 80),
+            (80, 0, 100, 100),
+        ]
+    )
+    m_center = foreground_gate_nodes._yolo_person_masks(ym, frame, target_mode="center_largest")
+    assert m_center.shape == (1, 100, 100) and m_center[0, 50, 50] and not m_center[0, 50, 90]
+
+    m_largest = foreground_gate_nodes._yolo_person_masks(ym, frame, target_mode="largest")
+    assert m_largest.shape == (1, 100, 100) and m_largest[0, 50, 90]
+
+    # Ignores tiny speck at x=2 (< 0.15 * 2000), picks person 1 at x=20
+    m_left = foreground_gate_nodes._yolo_person_masks(ym, frame, target_mode="leftmost")
+    assert m_left.shape == (1, 100, 100) and m_left[0, 50, 20] and not m_left[0, 47, 2]
+
+    m_right = foreground_gate_nodes._yolo_person_masks(ym, frame, target_mode="rightmost")
+    assert m_right.shape == (1, 100, 100) and m_right[0, 50, 90]
+
+    # all_foreground keeps >= 0.35 * 2000 = 700 -> indices 3, 2, 1 sorted descending
+    m_all = foreground_gate_nodes._yolo_person_masks(ym, frame, target_mode="all_foreground")
+    assert m_all.shape == (3, 100, 100)
+    assert m_all[0, 50, 90] and m_all[1, 50, 50] and m_all[2, 50, 20]
+
+    # Capped at SAM 3.1 multiplex limit (16)
+    boxes_20 = [(i * 4, 10, i * 4 + 4, 50) for i in range(20)]
+    ym20 = _make_fake_yolo_multi(boxes_20, h=100, w=100)
+    m_cap = foreground_gate_nodes._yolo_person_masks(ym20, frame, target_mode="all_foreground")
+    assert m_cap.shape == (16, 100, 100)
+
+
+def test_fg_gate_all_foreground_multi_object_backward_fix_and_union(monkeypatch):
+    seen_calls: list[tuple[str, int, int]] = []
+
+    class _FakeDiffusion:
+        def forward_video(self, images, initial_masks, max_objects=0, **kwargs):
+            n = int(images.shape[0])
+            k = int(initial_masks.shape[0])
+            assert max_objects == k
+            if not seen_calls:
+                seen_calls.append(("fwd", n, k))
+                raw = torch.zeros((n, 2, 16, 16), dtype=torch.float32)
+                raw[:, 0, 2:6, 2:6] = 1.0  # object 0 survives all frames
+                raw[:3, 1, 10:14, 10:14] = 1.0  # object 1 vanishes before seed_idx=3
+                return {"packed_masks": pack_masks(raw)}
+            seen_calls.append(("rev", n, k))
+            raw_rev = torch.zeros((n, 1, 16, 16), dtype=torch.float32)
+            raw_rev[:, 0, 2:8, 2:8] = 1.0  # expanded drape for surviving object 0
+            return {"packed_masks": pack_masks(raw_rev)}
+
+    model = SimpleNamespace(
+        model=SimpleNamespace(diffusion_model=_FakeDiffusion(), model_config=SimpleNamespace(), get_dtype=lambda: torch.float32),
+        cached_patcher_init=(None, ("sam3.1.safetensors",)),
+    )
+    two_masks = np.zeros((2, 16, 16), dtype=bool)
+    two_masks[0, 2:6, 2:6] = True
+    two_masks[1, 10:14, 10:14] = True
+    monkeypatch.setattr(foreground_gate_nodes, "_load_yolo", lambda path, use_cache: object())
+    monkeypatch.setattr(
+        foreground_gate_nodes,
+        "_yolo_person_masks",
+        lambda ym, frame, imgsz=640, conf=0.25, target_mode="center_largest": two_masks,
+    )
+
+    out = ForegroundGateFast.execute(
+        model=model,
+        image=torch.zeros((6, 16, 16, 3), dtype=torch.float32),
+        target_mode="all_foreground",
+        backward_fix_frames=4,
+        reseed_on_empty=False,
+        disk_cache=False,
+    )[0]
+    assert seen_calls == [("fwd", 6, 2), ("rev", 4, 1)]
+    assert out.shape == (6, 16, 16)
+    # Surviving object 0 gets expanded backward-fix pixels on f0
+    assert float(out[0, 7, 7]) == 1.0
+    # Vanished object 1 is preserved on f0..f2 when k_active < orig_k
+    assert float(out[0, 12, 12]) == 1.0
+    assert float(out[2, 12, 12]) == 1.0
+    assert float(out[3, 12, 12]) == 0.0
+
+
+def test_fg_gate_empty_intro_recovery_coarse_to_fine(monkeypatch):
+    probed_luma: list[int] = []
+    sam_lens: list[int] = []
+
+    class _FakeDiffusion:
+        def forward_video(self, images, initial_masks, **kwargs):
+            n = int(images.shape[0])
+            sam_lens.append(n)
+            raw = torch.zeros((n, 1, 16, 16), dtype=torch.float32)
+            raw[:, 0, 4:12, 4:12] = 1.0
+            return {"packed_masks": pack_masks(raw)}
+
+    model = SimpleNamespace(
+        model=SimpleNamespace(diffusion_model=_FakeDiffusion(), model_config=SimpleNamespace(), get_dtype=lambda: torch.float32),
+        cached_patcher_init=(None, ("sam3.1.safetensors",)),
+    )
+
+    def _fake_yolo(ym, frame, imgsz=640, conf=0.25, target_mode="center_largest"):
+        t = int(frame[0, 0, 0])
+        probed_luma.append(t)
+        if t >= 10:
+            m = np.zeros((1, frame.shape[0], frame.shape[1]), dtype=bool)
+            m[0, 4:12, 4:12] = True
+            return m
+        return np.zeros((0, frame.shape[0], frame.shape[1]), dtype=bool)
+
+    monkeypatch.setattr(foreground_gate_nodes, "_load_yolo", lambda path, use_cache: object())
+    monkeypatch.setattr(foreground_gate_nodes, "_yolo_person_masks", _fake_yolo)
+
+    # Encode frame index in pixel[0,0,0]
+    frames = torch.arange(20, dtype=torch.float32).view(20, 1, 1, 1).expand(20, 16, 16, 3) / 255.0
+    out = ForegroundGateFast.execute(
+        model=model,
+        image=frames,
+        backward_fix_frames=0,
+        reseed_on_empty=True,
+        disk_cache=False,
+    )[0]
+    # Coarse stride=4 probes 0, 4, 8, 12 (hit), then refines 9 (empty), 10 (hit)
+    assert probed_luma == [0, 4, 8, 12, 9, 10]
+    assert sam_lens == [10]
+    assert float(out[:10].sum()) == 0.0
+    assert float(out[10:, 8, 8].mean()) == 1.0
+
+
+def test_fg_gate_midtrack_abort_hook_and_lazy_yolo_reload(monkeypatch):
+    from comfy.ldm.sam3 import tracker as sam3_tracker
+
+    yolo_loads = {"n": 0}
+    processed_luma: list[list[int]] = []
+
+    class _FakeDiffusion:
+        # Presence of track_video_with_detection enables the pack_masks early-abort hook
+        tracker = SimpleNamespace(track_video_with_detection=True)
+
+        def forward_video(self, images, initial_masks, **kwargs):
+            n = int(images.shape[0])
+            run_id = len(processed_luma)
+            seen: list[int] = []
+            processed_luma.append(seen)
+            out_frames: list[torch.Tensor] = []
+            for i in range(n):
+                t = int(round(float(images[i][0, 0, 0, 0]) * 255.0))
+                seen.append(t)
+                frame_m = torch.zeros((1, 16, 16), dtype=torch.float32)
+                # First pass drops empty at t=5..end; second pass (reseeded at t=12) tracks cleanly
+                if run_id > 0 or t < 5:
+                    frame_m[0, 4:12, 4:12] = 1.0
+                out_frames.append(sam3_tracker.pack_masks(frame_m))
+            return {"packed_masks": torch.stack(out_frames, dim=0)}
+
+    model = SimpleNamespace(
+        model=SimpleNamespace(diffusion_model=_FakeDiffusion(), model_config=SimpleNamespace(), get_dtype=lambda: torch.float32),
+        cached_patcher_init=(None, ("sam3.1.safetensors",)),
+    )
+
+    def _fake_yolo(ym, frame, imgsz=640, conf=0.25, target_mode="center_largest"):
+        t = int(frame[0, 0, 0])
+        if t == 0 or t >= 12:
+            m = np.zeros((1, frame.shape[0], frame.shape[1]), dtype=bool)
+            m[0, 4:12, 4:12] = True
+            return m
+        return np.zeros((0, frame.shape[0], frame.shape[1]), dtype=bool)
+
+    monkeypatch.setattr(foreground_gate_nodes, "_load_yolo", lambda path, use_cache: yolo_loads.__setitem__("n", yolo_loads["n"] + 1) or object())
+    monkeypatch.setattr(foreground_gate_nodes, "_yolo_person_masks", _fake_yolo)
+
+    frames = torch.arange(20, dtype=torch.float32).view(20, 1, 1, 1).expand(20, 16, 16, 3) / 255.0
+    out = ForegroundGateFast.execute(
+        model=model,
+        image=frames,
+        backward_fix_frames=0,
+        reseed_on_empty=True,
+        keep_model_cached=False,
+        disk_cache=False,
+    )[0]
+    # Pass 0 MUST abort at t=8 (4 empty frames: 5,6,7,8) without processing tail 9..19!
+    assert processed_luma[0] == [0, 1, 2, 3, 4, 5, 6, 7, 8]
+    # Reseeded pass 1 starts at t=12 and runs to t=19
+    assert processed_luma[1] == [12, 13, 14, 15, 16, 17, 18, 19]
+    assert yolo_loads["n"] == 2
+    assert float(out[:5, 8, 8].mean()) == 1.0
+    assert float(out[5:12].sum()) == 0.0
+    assert float(out[12:, 8, 8].mean()) == 1.0
+
+
+def test_fg_gate_postpass_fallback_and_max_reseeds_cap(monkeypatch):
+    calls: list[int] = []
+
+    class _FakeDiffusion:
+        # No .tracker -> bypasses pack_masks abort hook and tests post-pass fallback
+        def forward_video(self, images, initial_masks, **kwargs):
+            n = int(images.shape[0])
+            calls.append(n)
+            raw = torch.zeros((n, 1, 16, 16), dtype=torch.float32)
+            # Only frame 0 valid; remaining frames empty -> triggers reseed on every pass
+            raw[0, 0, 4:12, 4:12] = 1.0
+            return {"packed_masks": pack_masks(raw)}
+
+    model = SimpleNamespace(
+        model=SimpleNamespace(diffusion_model=_FakeDiffusion(), model_config=SimpleNamespace(), get_dtype=lambda: torch.float32),
+        cached_patcher_init=(None, ("sam3.1.safetensors",)),
+    )
+    monkeypatch.setattr(foreground_gate_nodes, "_load_yolo", lambda path, use_cache: object())
+    monkeypatch.setattr(
+        foreground_gate_nodes,
+        "_yolo_person_masks",
+        lambda ym, frame, imgsz=640, conf=0.25, target_mode="center_largest": np.ones((1, 16, 16), dtype=bool),
+    )
+
+    out = ForegroundGateFast.execute(
+        model=model,
+        image=torch.zeros((30, 16, 16, 3), dtype=torch.float32),
+        backward_fix_frames=0,
+        reseed_on_empty=True,
+        disk_cache=False,
+    )[0]
+    # 1 initial pass + _MAX_RESEEDS (4) re-seeds = 5 total calls, no infinite loop
+    assert len(calls) == 1 + foreground_gate_nodes._MAX_RESEEDS
+    assert float(out[0, 8, 8]) == 1.0
+
+
+def test_detect_shot_cuts_splits_2_shots_and_ignores_1f_flash():
+    rng = np.random.default_rng(0)
+    shot_a = np.tile(np.array([[[20, 40, 180]]], dtype=np.uint8), (15, 64, 64, 1))
+    shot_a = np.clip(shot_a.astype(np.int16) + rng.integers(-5, 6, size=shot_a.shape), 0, 255).astype(np.uint8)
+    shot_b = np.tile(np.array([[[210, 180, 20]]], dtype=np.uint8), (15, 64, 64, 1))
+    shot_b = np.clip(shot_b.astype(np.int16) + rng.integers(-5, 6, size=shot_b.shape), 0, 255).astype(np.uint8)
+    frames = np.concatenate([shot_a, shot_b], axis=0)
+    # Insert 1-frame bright white flash inside shot_a at t=10
+    frames[10] = 255
+    spans = foreground_gate_nodes._detect_shot_cuts(frames, min_shot_len=8)
+    assert spans == [(0, 15), (15, 30)]
+
+
+def test_fg_gate_stride2_reseed_and_shot_cut_parity(tmp_path, monkeypatch):
+    seen_runs: dict[str, list[list[int]]] = {}
+
+    def _run(mode_name: str, use_path: bool):
+        runs: list[list[int]] = []
+        seen_runs[mode_name] = runs
+
+        class _FakeDiffusion:
+            def forward_video(self, images, initial_masks, **kwargs):
+                seq = [int(round(float(images[i][0, 0, 0, 0]) * 255.0)) for i in range(int(images.shape[0]))]
+                runs.append(seq)
+                raw = torch.zeros((len(seq), 1, 16, 16), dtype=torch.float32)
+                raw[:, 0, 4:12, 4:12] = 1.0
+                return {"packed_masks": pack_masks(raw)}
+
+        model = SimpleNamespace(
+            model=SimpleNamespace(diffusion_model=_FakeDiffusion(), model_config=SimpleNamespace(), get_dtype=lambda: torch.float32),
+            cached_patcher_init=(None, ("sam3.1.safetensors",)),
+        )
+        # Build 32-frame 2-shot video (cut at logical t=16); encode logical index in pixel[0,0,0]
+        full = np.zeros((32, 32, 32, 3), dtype=np.uint8)
+        full[:16] = (20, 40, 200)
+        full[16:] = (220, 180, 20)
+        for i in range(32):
+            full[i, 0, 0, 0] = i
+
+        def _fake_yolo(ym, frame, imgsz=640, conf=0.25, target_mode="center_largest"):
+            m = np.zeros((1, frame.shape[0], frame.shape[1]), dtype=bool)
+            m[0, 8:24, 8:24] = True
+            return m
+
+        monkeypatch.setattr(foreground_gate_nodes, "_load_yolo", lambda path, use_cache: object())
+        monkeypatch.setattr(foreground_gate_nodes, "_yolo_person_masks", _fake_yolo)
+        if use_path:
+            vid = tmp_path / "strided.mp4"
+            vid.write_bytes(b"strided")
+            monkeypatch.setattr(
+                foreground_gate_nodes,
+                "_load_video_u8_counted",
+                lambda *a, frame_stride=1, **kw: (full[::frame_stride].copy(), 32),
+            )
+            return ForegroundGateFast.execute(
+                model=model,
+                source_video_path=str(vid),
+                frame_stride=2,
+                backward_fix_frames=0,
+                reseed_on_empty=True,
+                reseed_on_shot_cut=True,
+                disk_cache=False,
+            )[0]
+        return ForegroundGateFast.execute(
+            model=model,
+            image=torch.from_numpy(full).float() / 255.0,
+            frame_stride=2,
+            backward_fix_frames=0,
+            reseed_on_empty=True,
+            reseed_on_shot_cut=True,
+            disk_cache=False,
+        )[0]
+
+    out_path = _run("path", True)
+    out_img = _run("img", False)
+    assert seen_runs["path"] == seen_runs["img"]
+    assert seen_runs["path"] == [list(range(0, 16, 2)), list(range(16, 32, 2))]
+    assert torch.equal(out_path, out_img)
+
+
+def test_fg_gate_cache_key_invalidates_on_batch3_inputs(tmp_path, monkeypatch):
+    vid = tmp_path / "clip_b3.mp4"
+    vid.write_bytes(b"video-b3")
+    monkeypatch.setattr(folder_paths, "get_user_directory", lambda: str(tmp_path / "cache"))
+    called = {"yolo": 0, "sam3": 0}
+    model = _make_fake_sam3(called)
+    monkeypatch.setattr(foreground_gate_nodes, "_load_video_u8", lambda *a, **kw: np.zeros((4, 16, 16, 3), dtype=np.uint8))
+    monkeypatch.setattr(foreground_gate_nodes, "_load_yolo", lambda path, use_cache: called.__setitem__("yolo", called["yolo"] + 1) or object())
+    monkeypatch.setattr(
+        foreground_gate_nodes,
+        "_yolo_person_masks",
+        lambda ym, frame, imgsz=640, conf=0.25, target_mode="center_largest": np.ones((1, 16, 16), dtype=bool),
+    )
+    monkeypatch.setattr(foreground_gate_nodes, "probe_video", lambda path: {"width": 16, "height": 16})
+
+    base = dict(model=model, source_video_path=str(vid), backward_fix_frames=0, disk_cache=True)
+    ForegroundGateFast.execute(**base, target_mode="center_largest", reseed_on_empty=True, reseed_on_shot_cut=False)
+    assert called == {"yolo": 1, "sam3": 1}
+
+    ForegroundGateFast.execute(**base, target_mode="largest", reseed_on_empty=True, reseed_on_shot_cut=False)
+    assert called == {"yolo": 2, "sam3": 2}
+
+    ForegroundGateFast.execute(**base, target_mode="largest", reseed_on_empty=False, reseed_on_shot_cut=False)
+    assert called == {"yolo": 3, "sam3": 3}
+
+    ForegroundGateFast.execute(**base, target_mode="largest", reseed_on_empty=False, reseed_on_shot_cut=True)
+    assert called == {"yolo": 4, "sam3": 4}
