@@ -865,3 +865,82 @@ def test_encode_video_resized_chunked_native_progress_and_cpu_lanczos(monkeypatc
     minimax_fast_ref._encode_video_resized_chunked(vae, frames, 32, 32, stats=stats, resize_mode="cpu_lanczos")
     assert len(lanczos_calls) == 2
     assert lanczos_calls[0][1:] == (32, 32, "disabled")
+
+
+def test_fast_vae_context_enters_cuda_device_context(monkeypatch: pytest.MonkeyPatch):
+    import contextlib
+
+    events: list[tuple[str, object]] = []
+    target_dev = torch.device("cuda", 1)
+    vae = _FakeVAE()
+    vae.device = target_dev
+
+    @contextlib.contextmanager
+    def _fake_cuda_ctx(dev):
+        events.append(("enter", dev))
+        try:
+            yield
+        finally:
+            events.append(("exit", dev))
+
+    monkeypatch.setattr(comfy.model_management, "cuda_device_context", _fake_cuda_ctx, raising=False)
+    monkeypatch.setattr(
+        comfy.model_management,
+        "load_models_gpu",
+        lambda *a, **kw: events.append(("load", None)),
+    )
+    monkeypatch.setattr(comfy.model_management, "get_total_memory", lambda dev: 32 * (2 ** 30))
+    monkeypatch.setattr(minimax_fast_ref, "_cuda_sync", lambda dev: None)
+
+    stats = {"vae_load": 0.0, "vae_dtype": "", "fp16_conv3d": False}
+    with minimax_fast_ref._fast_vae_context(vae, "tiled_768", 1, False, stats):
+        events.append(("body", None))
+
+    assert events == [
+        ("enter", target_dev),
+        ("load", None),
+        ("body", None),
+        ("exit", target_dev),
+    ]
+
+
+def test_execute_logs_active_gpu_device_name(monkeypatch: pytest.MonkeyPatch, caplog):
+    import logging
+
+    seen_indices: list[int] = []
+
+    def _fake_get_name(idx=0):
+        seen_indices.append(idx)
+        return f"FakeGPU-{idx}"
+
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "get_device_name", _fake_get_name)
+    monkeypatch.setattr(comfy.model_management, "get_torch_device", lambda: torch.device("cuda", 1))
+
+    clip = _FakeClip()
+    with caplog.at_level(logging.INFO, logger=minimax_fast_ref.logger.name):
+        MiniMaxH3ReferenceToVideoFast.execute(
+            clip=clip,
+            prompt="test prompt",
+            width=768,
+            height=1344,
+            length=22,
+            vae=None,
+        )
+    assert seen_indices == [1]
+    assert "[FakeGPU-1]" in caplog.text
+
+    seen_indices.clear()
+    caplog.clear()
+    monkeypatch.setattr(comfy.model_management, "get_torch_device", lambda: torch.device("cpu"))
+    with caplog.at_level(logging.INFO, logger=minimax_fast_ref.logger.name):
+        MiniMaxH3ReferenceToVideoFast.execute(
+            clip=clip,
+            prompt="test prompt",
+            width=768,
+            height=1344,
+            length=22,
+            vae=None,
+        )
+    assert seen_indices == []
+    assert "[cpu]" in caplog.text

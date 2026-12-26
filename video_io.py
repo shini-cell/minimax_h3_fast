@@ -8,6 +8,7 @@ import subprocess
 import tempfile
 import time
 
+import comfy.model_management
 import comfy.utils
 import folder_paths
 import numpy as np
@@ -701,7 +702,7 @@ def save_video_fast(
     broken_pipe = False
     first_frame_u8: np.ndarray | None = None
     step = max(1, int(chunk_size))
-    conv_dev = torch.device("cuda") if torch.cuda.is_available() else torch.device("cpu")
+    conv_dev = comfy.model_management.get_torch_device()
     try:
         with torch.no_grad():
             for start in range(0, n, step):

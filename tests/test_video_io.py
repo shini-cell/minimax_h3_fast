@@ -531,3 +531,32 @@ def test_load_video_bogus_huge_duration_uses_chunk_fallback(sample_mp4: Path, mo
     assert actual in (24, 25)
     assert padded == pad_17k5(actual) == 39
     assert out.shape == (padded, h, w, 3)
+
+
+def test_save_video_fast_honors_get_torch_device(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    import video_io
+    from video_io import save_video_fast
+
+    seen_devices: list[torch.device] = []
+    real_to = torch.Tensor.to
+
+    def _spy_to(self, *args, **kwargs):
+        dev = kwargs.get("device")
+        if dev is not None:
+            d = torch.device(dev)
+            seen_devices.append(d)
+            if d.type == "cuda":
+                kwargs = dict(kwargs)
+                kwargs["device"] = torch.device("cpu")
+        return real_to(self, *args, **kwargs)
+
+    frames = torch.full((2, 64, 64, 3), 0.5, dtype=torch.float32)
+    monkeypatch.setattr(torch.Tensor, "to", _spy_to)
+
+    for target in (torch.device("cuda", 1), torch.device("cpu")):
+        seen_devices.clear()
+        monkeypatch.setattr(video_io.comfy.model_management, "get_torch_device", lambda t=target: t)
+        out = tmp_path / f"dev_{target.type}_{target.index}.mp4"
+        save_video_fast(frames, str(out), fps=24.0, codec="h264-8bit", crf=23, save_metadata=False, use_gpu_codec=False)
+        assert target in seen_devices
+        assert out.exists() and out.stat().st_size > 0

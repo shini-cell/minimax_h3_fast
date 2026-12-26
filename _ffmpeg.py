@@ -540,14 +540,33 @@ def mux_audio_and_metadata(
             os.unlink(tmp_out)
 
 
-_NVENC_PROBE_CACHE: dict[tuple[str, str], bool] = {}
+_NVENC_PROBE_CACHE: dict[tuple[str, str, int | None], bool] = {}
 _NVENC_MIN_DIM = 256
 
 
-def nvenc_available(encoder: str = "h264_nvenc") -> bool:
-    """Return True if ffmpeg can actually encode with the given NVENC encoder on this machine."""
+def _active_cuda_index() -> int | None:
+    """Return active CUDA device index from ComfyUI (or None on CPU/non-CUDA)."""
+    try:
+        import comfy.model_management as mm
+
+        dev = torch.device(mm.get_torch_device())
+        if dev.type == "cuda":
+            return dev.index if dev.index is not None else 0
+        return None
+    except Exception:
+        return 0 if torch.cuda.is_available() else None
+
+
+def nvenc_available(encoder: str = "h264_nvenc", gpu_idx: int | None = None) -> bool:
+    """Return True if ffmpeg can actually encode with the given NVENC encoder on the target GPU."""
+    if gpu_idx is None:
+        gpu_idx = _active_cuda_index()
+        if gpu_idx is None:
+            return False
+    else:
+        gpu_idx = int(gpu_idx)
     ff = find_ffmpeg()
-    key = (ff, encoder)
+    key = (ff, encoder, gpu_idx)
     cached = _NVENC_PROBE_CACHE.get(key)
     if cached is not None:
         return cached
@@ -564,6 +583,8 @@ def nvenc_available(encoder: str = "h264_nvenc") -> bool:
         "1",
         "-c:v",
         encoder,
+        "-gpu",
+        str(gpu_idx),
         "-pix_fmt",
         pix_fmt,
         "-f",
@@ -586,15 +607,22 @@ def video_encoder_args(
     height: int,
     use_gpu: bool = True,
     fast_preview: bool = False,
+    gpu_idx: int | None = None,
 ) -> tuple[str, list[str]]:
     """Return (raw_input_pix_fmt, ffmpeg_encoder_args) with optional NVENC auto-fallback."""
     q = str(int(crf))
     can_gpu = use_gpu and width >= _NVENC_MIN_DIM and height >= _NVENC_MIN_DIM
+    resolved_gpu: int | None = None
+    if can_gpu:
+        resolved_gpu = _active_cuda_index() if gpu_idx is None else int(gpu_idx)
+        can_gpu = resolved_gpu is not None
     if codec == "h265-10bit":
-        if can_gpu and nvenc_available("hevc_nvenc"):
+        if can_gpu and nvenc_available("hevc_nvenc", gpu_idx=resolved_gpu):
             return "rgb48le", [
                 "-c:v",
                 "hevc_nvenc",
+                "-gpu",
+                str(resolved_gpu),
                 "-preset",
                 "p4",
                 "-rc",
@@ -623,10 +651,12 @@ def video_encoder_args(
             "log-level=error",
         ]
     if codec == "h264-8bit":
-        if can_gpu and nvenc_available("h264_nvenc"):
+        if can_gpu and nvenc_available("h264_nvenc", gpu_idx=resolved_gpu):
             return "rgb24", [
                 "-c:v",
                 "h264_nvenc",
+                "-gpu",
+                str(resolved_gpu),
                 "-preset",
                 "p1" if fast_preview else "p4",
                 "-rc",

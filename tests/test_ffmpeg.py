@@ -279,3 +279,60 @@ def test_frame_reader_init_cleans_up_on_popen_error(monkeypatch: pytest.MonkeyPa
         _ffmpeg.FfmpegFrameReader("dummy.mp4", 64, 64)
     assert len(created_files) == 1
     assert created_files[0].closed is True
+
+
+def test_nvenc_probe_and_encode_honor_cuda_device_and_cache_key(monkeypatch: pytest.MonkeyPatch):
+    import _ffmpeg
+    import comfy.model_management as mm
+
+    cache: dict[tuple[str, str, int | None], bool] = {}
+    monkeypatch.setattr(_ffmpeg, "_NVENC_PROBE_CACHE", cache)
+    monkeypatch.setattr(_ffmpeg, "find_ffmpeg", lambda: "ffmpeg")
+
+    seen_cmds: list[list[str]] = []
+
+    def _fake_run(cmd, stdout=None, stderr=None, timeout=None):
+        seen_cmds.append(list(cmd))
+        # Simulate GPU 0 busy/unavailable, GPU 1 available.
+        gpu_arg = cmd[cmd.index("-gpu") + 1]
+        rc = 0 if gpu_arg == "1" else 1
+        return subprocess.CompletedProcess(cmd, rc, b"", b"")
+
+    monkeypatch.setattr(_ffmpeg.subprocess, "run", _fake_run)
+
+    monkeypatch.setattr(mm, "get_torch_device", lambda: torch.device("cuda", 0))
+    assert _ffmpeg.nvenc_available("h264_nvenc") is False
+    pix0, args0 = _ffmpeg.video_encoder_args("h264-8bit", 23, 512, 512, use_gpu=True)
+    assert pix0 == "rgb24"
+    assert "libx264" in args0
+
+    monkeypatch.setattr(mm, "get_torch_device", lambda: torch.device("cuda", 1))
+    assert _ffmpeg.nvenc_available("h264_nvenc") is True
+    pix1, args1 = _ffmpeg.video_encoder_args("h264-8bit", 23, 512, 512, use_gpu=True)
+    assert pix1 == "rgb24"
+    assert "h264_nvenc" in args1
+    assert args1[args1.index("-gpu") : args1.index("-gpu") + 2] == ["-gpu", "1"]
+
+    pix10, args10 = _ffmpeg.video_encoder_args("h265-10bit", 20, 512, 512, use_gpu=True)
+    assert pix10 == "rgb48le"
+    assert "hevc_nvenc" in args10
+    assert args10[args10.index("-gpu") : args10.index("-gpu") + 2] == ["-gpu", "1"]
+
+    assert ("ffmpeg", "h264_nvenc", 0) in cache and cache[("ffmpeg", "h264_nvenc", 0)] is False
+    assert ("ffmpeg", "h264_nvenc", 1) in cache and cache[("ffmpeg", "h264_nvenc", 1)] is True
+    assert ("ffmpeg", "hevc_nvenc", 1) in cache and cache[("ffmpeg", "hevc_nvenc", 1)] is True
+    assert seen_cmds[0][seen_cmds[0].index("-gpu") : seen_cmds[0].index("-gpu") + 2] == ["-gpu", "0"]
+    assert seen_cmds[1][seen_cmds[1].index("-gpu") : seen_cmds[1].index("-gpu") + 2] == ["-gpu", "1"]
+
+    # Cache hit on GPU 1 does not re-probe.
+    assert len(seen_cmds) == 3
+    assert _ffmpeg.nvenc_available("h264_nvenc") is True
+    assert len(seen_cmds) == 3
+
+    # CPU mode skips NVENC probing completely.
+    monkeypatch.setattr(mm, "get_torch_device", lambda: torch.device("cpu"))
+    assert _ffmpeg.nvenc_available("h264_nvenc") is False
+    pix_cpu, args_cpu = _ffmpeg.video_encoder_args("h264-8bit", 23, 512, 512, use_gpu=True)
+    assert pix_cpu == "rgb24"
+    assert "libx264" in args_cpu
+    assert len(seen_cmds) == 3

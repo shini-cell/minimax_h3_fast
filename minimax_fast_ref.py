@@ -915,44 +915,47 @@ def _fast_vae_context(vae, vae_tiling, vae_tile_batch, vae_fp16_accum, stats):
         return
     saved_adaptive = _save_instance_attr(fsm, "_adaptive_encode")
 
-    # Pre-reserve headroom for untiled / batched encode so idle Qwen3-VL is evicted cleanly before encoding.
-    t_load = time.perf_counter()
-    if vae_tiling == "off":
-        reserve_bytes = 16 * (2 ** 30)
-    elif vae_tiling == "tiled_768":
-        reserve_bytes = 10 * (2 ** 30)
-    elif vae_tiling == "tiled_512":
-        reserve_bytes = 6 * (2 ** 30)
-    else:
-        reserve_bytes = max(3, min(vae_tile_batch, 8)) * 1500 * (2 ** 20)
-    max_budget = int(comfy.model_management.get_total_memory(vae.device) * 0.75)
-    comfy.model_management.load_models_gpu(
-        [vae.patcher], memory_required=min(reserve_bytes, max_budget), force_full_load=vae.disable_offload
-    )
-    _cuda_sync(vae.device)
-    stats["vae_load"] = time.perf_counter() - t_load
-    stats["vae_dtype"] = str(vae.vae_dtype).replace("torch.", "")
+    cuda_ctx_fn = getattr(comfy.model_management, "cuda_device_context", None)
+    cuda_ctx = cuda_ctx_fn(vae.device) if cuda_ctx_fn is not None else contextlib.nullcontext()
+    with cuda_ctx:
+        # Pre-reserve headroom for untiled / batched encode so idle Qwen3-VL is evicted cleanly before encoding.
+        t_load = time.perf_counter()
+        if vae_tiling == "off":
+            reserve_bytes = 16 * (2 ** 30)
+        elif vae_tiling == "tiled_768":
+            reserve_bytes = 10 * (2 ** 30)
+        elif vae_tiling == "tiled_512":
+            reserve_bytes = 6 * (2 ** 30)
+        else:
+            reserve_bytes = max(3, min(vae_tile_batch, 8)) * 1500 * (2 ** 20)
+        max_budget = int(comfy.model_management.get_total_memory(vae.device) * 0.75)
+        comfy.model_management.load_models_gpu(
+            [vae.patcher], memory_required=min(reserve_bytes, max_budget), force_full_load=vae.disable_offload
+        )
+        _cuda_sync(vae.device)
+        stats["vae_load"] = time.perf_counter() - t_load
+        stats["vae_dtype"] = str(vae.vae_dtype).replace("torch.", "")
 
-    prev_fp16_accum = getattr(torch.backends.cuda.matmul, "allow_fp16_accumulation", None)
-    prev_cudnn_bench = getattr(torch.backends.cudnn, "benchmark", None)
-    ck = getattr(comfy.quant_ops, "ck", None)
-    stats["fp16_conv3d"] = bool(
-        vae_fp16_accum and ck is not None and hasattr(ck, "fp16_conv3d") and vae.vae_dtype == torch.float16
-    )
+        prev_fp16_accum = getattr(torch.backends.cuda.matmul, "allow_fp16_accumulation", None)
+        prev_cudnn_bench = getattr(torch.backends.cudnn, "benchmark", None)
+        ck = getattr(comfy.quant_ops, "ck", None)
+        stats["fp16_conv3d"] = bool(
+            vae_fp16_accum and ck is not None and hasattr(ck, "fp16_conv3d") and vae.vae_dtype == torch.float16
+        )
 
-    try:
-        if vae_fp16_accum and prev_fp16_accum is not None:
-            torch.backends.cuda.matmul.allow_fp16_accumulation = True
-        if prev_cudnn_bench:
-            torch.backends.cudnn.benchmark = False
-        fsm._adaptive_encode = _make_fast_adaptive_encode(vae_tiling, vae_tile_batch, stats).__get__(fsm, type(fsm))
-        yield
-    finally:
-        _restore_instance_attr(fsm, "_adaptive_encode", saved_adaptive)
-        if vae_fp16_accum and prev_fp16_accum is not None:
-            torch.backends.cuda.matmul.allow_fp16_accumulation = prev_fp16_accum
-        if prev_cudnn_bench is not None:
-            torch.backends.cudnn.benchmark = prev_cudnn_bench
+        try:
+            if vae_fp16_accum and prev_fp16_accum is not None:
+                torch.backends.cuda.matmul.allow_fp16_accumulation = True
+            if prev_cudnn_bench:
+                torch.backends.cudnn.benchmark = False
+            fsm._adaptive_encode = _make_fast_adaptive_encode(vae_tiling, vae_tile_batch, stats).__get__(fsm, type(fsm))
+            yield
+        finally:
+            _restore_instance_attr(fsm, "_adaptive_encode", saved_adaptive)
+            if vae_fp16_accum and prev_fp16_accum is not None:
+                torch.backends.cuda.matmul.allow_fp16_accumulation = prev_fp16_accum
+            if prev_cudnn_bench is not None:
+                torch.backends.cudnn.benchmark = prev_cudnn_bench
 
 
 def _encode_video_resized_chunked(vae, video_frames, cw, ch, stats=None, resize_mode="gpu_bicubic"):
@@ -1407,7 +1410,11 @@ class MiniMaxH3ReferenceToVideoFast(io.ComfyNode):
             ref_video_latent = {"samples": latent["samples"].tensors[0]}
 
         cache_mb = sum(t.numel() * t.element_size() for _, t in _VAE_LATENT_CACHE.values()) / 1e6
-        gpu_name = torch.cuda.get_device_name(0) if torch.cuda.is_available() else "cpu"
+        dev = torch.device(vae.device) if vae is not None else torch.device(comfy.model_management.get_torch_device())
+        if dev.type == "cuda" and torch.cuda.is_available():
+            gpu_name = torch.cuda.get_device_name(dev.index if dev.index is not None else 0)
+        else:
+            gpu_name = "cpu"
         logger.info(
             "[MiniMaxH3FastRef] VAE cache: %d/%d hit (%.1f MB)",
             cache_hits, cache_total, cache_mb,
