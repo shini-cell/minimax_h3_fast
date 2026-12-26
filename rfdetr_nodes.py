@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import struct
 import time
 from typing import Any
 
@@ -82,7 +83,130 @@ DEFAULT_ENABLED_CLASSES: frozenset[str] = frozenset({
 DEFAULT_RFDETR_CLASSES: list[str] = [k for k in RFDETR_CLASS_OPTIONS if k in DEFAULT_ENABLED_CLASSES]
 
 _GLOVE_CLASS_ID = RFDETR_CLASS_IDS["glove"]
+_EXPOSED_CLASS_IDS: frozenset[int] = frozenset(RFDETR_CLASS_IDS.values())
+RFDETR_CACHE_FLOOR: float = 0.15
+_DET_HDR_STRUCT = struct.Struct("<III")
+_DET_REC_STRUCT = struct.Struct("<IBf")
 _PREDICTOR_CACHE: tuple[tuple[str, torch.dtype, str], Any] | None = None
+
+
+def serialize_rfdetr_detections(
+    dets: list[tuple[int, int, float, bytes]],
+    h: int,
+    w: int,
+) -> bytes:
+    """Serialize sparse (frame_idx, class_id, score_f32, packed_mask_bytes) records compactly."""
+    mask_nbytes = (int(h) * int(w) + 7) // 8
+    count = len(dets)
+    buf = bytearray(_DET_HDR_STRUCT.size + count * (_DET_REC_STRUCT.size + mask_nbytes))
+    _DET_HDR_STRUCT.pack_into(buf, 0, count, int(h), int(w))
+    rec_off = _DET_HDR_STRUCT.size
+    mask_off = rec_off + count * _DET_REC_STRUCT.size
+    for fidx, cid, score, mbytes in dets:
+        if len(mbytes) != mask_nbytes:
+            raise ValueError(f"Expected packed mask of {mask_nbytes} bytes, got {len(mbytes)}")
+        _DET_REC_STRUCT.pack_into(buf, rec_off, int(fidx), int(cid), float(score))
+        rec_off += _DET_REC_STRUCT.size
+        buf[mask_off : mask_off + mask_nbytes] = mbytes
+        mask_off += mask_nbytes
+    return bytes(buf)
+
+
+def deserialize_rfdetr_detections(
+    blob: bytes,
+    *,
+    expected_hw: tuple[int, int] | None = None,
+    max_frames: int = 0,
+) -> tuple[list[tuple[int, int, float, memoryview]], tuple[int, int]] | None:
+    """Parse sparse RF-DETR detection blob, returning None on corrupt/mismatched data."""
+    if len(blob) < _DET_HDR_STRUCT.size:
+        return None
+    count, sh, sw = _DET_HDR_STRUCT.unpack_from(blob, 0)
+    if sh <= 0 or sw <= 0:
+        return None
+    if expected_hw is not None and (sh, sw) != (int(expected_hw[0]), int(expected_hw[1])):
+        return None
+    mask_nbytes = (sh * sw + 7) // 8
+    expected_len = _DET_HDR_STRUCT.size + count * (_DET_REC_STRUCT.size + mask_nbytes)
+    if len(blob) != expected_len:
+        return None
+    mv = memoryview(blob)
+    rec_off = _DET_HDR_STRUCT.size
+    mask_off = rec_off + count * _DET_REC_STRUCT.size
+    dets: list[tuple[int, int, float, memoryview]] = []
+    for _ in range(count):
+        fidx, cid, score = _DET_REC_STRUCT.unpack_from(mv, rec_off)
+        if max_frames > 0 and fidx >= max_frames:
+            return None
+        dets.append((fidx, cid, score, mv[mask_off : mask_off + mask_nbytes]))
+        rec_off += _DET_REC_STRUCT.size
+        mask_off += mask_nbytes
+    return dets, (sh, sw)
+
+
+def build_rfdetr_masks_from_detections(
+    dets: list[tuple[int, int, float, bytes | memoryview]],
+    eff_b: int,
+    hw: tuple[int, int],
+    always_ids: set[int],
+    *,
+    glove_enabled: bool = True,
+    threshold: float = 0.30,
+    glove_min_consec_frames: int = 3,
+    target_frames: int = 0,
+    out_size: tuple[int, int] | None = None,
+    device: torch.device | None = None,
+) -> torch.Tensor:
+    """Reconstruct [final_n, oh, ow] float32 mask from sparse detections matching PyTorch float32 '>'."""
+    sh, sw = int(hw[0]), int(hw[1])
+    oh, ow = (int(out_size[0]), int(out_size[1])) if out_size is not None else (sh, sw)
+    need_resize = (sh, sw) != (oh, ow)
+    final_n = int(target_frames) if target_frames > eff_b else eff_b
+    idev = device if device is not None else comfy.model_management.intermediate_device()
+    out = torch.zeros((final_n, oh, ow), dtype=torch.float32, device=idev)
+    if eff_b == 0 or (not always_ids and not glove_enabled):
+        return out
+
+    thresh_f32 = np.float32(threshold)
+    always_items: list[tuple[int, bytes | memoryview]] = []
+    glove_items: list[tuple[int, bytes | memoryview]] = []
+    glove_flags = [False] * eff_b
+    for fidx, cid, score, mbytes in dets:
+        if not (0 <= fidx < eff_b):
+            continue
+        if not (np.float32(score) > thresh_f32):
+            continue
+        if cid in always_ids:
+            always_items.append((fidx, mbytes))
+        if glove_enabled and cid == _GLOVE_CLASS_ID:
+            glove_flags[fidx] = True
+            glove_items.append((fidx, mbytes))
+
+    if glove_enabled and glove_items:
+        glove_keep = filter_consecutive_runs(glove_flags, min_run=max(1, int(glove_min_consec_frames)))
+        for fidx, mbytes in glove_items:
+            if glove_keep[fidx]:
+                always_items.append((fidx, mbytes))
+
+    if not always_items:
+        return out
+
+    always_np = np.zeros((eff_b, sh, sw), dtype=bool)
+    px = sh * sw
+    for fidx, mbytes in always_items:
+        always_np[fidx] |= np.unpackbits(np.frombuffer(mbytes, dtype=np.uint8), count=px).reshape(sh, sw).astype(
+            bool, copy=False
+        )
+
+    for s in range(0, eff_b, 16):
+        e = min(s + 16, eff_b)
+        ct = torch.from_numpy(always_np[s:e]).to(dtype=torch.float32)
+        if need_resize:
+            ct = F.interpolate(ct.unsqueeze(1), size=(oh, ow), mode="bilinear", align_corners=False)[:, 0]
+        out[s:e] = ct.to(device=idev)
+    if 0 < eff_b < final_n:
+        out[eff_b:] = out[eff_b - 1]
+    return out
 
 
 def resolve_rfdetr_class_ids(**flags: bool) -> tuple[set[int], bool]:
@@ -320,21 +444,24 @@ def run_rfdetr_accessory_masks(
     device: torch.device | None = None,
     output_native_res: bool = False,
     offload_to_cpu: bool = True,
-) -> torch.Tensor:
-    """Run batched RF-DETR-Seg inference and return [B, out_h, out_w] float32 accessory protection mask."""
+    collect_dets: bool = False,
+    cache_floor: float | None = None,
+) -> torch.Tensor | tuple[torch.Tensor, bytes]:
+    """Run batched RF-DETR-Seg inference and return mask (or (mask, sparse_dets_blob) when collect_dets=True)."""
     b, h, w = int(image.shape[0]), int(image.shape[1]), int(image.shape[2])
     out_h, out_w = (min(h, 384), min(w, 384)) if output_native_res else (h, w)
     idev = comfy.model_management.intermediate_device()
     eff_b = b if not active_frames or active_frames <= 0 else min(active_frames, b)
     out = torch.zeros((b, out_h, out_w), dtype=torch.float32, device=idev)
-    if eff_b == 0 or (not always_ids and not glove_enabled):
-        return out
+    if eff_b == 0 or (not collect_dets and not always_ids and not glove_enabled):
+        return (out, serialize_rfdetr_detections([], out_h, out_w)) if collect_dets else out
 
     run_device = device if device is not None else comfy.model_management.get_torch_device()
     bs = max(1, int(batch_size))
     glove_raw: list[np.ndarray | None] = [None] * eff_b
     glove_flags = [False] * eff_b
-    always_np = np.zeros((eff_b, out_h, out_w), dtype=bool)
+    always_np = np.zeros((eff_b, out_h, out_w), dtype=bool) if not collect_dets else None
+    dets_list: list[tuple[int, int, float, bytes]] = []
     pre_resize = output_native_res and (h, w) != (out_h, out_w)
 
     pbar = comfy.utils.ProgressBar(eff_b)
@@ -343,7 +470,9 @@ def run_rfdetr_accessory_masks(
     direct = _get_direct_rfdetr_spec(predictor)
     mean_t = std_t = None
     always_lut: torch.Tensor | None = None
-    thresh_f = float(threshold)
+    exposed_lut: torch.Tensor | None = None
+    thresh_f = float(cache_floor) if (collect_dets and cache_floor is not None) else float(threshold)
+    thresh_f32 = np.float32(thresh_f)
     try:
         with torch.inference_mode():
             for start in range(0, eff_b, bs):
@@ -371,7 +500,13 @@ def run_rfdetr_accessory_masks(
                     if parsed is not None:
                         pred_logits, pred_masks = parsed
                         num_cls = int(pred_logits.shape[2])
-                        if always_lut is None or int(always_lut.shape[0]) != num_cls:
+                        if collect_dets:
+                            if exposed_lut is None or int(exposed_lut.shape[0]) != num_cls:
+                                exposed_lut = torch.zeros(num_cls, dtype=torch.bool, device=run_device)
+                                for cid in _EXPOSED_CLASS_IDS:
+                                    if 0 <= cid < num_cls:
+                                        exposed_lut[cid] = True
+                        elif always_lut is None or int(always_lut.shape[0]) != num_cls:
                             always_lut = torch.zeros(num_cls, dtype=torch.bool, device=run_device)
                             for cid in always_ids:
                                 if 0 <= cid < num_cls:
@@ -382,24 +517,51 @@ def run_rfdetr_accessory_masks(
                         scores = flat.gather(1, topk_idx)
                         q_idx = topk_idx // num_cls
                         labels = topk_idx % num_cls
-                        batch_always = torch.zeros((cb, out_h, out_w), dtype=torch.bool, device=run_device)
-                        has_any_always = False
-                        for bi in range(cb):
-                            keep_base = scores[bi] > thresh_f
-                            if always_ids:
-                                a_sel = q_idx[bi][keep_base & always_lut[labels[bi]]]
-                                am = _union_selected_masks_gpu(pred_masks[bi], a_sel, out_h, out_w)
-                                if am is not None:
-                                    batch_always[bi] = am
-                                    has_any_always = True
-                            if glove_enabled:
-                                g_sel = q_idx[bi][keep_base & (labels[bi] == _GLOVE_CLASS_ID)]
-                                gm_t = _union_selected_masks_gpu(pred_masks[bi], g_sel, out_h, out_w)
-                                if gm_t is not None:
-                                    glove_raw[start + bi] = gm_t.cpu().numpy()
-                                    glove_flags[start + bi] = True
-                        if has_any_always:
-                            always_np[start:end] = batch_always.cpu().numpy()
+                        if collect_dets and exposed_lut is not None:
+                            for bi in range(cb):
+                                keep_base = scores[bi] > thresh_f
+                                sel = torch.nonzero(keep_base & exposed_lut[labels[bi]], as_tuple=False).squeeze(1)
+                                if sel.numel() == 0:
+                                    continue
+                                q_sel = q_idx[bi][sel]
+                                cls_sel = labels[bi][sel].cpu().numpy()
+                                sc_sel = scores[bi][sel].cpu().numpy()
+                                sel_m = pred_masks[bi][q_sel].float()
+                                m_cursor = 0
+                                for ms in range(0, int(sel_m.shape[0]), 32):
+                                    up = F.interpolate(
+                                        sel_m[ms : ms + 32].unsqueeze(1),
+                                        size=(out_h, out_w),
+                                        mode="bilinear",
+                                        align_corners=False,
+                                    ).squeeze(1)
+                                    up_np = (up > 0.0).cpu().numpy()
+                                    packed_rows = np.packbits(up_np.reshape(up_np.shape[0], -1), axis=1)
+                                    for j in range(packed_rows.shape[0]):
+                                        idx = m_cursor + j
+                                        dets_list.append(
+                                            (start + bi, int(cls_sel[idx]), float(sc_sel[idx]), packed_rows[j].tobytes())
+                                        )
+                                    m_cursor += packed_rows.shape[0]
+                        else:
+                            batch_always = torch.zeros((cb, out_h, out_w), dtype=torch.bool, device=run_device)
+                            has_any_always = False
+                            for bi in range(cb):
+                                keep_base = scores[bi] > thresh_f
+                                if always_ids and always_lut is not None:
+                                    a_sel = q_idx[bi][keep_base & always_lut[labels[bi]]]
+                                    am = _union_selected_masks_gpu(pred_masks[bi], a_sel, out_h, out_w)
+                                    if am is not None:
+                                        batch_always[bi] = am
+                                        has_any_always = True
+                                if glove_enabled:
+                                    g_sel = q_idx[bi][keep_base & (labels[bi] == _GLOVE_CLASS_ID)]
+                                    gm_t = _union_selected_masks_gpu(pred_masks[bi], g_sel, out_h, out_w)
+                                    if gm_t is not None:
+                                        glove_raw[start + bi] = gm_t.cpu().numpy()
+                                        glove_flags[start + bi] = True
+                            if has_any_always and always_np is not None:
+                                always_np[start:end] = batch_always.cpu().numpy()
                         pbar.update(cb)
                         continue
                     direct = None
@@ -432,21 +594,33 @@ def run_rfdetr_accessory_masks(
                     det = getattr(pred, "detections", pred)
                     if det is None or len(det) == 0 or getattr(det, "mask", None) is None:
                         continue
+                    confs = getattr(det, "confidence", None)
                     gm: np.ndarray | None = None
                     for j in range(len(det)):
                         cid = int(det.class_id[j])
-                        want_always = cid in always_ids
-                        want_glove = glove_enabled and cid == _GLOVE_CLASS_ID
-                        if not want_always and not want_glove:
-                            continue
-                        m = np.asarray(det.mask[j], dtype=bool)
-                        if m.shape != (out_h, out_w):
-                            m = cv2.resize(m.astype(np.uint8), (out_w, out_h), interpolation=cv2.INTER_NEAREST) > 0
-                        if want_always:
-                            always_np[fidx] |= m
-                        if want_glove:
-                            gm = m if gm is None else (gm | m)
-                    if gm is not None:
+                        if collect_dets:
+                            if cid not in _EXPOSED_CLASS_IDS:
+                                continue
+                            score = float(confs[j]) if confs is not None else 1.0
+                            if confs is not None and not (np.float32(score) > thresh_f32):
+                                continue
+                            m = np.asarray(det.mask[j], dtype=bool)
+                            if m.shape != (out_h, out_w):
+                                m = cv2.resize(m.astype(np.uint8), (out_w, out_h), interpolation=cv2.INTER_NEAREST) > 0
+                            dets_list.append((fidx, cid, score, np.packbits(m, axis=None).tobytes()))
+                        else:
+                            want_always = cid in always_ids
+                            want_glove = glove_enabled and cid == _GLOVE_CLASS_ID
+                            if not want_always and not want_glove:
+                                continue
+                            m = np.asarray(det.mask[j], dtype=bool)
+                            if m.shape != (out_h, out_w):
+                                m = cv2.resize(m.astype(np.uint8), (out_w, out_h), interpolation=cv2.INTER_NEAREST) > 0
+                            if want_always and always_np is not None:
+                                always_np[fidx] |= m
+                            if want_glove:
+                                gm = m if gm is None else (gm | m)
+                    if not collect_dets and gm is not None:
                         glove_raw[fidx] = gm
                         glove_flags[fidx] = True
                 pbar.update(cb)
@@ -456,6 +630,23 @@ def run_rfdetr_accessory_masks(
         if run_device.type == "cuda":
             comfy.model_management.soft_empty_cache()
 
+    if collect_dets:
+        blob = serialize_rfdetr_detections(dets_list, out_h, out_w)
+        masks = build_rfdetr_masks_from_detections(
+            dets_list,
+            eff_b,
+            (out_h, out_w),
+            always_ids,
+            glove_enabled=glove_enabled,
+            threshold=threshold,
+            glove_min_consec_frames=glove_min_consec_frames,
+            target_frames=b,
+            out_size=None,
+            device=idev,
+        )
+        return masks, blob
+
+    assert always_np is not None
     if glove_enabled:
         glove_keep = filter_consecutive_runs(glove_flags, min_run=max(1, int(glove_min_consec_frames)))
         for fidx in range(eff_b):
@@ -629,6 +820,7 @@ class RFDetrAccessoryFast(io.ComfyNode):
             run_dtype = torch.float32
 
         eff_b = b if not active_frames or active_frames <= 0 else min(int(active_frames), b)
+        out_size = None if output_native_res else (h, w)
         cpath: str | None = None
         if disk_cache:
             vid_id = video_identity(
@@ -644,30 +836,57 @@ class RFDetrAccessoryFast(io.ComfyNode):
                     {
                         "vid": vid_id,
                         "model": model,
-                        "threshold": round(float(threshold), 6),
-                        "glove_min_consec_frames": int(glove_min_consec_frames),
-                        "always_ids": sorted(always_ids),
-                        "glove_enabled": bool(glove_enabled),
                         "active_frames": int(active_frames),
                         "run_dtype": str(run_dtype),
                         "native_hw": list(native_hw),
+                        "fmt": "rfdetr_dets_v1",
                     },
                 )
                 cpath = cache_path("RFDetrAccessoryFast", key)
-                loaded = load_packed_masks(cpath, out_size=None if output_native_res else (h, w), target_frames=b)
+                loaded = load_packed_masks(cpath, target_frames=b)
                 if loaded is not None:
-                    got, _ = loaded
-                    if "mask" in got:
-                        return io.NodeOutput(
-                            got["mask"].to(device=comfy.model_management.intermediate_device()),
-                            ui=make_cache_ui("hit", (time.perf_counter() - t0) * 1000.0, file_size_safe(cpath)),
-                        )
+                    got, meta = loaded
+                    min_thresh_raw = meta.get("min_thresh")
+                    saved_n = meta.get("saved_n")
+                    dets_blob = got.get("dets")
+                    if (
+                        isinstance(dets_blob, bytes)
+                        and isinstance(min_thresh_raw, (int, float))
+                        and not isinstance(min_thresh_raw, bool)
+                        and isinstance(saved_n, int)
+                        and not isinstance(saved_n, bool)
+                        and saved_n == eff_b
+                        and meta.get("h") == native_hw[0]
+                        and meta.get("w") == native_hw[1]
+                        and float(threshold) >= float(min_thresh_raw) - 1e-6
+                    ):
+                        parsed = deserialize_rfdetr_detections(dets_blob, expected_hw=native_hw, max_frames=eff_b)
+                        if parsed is not None:
+                            dets, det_hw = parsed
+                            masks = build_rfdetr_masks_from_detections(
+                                dets,
+                                eff_b,
+                                det_hw,
+                                always_ids,
+                                glove_enabled=glove_enabled,
+                                threshold=threshold,
+                                glove_min_consec_frames=glove_min_consec_frames,
+                                target_frames=b,
+                                out_size=out_size,
+                                device=comfy.model_management.intermediate_device(),
+                            )
+                            return io.NodeOutput(
+                                masks,
+                                ui=make_cache_ui("hit", (time.perf_counter() - t0) * 1000.0, file_size_safe(cpath)),
+                            )
 
         global _PREDICTOR_CACHE
         predictor = _load_rfdetr_predictor(model, batch_size=batch_size, run_dtype=run_dtype, run_device=run_device)
         infer_native = True if cpath is not None else output_native_res
+        cache_floor = min(float(threshold), RFDETR_CACHE_FLOOR) if cpath is not None else None
+        dets_blob_out: bytes | None = None
         try:
-            masks = run_rfdetr_accessory_masks(
+            res = run_rfdetr_accessory_masks(
                 predictor,
                 image,
                 always_ids,
@@ -679,7 +898,13 @@ class RFDetrAccessoryFast(io.ComfyNode):
                 device=run_device,
                 output_native_res=infer_native,
                 offload_to_cpu=keep_model_cached,
+                collect_dets=(cpath is not None),
+                cache_floor=cache_floor,
             )
+            if cpath is not None:
+                masks, dets_blob_out = res
+            else:
+                masks = res
         finally:
             if not keep_model_cached:
                 _PREDICTOR_CACHE = None
@@ -689,8 +914,13 @@ class RFDetrAccessoryFast(io.ComfyNode):
                 trim_malloc()
                 comfy.model_management.soft_empty_cache()
 
-        if cpath is not None:
-            save_packed_masks(cpath, {"mask": masks[:eff_b]}, meta={"saved_n": eff_b}, prune_base_dir=get_cache_root())
+        if cpath is not None and dets_blob_out is not None and cache_floor is not None:
+            save_packed_masks(
+                cpath,
+                {"dets": dets_blob_out},
+                meta={"saved_n": eff_b, "min_thresh": cache_floor, "h": native_hw[0], "w": native_hw[1]},
+                prune_base_dir=get_cache_root(),
+            )
             if not output_native_res and native_hw != (h, w):
                 masks = resize_mask_chunked(masks, (h, w))
         status = "miss" if cpath is not None else "off"

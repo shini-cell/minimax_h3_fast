@@ -223,24 +223,49 @@ def test_rfdetr_cache_hit_and_param_invalidation(tmp_path, monkeypatch):
     assert out2.shape == (3, 512, 512)
     assert torch.equal(out2[2], out2[1])
 
-    # Changing threshold or toggling hat invalidates cache
-    monkeypatch.setattr(rfdetr_nodes, "_load_rfdetr_predictor", _fake_load)
-    RFDetrAccessoryFast.execute(
+    # Changing threshold (>= 0.15), protect_classes, or glove_min_consec_frames HITS cache (0 extra loads)
+    res_t45 = RFDetrAccessoryFast.execute(
         image=img2,
         threshold=0.45,
         active_frames=2,
         disk_cache=True,
         source_video_path=str(vid),
     )
-    assert calls["load"] == 2
-    RFDetrAccessoryFast.execute(
+    assert res_t45.ui["minimax_cache"][0]["status"] == "hit"
+    assert torch.equal(res_t45.args[0], out1)
+
+    res_no_hat = RFDetrAccessoryFast.execute(
         image=img2,
         protect_classes=["glasses", "headband", "glove", "watch"],
         active_frames=2,
         disk_cache=True,
         source_video_path=str(vid),
     )
-    assert calls["load"] == 3
+    assert res_no_hat.ui["minimax_cache"][0]["status"] == "hit"
+    assert float(res_no_hat.args[0].sum()) == 0.0
+
+    # Lowering threshold BELOW cached floor (0.10 < 0.15) triggers cache miss and re-caches at 0.10
+    monkeypatch.setattr(rfdetr_nodes, "_load_rfdetr_predictor", _fake_load)
+    res_low = RFDetrAccessoryFast.execute(
+        image=img2,
+        threshold=0.10,
+        active_frames=2,
+        disk_cache=True,
+        source_video_path=str(vid),
+    )
+    assert res_low.ui["minimax_cache"][0]["status"] == "miss"
+    assert calls["load"] == 2
+
+    # Subsequent run at 0.12 hits the re-cached 0.10 floor
+    monkeypatch.setattr(rfdetr_nodes, "_load_rfdetr_predictor", _boom)
+    res_12 = RFDetrAccessoryFast.execute(
+        image=img2,
+        threshold=0.12,
+        active_frames=2,
+        disk_cache=True,
+        source_video_path=str(vid),
+    )
+    assert res_12.ui["minimax_cache"][0]["status"] == "hit"
 
 
 def test_rfdetr_loads_on_cpu_and_frees_memory_before_device_move(tmp_path, monkeypatch):
@@ -531,3 +556,177 @@ def test_rfdetr_direct_forward_dynamic_res_parity_and_fallback(tmp_path, monkeyp
     rfdetr_nodes._PREDICTOR_CACHE = (("k", torch.float32, "cpu"), p_bad)
     RFDetrAccessoryFast.execute(image=images[:2], keep_model_cached=False, disk_cache=False)
     assert rfdetr_nodes._PREDICTOR_CACHE is None
+
+
+def test_rfdetr_sparse_dets_cache_toggles_direct_and_fallback_and_corrupt(tmp_path, monkeypatch):
+    import folder_paths
+    import rfdetr_nodes
+
+    monkeypatch.setattr(folder_paths, "get_user_directory", lambda: str(tmp_path / "cache"))
+    vid_d = tmp_path / "direct.mp4"
+    vid_d.write_bytes(b"rfdetr-direct")
+
+    class _RichInfModel(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.offset = 0
+            self.p = torch.nn.Parameter(torch.zeros(1))
+
+        def forward(self, x):
+            b = x.shape[0]
+            logits = torch.full((b, 6, 46), -10.0, dtype=x.dtype, device=x.device)
+            masks = torch.full((b, 6, 16, 16), -5.0, dtype=x.dtype, device=x.device)
+            # q0: hat (14) score 0.80 -> logit(0.80)
+            logits[:, 0, 14] = float(torch.logit(torch.tensor(0.80)))
+            masks[:, 0, 0:4, 0:4] = 5.0
+            # q1: shoe (23, OFF by default) score 0.40
+            logits[:, 1, 23] = float(torch.logit(torch.tensor(0.40)))
+            masks[:, 1, 0:4, 12:16] = 5.0
+            # q2: glove (17) f0 blip + f2..f4 3-frame run, score 0.60
+            for bi in range(b):
+                if (self.offset + bi) in (0, 2, 3, 4):
+                    logits[bi, 2, 17] = float(torch.logit(torch.tensor(0.60)))
+            self.offset += b
+            masks[:, 2, 8:12, 8:12] = 5.0
+            # q3: hat (14) score 0.22 (between 0.15 floor and 0.30 default)
+            logits[:, 3, 14] = float(torch.logit(torch.tensor(0.22)))
+            masks[:, 3, 12:16, 0:4] = 5.0
+            # q4: non-accessory class 1 (shirt, NOT in RFDETR_CLASS_IDS) score 0.99 -> must NOT be stored
+            logits[:, 4, 1] = 5.0
+            masks[:, 4, :, :] = 5.0
+            # q5: hat (14) score 0.12 (below 0.15 floor)
+            logits[:, 5, 14] = float(torch.logit(torch.tensor(0.12)))
+            masks[:, 5, 4:8, 4:8] = 5.0
+            return (torch.zeros((b, 6, 4)), logits, masks)
+
+    def _make_direct():
+        return SimpleNamespace(
+            means=[0.5, 0.5, 0.5],
+            stds=[0.5, 0.5, 0.5],
+            _optimized_dtype=torch.float32,
+            model=SimpleNamespace(
+                inference_model=_RichInfModel(),
+                resolution=32,
+                device=torch.device("cpu"),
+                postprocess=SimpleNamespace(num_select=10),
+                args=SimpleNamespace(use_grouppose_keypoints=False),
+            ),
+        )
+
+    calls = {"load": 0}
+    monkeypatch.setattr(
+        rfdetr_nodes,
+        "_load_rfdetr_predictor",
+        lambda *a, **kw: (calls.__setitem__("load", calls["load"] + 1) or _make_direct()),
+    )
+    images = torch.zeros((6, 16, 16, 3), dtype=torch.float32)
+
+    # First run caches at floor 0.15
+    miss = RFDetrAccessoryFast.execute(
+        image=images, threshold=0.30, active_frames=5, disk_cache=True, source_video_path=str(vid_d)
+    )
+    assert calls["load"] == 1
+    assert miss.ui["minimax_cache"][0]["status"] == "miss"
+
+    # Toggle chips, threshold (0.30 -> 0.45 -> 0.20), glove_min_consec_frames (3 -> 1): 0 GPU calls + exact torch.equal
+    monkeypatch.setattr(
+        rfdetr_nodes, "_load_rfdetr_predictor", lambda *a, **kw: (_ for _ in ()).throw(AssertionError("hit"))
+    )
+    configs = [
+        dict(threshold=0.30, protect_classes=["glasses", "hat", "headband", "glove", "watch"], glove_min_consec_frames=3),
+        dict(threshold=0.45, protect_classes=["glasses", "hat", "headband", "glove", "watch"], glove_min_consec_frames=3),
+        dict(threshold=0.20, protect_classes=["hat", "shoe", "glove"], glove_min_consec_frames=1),
+        dict(threshold=0.30, protect_classes=["shoe"], glove_min_consec_frames=3),
+    ]
+    for cfg in configs:
+        hit = RFDetrAccessoryFast.execute(
+            image=images, active_frames=5, disk_cache=True, source_video_path=str(vid_d), **cfg
+        )
+        assert hit.ui["minimax_cache"][0]["status"] == "hit"
+        fresh = run_rfdetr_accessory_masks(
+            _make_direct(),
+            images,
+            *rfdetr_nodes.resolve_rfdetr_selection(cfg["protect_classes"])[:1],
+            glove_enabled=rfdetr_nodes.resolve_rfdetr_selection(cfg["protect_classes"])[1],
+            threshold=cfg["threshold"],
+            glove_min_consec_frames=cfg["glove_min_consec_frames"],
+            active_frames=5,
+            device=torch.device("cpu"),
+            output_native_res=True,
+        )
+        assert torch.equal(hit.args[0], fresh)
+
+    # Verify non-accessory class 1 was NOT stored in the serialized blob
+    from _mask_cache import load_packed_masks
+    pmk_files = list((tmp_path / "cache" / "minimax_mask_cache" / "RFDetrAccessoryFast").glob("*.pmk"))
+    assert len(pmk_files) == 1
+    got, meta = load_packed_masks(str(pmk_files[0]))
+    assert meta["min_thresh"] == 0.15
+    parsed = rfdetr_nodes.deserialize_rfdetr_detections(got["dets"], expected_hw=(16, 16), max_frames=5)
+    assert parsed is not None
+    assert all(cid in RFDETR_CLASS_IDS.values() for _, cid, _, _ in parsed[0])
+
+    # Lowering threshold to 0.10 (< 0.15) misses and re-caches q5 (0.12)
+    monkeypatch.setattr(
+        rfdetr_nodes,
+        "_load_rfdetr_predictor",
+        lambda *a, **kw: (calls.__setitem__("load", calls["load"] + 1) or _make_direct()),
+    )
+    res_10 = RFDetrAccessoryFast.execute(
+        image=images, threshold=0.10, active_frames=5, disk_cache=True, source_video_path=str(vid_d)
+    )
+    assert calls["load"] == 2
+    assert res_10.ui["minimax_cache"][0]["status"] == "miss"
+    assert res_10.args[0][0, 5, 5].item() == 1.0  # q5 (0.12) now visible
+
+    # Fallback predictor.predict() path with confidence scores
+    vid_fb = tmp_path / "fallback.mp4"
+    vid_fb.write_bytes(b"rfdetr-fb")
+    seen_thresh: list[float] = []
+
+    class _ConfDet:
+        def __init__(self, cids, confs, masks):
+            self.class_id = np.array(cids, dtype=np.int32)
+            self.confidence = np.array(confs, dtype=np.float32)
+            self.mask = masks
+
+        def __len__(self):
+            return len(self.class_id)
+
+    class _ConfPredictor:
+        def predict(self, frames, threshold=0.30, include_source_image=False, batch=None):
+            seen_thresh.append(threshold)
+            m1 = np.zeros((16, 16), dtype=bool)
+            m1[0:4, 0:4] = True
+            m2 = np.zeros((16, 16), dtype=bool)
+            m2[8:12, 8:12] = True
+            return [SimpleNamespace(detections=_ConfDet([14, 23], [0.50, 0.25], np.stack([m1, m2]))) for _ in frames]
+
+    monkeypatch.setattr(rfdetr_nodes, "_load_rfdetr_predictor", lambda *a, **kw: _ConfPredictor())
+    fb_miss = RFDetrAccessoryFast.execute(
+        image=images[:2], threshold=0.30, disk_cache=True, source_video_path=str(vid_fb)
+    )
+    assert seen_thresh == [0.15]  # widened floor for disk_cache=True
+    assert fb_miss.args[0][0, 1, 1].item() == 1.0
+    assert fb_miss.args[0][0, 10, 10].item() == 0.0
+
+    # disk_cache=False keeps caller threshold (does NOT widen to 0.15)
+    seen_thresh.clear()
+    RFDetrAccessoryFast.execute(image=images[:2], threshold=0.30, disk_cache=False)
+    assert seen_thresh == [0.30]
+
+    # Toggle shoe ON at threshold=0.20 hits fallback cache
+    monkeypatch.setattr(
+        rfdetr_nodes, "_load_rfdetr_predictor", lambda *a, **kw: (_ for _ in ()).throw(AssertionError("hit"))
+    )
+    fb_hit = RFDetrAccessoryFast.execute(
+        image=images[:2], threshold=0.20, protect_classes=["shoe"], disk_cache=True, source_video_path=str(vid_fb)
+    )
+    assert fb_hit.ui["minimax_cache"][0]["status"] == "hit"
+    assert fb_hit.args[0][0, 1, 1].item() == 0.0
+    assert fb_hit.args[0][0, 10, 10].item() == 1.0
+
+    # Corrupt detection blob returns None
+    assert rfdetr_nodes.deserialize_rfdetr_detections(b"short") is None
+    assert rfdetr_nodes.deserialize_rfdetr_detections(b"\x01\x00\x00\x00\x10\x00\x00\x00\x10\x00\x00\x00" + b"bad") is None
+    assert rfdetr_nodes.deserialize_rfdetr_detections(got["dets"], expected_hw=(32, 32)) is None
