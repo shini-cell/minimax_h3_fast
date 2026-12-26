@@ -483,7 +483,8 @@ def run_sapiens2_masks(
     out = torch.zeros((b, out_h, out_w), dtype=torch.float32, device=idev)
     skin_out = torch.zeros((b, out_h, out_w), dtype=torch.float32, device=idev) if return_skin_mask else None
     moved_out = torch.zeros((b, out_h, out_w), dtype=torch.float32, device=idev) if return_apparel_moved else None
-    if eff_b == 0 or not class_ids:
+    base_skin = _SKIN_PROTECT_IDS if skin_protect_ids is None else skin_protect_ids
+    if eff_b == 0 or (not class_ids and (not return_skin_mask or not base_skin)):
         if return_apparel_moved:
             return (out, skin_out, moved_out)
         return (out, skin_out) if return_skin_mask else out
@@ -492,10 +493,10 @@ def run_sapiens2_masks(
     run_dtype = _select_run_dtype(run_device)
 
     lut = torch.zeros(29, dtype=torch.bool, device=run_device)
-    lut[torch.tensor(class_ids, dtype=torch.long, device=run_device)] = True
+    if class_ids:
+        lut[torch.tensor(class_ids, dtype=torch.long, device=run_device)] = True
     skin_lut = None
     if return_skin_mask:
-        base_skin = _SKIN_PROTECT_IDS if skin_protect_ids is None else skin_protect_ids
         skin_ids = [i for i in base_skin if i not in class_ids]
         skin_lut = torch.zeros(29, dtype=torch.bool, device=run_device)
         if skin_ids:
@@ -507,6 +508,7 @@ def run_sapiens2_masks(
     std = torch.tensor(_IMAGENET_STD, device=run_device, dtype=torch.float32).view(1, 3, 1, 1)
 
     pbar = comfy.utils.ProgressBar(eff_b)
+    comfy.model_management.free_memory(int(2.5 * 1024**3), run_device)
     model.to(device=run_device, dtype=run_dtype)
     try:
         from concurrent.futures import ThreadPoolExecutor
@@ -754,7 +756,7 @@ class Sapiens2SegFast(io.ComfyNode):
         skin_protect_ids, anchor_ids = resolve_sapiens2_skin_ids(**{k: (k in prot_set) for k in SAPIENS2_PROTECT_OPTIONS})
         ih, iw = (int(x) for x in infer_size.split("x"))
         b, h, w = int(image.shape[0]), int(image.shape[1]), int(image.shape[2])
-        if not class_ids:
+        if not class_ids and not skin_protect_ids:
             oh, ow = (ih, iw) if output_native_res else (h, w)
             z = torch.zeros((b, oh, ow), dtype=torch.float32, device=comfy.model_management.intermediate_device())
             return io.NodeOutput(z, z.clone(), z.clone(), ui=make_cache_ui("off", (time.perf_counter() - t0) * 1000.0))
@@ -827,8 +829,7 @@ class Sapiens2SegFast(io.ComfyNode):
                 import gc
                 gc.collect()
                 trim_malloc()
-                if torch.cuda.is_available():
-                    torch.cuda.empty_cache()
+                comfy.model_management.soft_empty_cache()
 
         if cpath is not None:
             save_packed_masks(

@@ -73,6 +73,7 @@ class _Uint8CHWView:
         self.dtype = torch.float32
 
     def __getitem__(self, idx: slice | int) -> torch.Tensor:
+        check_interrupted()
         if isinstance(idx, int):
             ri = int(self._indices[idx]) if self._indices is not None else idx
             arr = self._frames[ri : ri + 1]
@@ -123,9 +124,28 @@ def _load_yolo(path: str, use_cache: bool):
         return model
 
 
-def _yolo_f0_person_mask(yolo_model: Any, frame_rgb_u8: np.ndarray, imgsz: int = 640, conf: float = 0.25) -> np.ndarray:
+_YOLO_EST_BYTES = int(1.5 * 1024**3)
+
+
+def _yolo_f0_person_mask(
+    yolo_model: Any,
+    frame_rgb_u8: np.ndarray,
+    imgsz: int = 640,
+    conf: float = 0.25,
+    device: torch.device | str | None = None,
+) -> np.ndarray:
+    run_device = torch.device(device) if device is not None else comfy.model_management.get_torch_device()
+    comfy.model_management.free_memory(_YOLO_EST_BYTES, run_device)
     bgr = cv2.cvtColor(frame_rgb_u8, cv2.COLOR_RGB2BGR)
-    r = yolo_model.predict(bgr, classes=[0], conf=conf, imgsz=imgsz, verbose=False, retina_masks=True)[0]
+    r = yolo_model.predict(
+        bgr,
+        classes=[0],
+        conf=conf,
+        imgsz=imgsz,
+        device=str(run_device),
+        verbose=False,
+        retina_masks=True,
+    )[0]
     h, w = frame_rgb_u8.shape[:2]
     if r.boxes is None or len(r.boxes) == 0 or r.masks is None:
         return np.zeros((h, w), dtype=bool)
@@ -545,6 +565,7 @@ class ForegroundGateFast(io.ComfyNode):
                     {
                         "vid": vid_id,
                         "sam3": _sam3_model_signature(model),
+                        "patches_uuid": str(getattr(model, "patches_uuid", "") or ""),
                         "yolo_model": yolo_model,
                         "yolo_imgsz": int(yolo_imgsz),
                         "yolo_conf": round(float(yolo_conf), 6),
@@ -603,6 +624,11 @@ class ForegroundGateFast(io.ComfyNode):
             n = int(frames_u8.shape[0])
 
         h, w = int(frames_u8.shape[1]), int(frames_u8.shape[2])
+        if n == 0:
+            return io.NodeOutput(
+                torch.zeros((0, h, w), dtype=torch.float32, device=comfy.model_management.intermediate_device()),
+                ui=make_cache_ui("off", (time.perf_counter() - t0) * 1000.0, 0),
+            )
 
         # 1) YOLO11l on f0 only
         ypath = _resolve_yolo_path(yolo_model)
@@ -613,8 +639,7 @@ class ForegroundGateFast(io.ComfyNode):
             import gc
             gc.collect()
             trim_malloc()
-            if torch.cuda.is_available():
-                torch.cuda.empty_cache()
+            comfy.model_management.soft_empty_cache()
 
         if not f0_mask.any():
             if cpath is not None:
@@ -657,28 +682,29 @@ class ForegroundGateFast(io.ComfyNode):
 
                 seed_idx = rev_len - 1
                 seed_bin = unpack_masks(packed[seed_idx : seed_idx + 1, 0]).unsqueeze(1).float()
-                seed_mask = F.interpolate(seed_bin, size=(h, w), mode="nearest").to(device=device, dtype=dtype)
-                rev_indices = (
-                    np.arange(rev_len - 1, -1, -1, dtype=np.int64)
-                    if frames_are_strided
-                    else fwd_indices[:rev_len][::-1].copy()
-                )
-                view_rev = _Uint8CHWView(frames_u8, indices=rev_indices)
-                tr_rev = sam3_model.forward_video(
-                    images=view_rev,
-                    initial_masks=seed_mask,
-                    pbar=pbar,
-                    text_prompts=None,
-                    new_det_thresh=0.5,
-                    max_objects=1,
-                    detect_interval=0,
-                    target_device=device,
-                    target_dtype=dtype,
-                )
-                packed_rev = tr_rev.get("packed_masks")
-                if packed_rev is not None and packed_rev.shape[0] == rev_len:
-                    packed = packed.clone()
-                    packed[:rev_len] = packed_rev.flip(0)
+                if seed_bin.any():
+                    seed_mask = F.interpolate(seed_bin, size=(h, w), mode="nearest").to(device=device, dtype=dtype)
+                    rev_indices = (
+                        np.arange(rev_len - 1, -1, -1, dtype=np.int64)
+                        if frames_are_strided
+                        else fwd_indices[:rev_len][::-1].copy()
+                    )
+                    view_rev = _Uint8CHWView(frames_u8, indices=rev_indices)
+                    tr_rev = sam3_model.forward_video(
+                        images=view_rev,
+                        initial_masks=seed_mask,
+                        pbar=pbar,
+                        text_prompts=None,
+                        new_det_thresh=0.5,
+                        max_objects=1,
+                        detect_interval=0,
+                        target_device=device,
+                        target_dtype=dtype,
+                    )
+                    packed_rev = tr_rev.get("packed_masks")
+                    if packed_rev is not None and packed_rev.shape[0] == rev_len and packed_rev.any():
+                        packed = packed.clone()
+                        packed[:rev_len] = packed_rev.flip(0)
 
         if cpath is not None:
             if packed is None or packed.numel() == 0:

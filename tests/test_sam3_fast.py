@@ -565,3 +565,49 @@ def test_sam3_detect_v3_visibility_and_tooltips():
     assert {k for k, v in inputs.items() if not getattr(v, "advanced", False)} == visible
     assert all(getattr(inputs[k], "advanced", False) is True for k in inputs if k not in visible)
     assert "5090" not in (inputs["batch_size"].tooltip or "")
+
+
+def test_sam3_fast_custom_freqs_uses_exec_device(tmp_path, monkeypatch):
+    import folder_paths
+
+    plugin = _load_plugin()
+    monkeypatch.setattr(folder_paths, "get_temp_directory", lambda: str(tmp_path / "cache"))
+    called_frames: list[int] = []
+    model = _build_mock_sam3(called_frames)
+    trunk = model.model.diffusion_model.detector.backbone["vision_backbone"].trunk
+    orig_freqs = torch.ones((2, 2))
+    trunk.freqs_cis = orig_freqs
+    trunk.pos_embed = torch.zeros((1, 1 + 16, 64))
+
+    seen_to_devices: list[torch.device] = []
+    sentinel_device = torch.device("meta")
+
+    class _FakeFreqs:
+        def to(self, device=None, dtype=None):
+            seen_to_devices.append(device)
+            return torch.zeros((1, 1), dtype=dtype)
+
+    monkeypatch.setattr(plugin, "rope_2d", lambda *a, **kw: _FakeFreqs())
+    monkeypatch.setattr(plugin.comfy.model_management, "get_torch_device", lambda: sentinel_device)
+    monkeypatch.setattr(
+        plugin,
+        "_extract_text_prompts",
+        lambda cond, device, dtype: [(torch.ones(1, 2, 8, dtype=dtype), None, 5)],
+    )
+    # Fail right after swap (inside try/finally) or let it run; monkeypatch resizer to abort cleanly.
+    class _Stop(Exception):
+        pass
+
+    model.model.diffusion_model.detector.backbone["language_backbone"]["resizer"] = lambda emb: (_ for _ in ()).throw(_Stop())
+
+    with pytest.raises(_Stop):
+        plugin.SAM3_DetectFast.execute(
+            model=model,
+            image=torch.zeros((1, 16, 16, 3)),
+            conditioning=["dummy"],
+            detect_size="672",
+            disk_cache=False,
+        )
+
+    assert seen_to_devices == [sentinel_device]
+    assert trunk.freqs_cis is orig_freqs

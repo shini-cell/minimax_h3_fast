@@ -287,6 +287,7 @@ def run_segformer_masks(
     std = torch.tensor(_IMAGENET_STD, device=run_device, dtype=torch.float32).view(1, 3, 1, 1)
 
     pbar = comfy.utils.ProgressBar(eff_b)
+    comfy.model_management.free_memory(int(1.5 * 1024**3), run_device)
     model.to(device=run_device, dtype=run_dtype)
     try:
         with torch.inference_mode():
@@ -551,8 +552,7 @@ class SegFormerClothesFast(io.ComfyNode):
                 import gc
                 gc.collect()
                 trim_malloc()
-                if torch.cuda.is_available():
-                    torch.cuda.empty_cache()
+                comfy.model_management.soft_empty_cache()
 
         if cpath is not None:
             to_save = {"mask": masks[:eff_b]}

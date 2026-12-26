@@ -185,7 +185,7 @@ def _load_rfdetr_predictor(model_name: str, batch_size: int, run_dtype: torch.dt
             "rfdetr package is required for RFDetrAccessoryFast. Install it with: pip install rfdetr"
         ) from exc
 
-    model = RFDETR.from_checkpoint(path)
+    model = RFDETR.from_checkpoint(path, device="cpu")
     predictor = model.inference(compile=False, batch_size=int(batch_size), dtype=run_dtype)
     _PREDICTOR_CACHE = (key, predictor)
     return predictor
@@ -222,6 +222,7 @@ def run_rfdetr_accessory_masks(
     pre_resize = output_native_res and (h, w) != (out_h, out_w)
 
     pbar = comfy.utils.ProgressBar(eff_b)
+    comfy.model_management.free_memory(int(1.5 * 1024**3), run_device)
     _set_predictor_device(predictor, run_device)
     try:
         with torch.inference_mode():
@@ -511,8 +512,7 @@ class RFDetrAccessoryFast(io.ComfyNode):
                 import gc
                 gc.collect()
                 trim_malloc()
-                if torch.cuda.is_available():
-                    torch.cuda.empty_cache()
+                comfy.model_management.soft_empty_cache()
 
         if cpath is not None:
             save_packed_masks(cpath, {"mask": masks[:eff_b]}, meta={"saved_n": eff_b}, prune_base_dir=get_cache_root())

@@ -9,6 +9,7 @@ import tempfile
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
+import comfy.model_management
 import comfy.utils
 import cv2
 import folder_paths
@@ -25,6 +26,7 @@ if __package__:
         check_interrupted,
         expand_filename_prefix,
         find_ffmpeg,
+        probe_video,
         video_encoder_args,
         wait_process_cancellable,
         write_ffmetadata_file,
@@ -39,6 +41,7 @@ else:
         check_interrupted,
         expand_filename_prefix,
         find_ffmpeg,
+        probe_video,
         video_encoder_args,
         wait_process_cancellable,
         write_ffmetadata_file,
@@ -342,7 +345,7 @@ def _prep_mask_cuda(
     post_subtract_blur: int = 0,
     rmk_file=None,
 ) -> float:
-    device = torch.device("cuda")
+    device = comfy.model_management.get_torch_device()
     frame_px = max(1, out_h * out_w)
     chunk = max(1, min(32, copy_n, 32_000_000 // frame_px))
     abs_grow = abs(grow)
@@ -679,7 +682,7 @@ def prep_mask_single_channel(
 
     pbar = comfy.utils.ProgressBar(copy_n)
     max_blur = max(blur, gate_blur if gate_ext is not None else 0, post_subtract_blur)
-    use_cuda = torch.cuda.is_available() and max_blur < min(out_h, out_w)
+    use_cuda = comfy.model_management.get_torch_device().type == "cuda" and max_blur < min(out_h, out_w)
     ran_cuda = False
     rmk_written = False
 
@@ -753,7 +756,7 @@ def prep_mask_single_channel(
                     pass
             if "out of memory" not in str(exc).lower():
                 raise
-            torch.cuda.empty_cache()
+            comfy.model_management.soft_empty_cache()
         except BaseException:
             if rmk_fh is not None:
                 rmk_fh.close()
@@ -836,7 +839,7 @@ def prep_mask_single_channel(
 def _compute_preview_size(w: int, h: int, min_dim: int) -> tuple[int, int]:
     """Scale (w, h) down so min(w, h) <= min_dim, keeping even dims for yuv420p."""
     if min_dim <= 0 or min(w, h) <= min_dim:
-        return w, h
+        return max(2, (int(w) // 2) * 2), max(2, (int(h) // 2) * 2)
     scale = min_dim / min(w, h)
     return max(2, (round(w * scale) // 2) * 2), max(2, (round(h * scale) // 2) * 2)
 
@@ -865,7 +868,8 @@ def render_mask_preview_video(
     use_path = bool(source_video_path and str(source_video_path).strip())
 
     if use_path:
-        src_w, src_h = int(mask3.shape[2]), int(mask3.shape[1])
+        info = probe_video(str(source_video_path))
+        src_w, src_h = int(info["width"]), int(info["height"])
     elif video is not None:
         video = _normalize_video(video)
         n = min(n, int(video.shape[0]))
@@ -909,7 +913,7 @@ def render_mask_preview_video(
         str(out_path),
     ])
 
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    device = comfy.model_management.get_torch_device()
     color_t = (
         torch.tensor(_parse_rgb_color(color), dtype=torch.float32, device=device).view(1, 1, 1, 3)
         if has_overlay
@@ -950,7 +954,7 @@ def render_mask_preview_video(
                         m_c.unsqueeze(1), size=(h, w), mode="bilinear", align_corners=False
                     ).squeeze(1)
                 if has_overlay:
-                    alpha = m_c.clamp_(0.0, 1.0).unsqueeze(-1)
+                    alpha = m_c.clamp(0.0, 1.0).unsqueeze(-1)
                     if src_reader is not None:
                         vid_c = src_reader.read_chunk_u8(cur_n).to(device=device, dtype=torch.float32)
                         assert color_255 is not None
@@ -972,7 +976,7 @@ def render_mask_preview_video(
                             vid_c = vid_c.expand(-1, -1, -1, 3)
                         chunk_u8 = (vid_c * (1.0 - alpha) + color_t * alpha).clamp_(0.0, 1.0).mul_(255.0).round_().to(torch.uint8)
                 else:
-                    chunk_u8 = m_c.clamp_(0.0, 1.0).mul_(255.0).round_().to(torch.uint8)
+                    chunk_u8 = m_c.clamp(0.0, 1.0).mul(255.0).round().to(torch.uint8)
                 u8_arr = chunk_u8.cpu().contiguous().numpy()
                 if save_metadata and first_frame_u8 is None and (prompt or extra_pnginfo):
                     first_frame_u8 = u8_arr[0].copy()
@@ -1091,9 +1095,18 @@ class RawMaskReader:
         if magic != _RAW_MASK_MAGIC:
             self._f.close()
             raise ValueError(f"Invalid raw mask magic in {path}: {magic!r}")
-        self.frames = int(n)
-        self.height = int(h)
-        self.width = int(w)
+        n_i, h_i, w_i = int(n), int(h), int(w)
+        expected_size = _RAW_MASK_HEADER.size + n_i * h_i * w_i
+        actual_size = os.fstat(self._f.fileno()).st_size
+        if n_i <= 0 or h_i <= 0 or w_i <= 0 or actual_size != expected_size:
+            self._f.close()
+            raise ValueError(
+                f"Invalid raw mask file {path}: header=({n_i}, {h_i}, {w_i}), "
+                f"expected {expected_size} bytes, got {actual_size}"
+            )
+        self.frames = n_i
+        self.height = h_i
+        self.width = w_i
         self._pos = 0
         self._last = np.zeros((self.height, self.width), dtype=np.uint8)
         self._buf = np.empty((4, self.height, self.width), dtype=np.uint8)
@@ -1541,7 +1554,8 @@ class MaskVideoPreviewFast(io.ComfyNode):
         mask3 = _to_3d_mask(mask)
         use_path = bool(source_video_path and str(source_video_path).strip())
         if use_path:
-            w, h = int(mask3.shape[2]), int(mask3.shape[1])
+            info = probe_video(str(source_video_path))
+            w, h = int(info["width"]), int(info["height"])
         elif video is not None:
             video = _normalize_video(video)
             w, h = int(video.shape[2]), int(video.shape[1])

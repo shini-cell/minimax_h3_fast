@@ -239,3 +239,48 @@ def test_rfdetr_cache_hit_and_param_invalidation(tmp_path, monkeypatch):
         source_video_path=str(vid),
     )
     assert calls["load"] == 3
+
+
+def test_rfdetr_loads_on_cpu_and_frees_memory_before_device_move(tmp_path, monkeypatch):
+    import sys
+    from types import ModuleType
+    import comfy.model_management as mm
+    import folder_paths
+    import rfdetr_nodes
+
+    ckpt_dir = tmp_path / "models" / "rfdetr"
+    ckpt_dir.mkdir(parents=True)
+    ckpt = ckpt_dir / "rfdetr_seg.pth"
+    ckpt.write_bytes(b"ckpt")
+    monkeypatch.setattr(folder_paths, "models_dir", str(tmp_path / "models"))
+    rfdetr_nodes._PREDICTOR_CACHE = None
+
+    events: list[tuple] = []
+
+    class _FakeRFDETR:
+        @classmethod
+        def from_checkpoint(cls, path, **kwargs):
+            events.append(("from_checkpoint", kwargs.get("device")))
+            return cls()
+
+        def inference(self, compile=False, batch_size=1, dtype=None):
+            return _FakePredictor([SimpleNamespace(detections=_FakeDet(np.array([], dtype=np.int32), np.zeros((0, 16, 16), dtype=bool)))])
+
+    fake_mod = ModuleType("rfdetr")
+    fake_mod.RFDETR = _FakeRFDETR
+    monkeypatch.setitem(sys.modules, "rfdetr", fake_mod)
+
+    pred = rfdetr_nodes._load_rfdetr_predictor("rfdetr_seg.pth", batch_size=2, run_dtype=torch.float32)
+    assert events == [("from_checkpoint", "cpu")]
+
+    events.clear()
+    monkeypatch.setattr(mm, "free_memory", lambda nbytes, dev: events.append(("free", dev)))
+    monkeypatch.setattr(rfdetr_nodes, "_set_predictor_device", lambda p, d: events.append(("set_dev", d)))
+    run_rfdetr_accessory_masks(
+        pred,
+        torch.zeros((1, 16, 16, 3)),
+        always_ids={14},
+        glove_enabled=False,
+        device=torch.device("cpu"),
+    )
+    assert events[:2] == [("free", torch.device("cpu")), ("set_dev", torch.device("cpu"))]

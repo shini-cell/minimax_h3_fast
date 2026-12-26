@@ -313,7 +313,7 @@ class SAM3_DetectFast(io.ComfyNode):
             pretrain_grid = int(round((trunk.pos_embed.shape[1] - 1) ** 0.5))
             custom_freqs = rope_2d(
                 g, g, trunk.embed_dim // trunk.num_heads, scale_pos=pretrain_grid / g
-            ).to(device=orig_freqs.device, dtype=orig_freqs.dtype)
+            ).to(device=device, dtype=orig_freqs.dtype)
             trunk.freqs_cis = custom_freqs
 
         try:

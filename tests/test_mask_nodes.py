@@ -603,7 +603,8 @@ def test_render_mask_preview_source_video_path_and_no_input_mutation(sample_mp4:
         skip_first_frames=0,
     )
     probed = probe_video(res[0])
-    assert (probed["width"], probed["height"]) == (64, 48)
+    # Matches probed source_video_path display size (128x96), not smaller mask shape (64x48)
+    assert (probed["width"], probed["height"]) == (128, 96)
     assert probed["nb_frames"] == 8
 
 
@@ -731,3 +732,67 @@ def test_mask_preview_defaults_and_visibility():
     visible = {"mask", "video", "source_video_path", "fps", "filename_prefix", "save_output", "color"}
     assert {k for k, v in inputs.items() if not getattr(v, "advanced", False)} == visible
     assert all(getattr(inputs[k], "advanced", False) is True for k in inputs if k not in visible)
+
+
+def test_compute_preview_size_always_even_and_renders_odd_mask(tmp_path: Path):
+    from mask_nodes import _compute_preview_size
+
+    assert _compute_preview_size(735, 1311, 0) == (734, 1310)
+    assert _compute_preview_size(383, 383, 512) == (382, 382)
+    assert _compute_preview_size(1, 1, 0) == (2, 2)
+
+    odd_mask = torch.zeros((3, 63, 75), dtype=torch.float32)
+    odd_mask[:, 10:40, 10:50] = 1.0
+    out_mp4 = tmp_path / "odd_preview.mp4"
+    render_mask_preview_video(odd_mask, str(out_mp4), 24.0, min_dim=0, use_gpu_codec=False, save_metadata=False)
+    assert out_mp4.is_file() and out_mp4.stat().st_size > 0
+
+
+def test_mask_preview_probes_source_video_aspect(tmp_path: Path, rotated_mp4: Path, monkeypatch: pytest.MonkeyPatch):
+    import folder_paths
+    from _ffmpeg import probe_video
+
+    monkeypatch.setattr(folder_paths, "get_temp_directory", lambda: str(tmp_path))
+    square_mask = torch.ones((4, 64, 64), dtype=torch.float32)
+    res = MaskVideoPreviewFast.execute(
+        mask=square_mask,
+        source_video_path=str(rotated_mp4),
+        fps=24.0,
+        min_dim=0,
+        use_gpu_codec=False,
+        save_metadata=False,
+    )
+    info = res.ui.as_dict()["images"][0]
+    out_mp4 = tmp_path / info["subfolder"] / info["filename"] if info["subfolder"] else tmp_path / info["filename"]
+    probed = probe_video(str(out_mp4))
+    assert (probed["width"], probed["height"]) == (64, 128)
+
+
+def test_raw_mask_reader_validates_size_and_dims_in_init(tmp_path: Path):
+    from mask_nodes import RawMaskReader, _RAW_MASK_HEADER, _RAW_MASK_MAGIC
+
+    trunc = tmp_path / "trunc.rmk"
+    trunc.write_bytes(_RAW_MASK_HEADER.pack(_RAW_MASK_MAGIC, 4, 8, 8) + b"\x00" * 10)
+    with pytest.raises(ValueError, match="expected"):
+        RawMaskReader(str(trunc))
+
+    zero_dim = tmp_path / "zero.rmk"
+    zero_dim.write_bytes(_RAW_MASK_HEADER.pack(_RAW_MASK_MAGIC, 0, 8, 8))
+    with pytest.raises(ValueError, match="header="):
+        RawMaskReader(str(zero_dim))
+
+
+def test_mask_nodes_use_comfy_get_torch_device(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
+    import comfy.model_management as mm
+    import mask_nodes
+
+    seen: list[str] = []
+    monkeypatch.setattr(mm, "get_torch_device", lambda: seen.append("get") or torch.device("cpu"))
+    render_mask_preview_video(
+        torch.zeros((2, 16, 16)),
+        str(tmp_path / "dev.mp4"),
+        24.0,
+        use_gpu_codec=False,
+        save_metadata=False,
+    )
+    assert "get" in seen

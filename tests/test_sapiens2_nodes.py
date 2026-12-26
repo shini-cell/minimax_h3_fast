@@ -386,3 +386,38 @@ def test_sapiens2_cc_touch_px_independent_of_input_res():
     )
     assert float(moved_small.sum()) > 0.0
     assert torch.equal(moved_small, moved_large)
+
+
+def test_sapiens2_protect_only_empty_include_classes_and_free_memory(monkeypatch):
+    import comfy.model_management as mm
+    import sapiens2_nodes
+
+    events: list[str] = []
+
+    class _HeadModel(torch.nn.Module):
+        def to(self, *args, **kwargs):
+            events.append("to")
+            return super().to(*args, **kwargs)
+
+        def forward(self, x):
+            b, _, h, w = x.shape
+            logits = torch.full((b, 29, h, w), -5.0, device=x.device, dtype=torch.float32)
+            logits[:, 3, :, :] = 5.0  # Face_Neck -> protect_head
+            return logits
+
+    monkeypatch.setattr(mm, "free_memory", lambda nbytes, dev: events.append("free"))
+    monkeypatch.setattr(sapiens2_nodes, "_load_sapiens2_model", lambda model_name: _HeadModel().eval())
+
+    img = torch.zeros((2, 32, 32, 3), dtype=torch.float32)
+    mask, skin, moved = Sapiens2SegFast.execute(
+        image=img,
+        infer_size="512x384",
+        include_classes=[],
+        protect_regions=["protect_head"],
+        output_native_res=False,
+        disk_cache=False,
+    )
+    assert events[:2] == ["free", "to"]
+    assert float(mask.sum()) == 0.0
+    assert float(skin.mean()) == 1.0
+    assert float(moved.sum()) == 0.0

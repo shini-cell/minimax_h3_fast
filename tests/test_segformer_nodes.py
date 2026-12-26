@@ -386,3 +386,25 @@ def test_segformer_include_wins_over_protect_and_cache_key(tmp_path, monkeypatch
     assert calls["load"] == 2
     assert float(m_ov[:, :, 24:].mean()) == 1.0
     assert float(p_ov[:, :, 24:].mean()) == 0.0
+
+
+def test_segformer_calls_free_memory_before_to(monkeypatch):
+    import comfy.model_management as mm
+
+    events: list[str] = []
+
+    class _SpySegFormer(_FakeSegFormerModel):
+        def to(self, *args, **kwargs):
+            events.append("to")
+            return self
+
+    monkeypatch.setattr(mm, "free_memory", lambda nbytes, dev: events.append("free"))
+    model = _SpySegFormer(num_labels=18, pred_class_left=3, pred_class_right=12)
+    run_segformer_masks(
+        model,
+        torch.zeros((1, 16, 16, 3)),
+        class_ids=[3],
+        infer_size=16,
+        device=torch.device("cpu"),
+    )
+    assert events[:2] == ["free", "to"]

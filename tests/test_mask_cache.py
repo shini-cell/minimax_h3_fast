@@ -396,3 +396,52 @@ def test_v4_schema_cleanups_and_yolo_cache_clear(monkeypatch):
     foreground_gate_nodes._YOLO_CACHE = ("old.pt", "old_model")
     foreground_gate_nodes._load_yolo("new.pt", use_cache=False)
     assert foreground_gate_nodes._YOLO_CACHE is None
+
+
+def test_mask_cache_clear_route_empty_json_falls_back_to_query_node(monkeypatch):
+    import asyncio
+    import sys
+    from types import ModuleType
+    import _mask_cache
+
+    routes_map = {}
+
+    class _FakeRoutes:
+        def get(self, path):
+            def dec(fn):
+                routes_map[("GET", path)] = fn
+                return fn
+            return dec
+
+        def post(self, path):
+            def dec(fn):
+                routes_map[("POST", path)] = fn
+                return fn
+            return dec
+
+    fake_web = ModuleType("aiohttp.web")
+    fake_web.json_response = lambda data, status=200: (data, status)
+    fake_aiohttp = ModuleType("aiohttp")
+    fake_aiohttp.web = fake_web
+
+    fake_server = ModuleType("server")
+    fake_server.PromptServer = type("PS", (), {"instance": type("I", (), {"routes": _FakeRoutes()})()})
+    monkeypatch.setitem(sys.modules, "aiohttp", fake_aiohttp)
+    monkeypatch.setitem(sys.modules, "aiohttp.web", fake_web)
+    monkeypatch.setitem(sys.modules, "server", fake_server)
+
+    cleared: list[str | None] = []
+    monkeypatch.setattr(_mask_cache, "_ROUTES_REGISTERED", False)
+    monkeypatch.setattr(_mask_cache, "clear_cache", lambda node=None: cleared.append(node) or {"cleared": node})
+    assert _mask_cache.register_mask_cache_routes() is True
+
+    class _FakeReq:
+        query = {"node": "Sapiens2SegFast"}
+
+        async def json(self):
+            return {}
+
+    resp, status = asyncio.run(routes_map[("POST", "/minimax_h3_fast/mask_cache/clear")](_FakeReq()))
+    assert status == 200
+    assert cleared == ["Sapiens2SegFast"]
+    assert resp == {"cleared": "Sapiens2SegFast"}

@@ -503,13 +503,13 @@ def register_mask_cache_routes() -> bool:
 
     @routes.post("/minimax_h3_fast/mask_cache/clear")
     async def _minimax_mask_cache_clear(request):
-        node = None
+        node = request.query.get("node")
         try:
             body = await request.json()
             if isinstance(body, dict):
-                node = body.get("node")
+                node = body.get("node") or node
         except Exception:
-            node = request.query.get("node")
+            pass
         try:
             data = clear_cache(node)
         except ValueError as exc:
