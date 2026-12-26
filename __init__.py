@@ -24,6 +24,7 @@ from ._mask_cache import (
     get_cache_root,
     load_packed_masks,
     make_cache_ui,
+    model_patches_key,
     register_clear_hook,
     register_mask_cache_routes,
     save_packed_masks,
@@ -263,7 +264,7 @@ class SAM3_DetectFast(io.ComfyNode):
                     {
                         "vid": vid_id,
                         "model": _sam3_model_signature(model),
-                        "patches_uuid": str(getattr(model, "patches_uuid", "") or ""),
+                        "patches_uuid": model_patches_key(model),
                         "cond": cond_hash.hex(),
                         "detect_size": sz,
                         "threshold": round(float(threshold), 6),

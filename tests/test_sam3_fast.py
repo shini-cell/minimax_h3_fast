@@ -535,25 +535,62 @@ def test_sam3_fast_disk_cache(tmp_path, monkeypatch):
     assert called_frames == []
     assert torch.equal(out1_hit, out1)
 
+    # Simulated ComfyUI restart: fresh random patches_uuid with 0 patches still hits disk cache
+    model.patches = {}
+    model.object_patches = {}
+    model.patches_uuid = "uuid-restart-1"
+    out1_restart = plugin.SAM3_DetectFast.execute(
+        model=model,
+        image=img1,
+        conditioning=["p1"],
+        threshold=0.5,
+        batch_size=4,
+        frame_stride=2,
+        detect_size="672",
+        active_frames=4,
+        source_video_path=str(vid),
+    )[0]
+    assert called_frames == []
+    assert len(gpu_loads) == 1
+    assert torch.equal(out1_restart, out1)
+
+    # Attaching actual patches invalidates disk cache
+    model.patches = {"weight.a": [(1.0, "lora")]}
+    model.patches_uuid = "uuid-patched-1"
+    plugin.SAM3_DetectFast.execute(
+        model=model,
+        image=img1,
+        conditioning=["p1"],
+        threshold=0.5,
+        batch_size=4,
+        frame_stride=2,
+        detect_size="672",
+        active_frames=4,
+        source_video_path=str(vid),
+    )
+    assert len(gpu_loads) == 2
+    model.patches = {}
+    model.patches_uuid = "uuid-restart-2"
+
     # Changing conditioning, threshold, or skip_first_frames invalidates cache
     cond_val[0] = 2.0
     plugin.SAM3_DetectFast.execute(
         model=model, image=img1, conditioning=["p2"], threshold=0.5, frame_stride=2,
         detect_size="672", active_frames=4, source_video_path=str(vid),
     )
-    assert len(gpu_loads) == 2
+    assert len(gpu_loads) == 3
 
     plugin.SAM3_DetectFast.execute(
         model=model, image=img1, conditioning=["p2"], threshold=0.6, frame_stride=2,
         detect_size="672", active_frames=4, source_video_path=str(vid),
     )
-    assert len(gpu_loads) == 3
+    assert len(gpu_loads) == 4
 
     plugin.SAM3_DetectFast.execute(
         model=model, image=img1, conditioning=["p2"], threshold=0.6, frame_stride=2,
         detect_size="672", active_frames=4, source_video_path=str(vid), skip_first_frames=5,
     )
-    assert len(gpu_loads) == 4
+    assert len(gpu_loads) == 5
 
 
 def test_sam3_detect_v3_visibility_and_tooltips():

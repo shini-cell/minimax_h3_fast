@@ -39,6 +39,7 @@ try:
         get_cache_root,
         load_packed_masks,
         make_cache_ui,
+        model_patches_key,
         save_packed_masks,
         video_identity,
     )
@@ -52,6 +53,7 @@ except ImportError:
         get_cache_root,
         load_packed_masks,
         make_cache_ui,
+        model_patches_key,
         save_packed_masks,
         video_identity,
     )
@@ -582,7 +584,7 @@ class ForegroundGateFast(io.ComfyNode):
                     {
                         "vid": vid_id,
                         "sam3": _sam3_model_signature(model),
-                        "patches_uuid": str(getattr(model, "patches_uuid", "") or ""),
+                        "patches_uuid": model_patches_key(model),
                         "yolo_model": yolo_model,
                         "yolo_imgsz": int(yolo_imgsz),
                         "yolo_conf": round(float(yolo_conf), 6),

@@ -325,14 +325,16 @@ def test_yolo_f0_frees_memory_and_passes_device(monkeypatch):
     assert events[1] == ("predict", str(target_dev))
 
 
-def test_fg_gate_patches_uuid_invalidates_pmk1_cache(tmp_path, monkeypatch):
+def test_fg_gate_patches_uuid_cross_restart_and_invalidation(tmp_path, monkeypatch):
     vid = tmp_path / "clip_patch.mp4"
     vid.write_bytes(b"video-bytes-patch")
     monkeypatch.setattr(folder_paths, "get_temp_directory", lambda: str(tmp_path / "cache"))
 
     called = {"yolo": 0, "sam3": 0}
     model = _make_fake_sam3(called)
-    model.patches_uuid = "uuid-a"
+    model.patches = {}
+    model.object_patches = {}
+    model.patches_uuid = "uuid-proc-1"
 
     monkeypatch.setattr(foreground_gate_nodes, "_load_video_u8", lambda *a, **kw: np.zeros((3, 16, 16, 3), dtype=np.uint8))
     monkeypatch.setattr(foreground_gate_nodes, "_load_yolo", lambda path, use_cache: called.__setitem__("yolo", called["yolo"] + 1) or object())
@@ -342,14 +344,24 @@ def test_fg_gate_patches_uuid_invalidates_pmk1_cache(tmp_path, monkeypatch):
     ForegroundGateFast.execute(model=model, source_video_path=str(vid), backward_fix_frames=0, disk_cache=True)
     assert called == {"yolo": 1, "sam3": 1}
 
-    # Same patches_uuid hits cache
+    # Simulated ComfyUI restart: fresh random patches_uuid with 0 patches MUST hit disk cache
+    model.patches_uuid = "uuid-proc-2"
     ForegroundGateFast.execute(model=model, source_video_path=str(vid), backward_fix_frames=0, disk_cache=True)
     assert called == {"yolo": 1, "sam3": 1}
 
-    # Changed patches_uuid misses cache
-    model.patches_uuid = "uuid-b"
-    ForegroundGateFast.execute(model=model, source_video_path=str(vid), backward_fix_frames=0, disk_cache=True)
+    # Changing any inference setting (e.g. yolo_conf) MUST miss cache 1-for-1
+    ForegroundGateFast.execute(model=model, source_video_path=str(vid), yolo_conf=0.30, backward_fix_frames=0, disk_cache=True)
     assert called == {"yolo": 2, "sam3": 2}
+
+    # Attaching actual patches MUST invalidate cache, and changing patches_uuid while patched MUST miss
+    model.patches = {"weight.a": [(1.0, "lora")]}
+    model.patches_uuid = "uuid-patched-a"
+    ForegroundGateFast.execute(model=model, source_video_path=str(vid), backward_fix_frames=0, disk_cache=True)
+    assert called == {"yolo": 3, "sam3": 3}
+
+    model.patches_uuid = "uuid-patched-b"
+    ForegroundGateFast.execute(model=model, source_video_path=str(vid), backward_fix_frames=0, disk_cache=True)
+    assert called == {"yolo": 4, "sam3": 4}
 
 
 def test_fg_gate_empty_image_batch_returns_zero_tensor(monkeypatch):

@@ -41,6 +41,13 @@ def build_cache_key(node_name: str, params: dict[str, Any]) -> str:
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 
+def model_patches_key(model: Any) -> str:
+    """Return patches_uuid only when patches are attached so unpatched models hit disk cache across restarts."""
+    if getattr(model, "patches", None) or getattr(model, "object_patches", None):
+        return str(getattr(model, "patches_uuid", "") or "")
+    return ""
+
+
 def video_identity(
     source_video_path: str | None,
     image: torch.Tensor | None,
