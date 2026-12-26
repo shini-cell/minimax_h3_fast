@@ -69,7 +69,7 @@ if __package__:
         probe_video,
         read_exact_into,
     )
-    from ._mask_cache import model_patches_key, register_global_clear_hook
+    from ._mask_cache import DEFAULT_MAX_CACHE_BYTES, get_cache_root, model_patches_key, register_global_clear_hook
 else:
     from _ffmpeg import (
         FfmpegFrameReader,
@@ -81,12 +81,13 @@ else:
         probe_video,
         read_exact_into,
     )
-    from _mask_cache import model_patches_key, register_global_clear_hook
+    from _mask_cache import DEFAULT_MAX_CACHE_BYTES, get_cache_root, model_patches_key, register_global_clear_hook
 
 logger = logging.getLogger("MiniMaxH3FastRef")
 
 _MAX_VIT_BLOCKS = 8
 _VAE_LATENT_CACHE_MAX = 4
+_VAE_DISK_CACHE_MAX_BYTES = DEFAULT_MAX_CACHE_BYTES
 _VAE_LATENT_CACHE_LOCK = threading.Lock()
 _VAE_LATENT_CACHE: OrderedDict[tuple, tuple[object, torch.Tensor]] = OrderedDict()
 _QWEN_VIT_CACHE_MAX_BYTES = 128 * 1024 * 1024
@@ -95,9 +96,126 @@ _QWEN_VIT_CACHE: OrderedDict[tuple, tuple[object, torch.Tensor, list[torch.Tenso
 _QWEN_VIT_CACHE_BYTES = 0
 
 
+def _vae_disk_cache_dir() -> str:
+    return os.path.join(os.path.dirname(get_cache_root()), "minimax_vae_cache")
+
+
+def _vae_model_disk_sig(vae) -> tuple[str, str, str, str] | None:
+    patcher = getattr(vae, "patcher", None)
+    init = getattr(patcher, "cached_patcher_init", None)
+    ckpt = ""
+    if isinstance(init, (tuple, list)) and len(init) >= 2 and isinstance(init[1], (tuple, list)) and init[1]:
+        ckpt = os.path.basename(str(init[1][0]))
+    if not ckpt:
+        ckpt = os.path.basename(str(getattr(vae, "ckpt_name", "") or ""))
+    if not ckpt:
+        return None
+    fsm = getattr(vae, "first_stage_model", None) or vae
+    return (ckpt, type(fsm).__name__, str(getattr(vae, "vae_dtype", None)), model_patches_key(patcher))
+
+
+def _vae_disk_cache_path(key: tuple, vae) -> str | None:
+    if len(key) != 12:
+        return None
+    sig = _vae_model_disk_sig(vae)
+    if sig is None:
+        return None
+    disk_key = (*key[:8], sig, key[9], key[11])
+    digest = hashlib.sha256(repr(disk_key).encode()).hexdigest()
+    return os.path.join(_vae_disk_cache_dir(), f"{digest}.safetensors")
+
+
+def _prune_vae_disk_cache(cache_dir: str, max_bytes: int = _VAE_DISK_CACHE_MAX_BYTES) -> None:
+    if not os.path.isdir(cache_dir):
+        return
+    entries: list[tuple[float, int, str]] = []
+    total = 0
+    for fname in os.listdir(cache_dir):
+        if not fname.endswith(".safetensors"):
+            continue
+        fpath = os.path.join(cache_dir, fname)
+        try:
+            st = os.stat(fpath)
+        except OSError:
+            continue
+        entries.append((st.st_mtime, int(st.st_size), fpath))
+        total += int(st.st_size)
+    if total <= max_bytes:
+        return
+    entries.sort(key=lambda x: x[0])
+    for _, sz, fpath in entries:
+        if total <= max_bytes:
+            break
+        try:
+            os.remove(fpath)
+            total -= sz
+        except OSError:
+            pass
+
+
+def _vae_disk_cache_get(key: tuple, vae) -> torch.Tensor | None:
+    path = _vae_disk_cache_path(key, vae)
+    if path is None or not os.path.isfile(path):
+        return None
+    try:
+        from safetensors import safe_open
+
+        with safe_open(path, framework="pt", device="cpu") as f:
+            if "latent" not in f.keys():
+                raise ValueError("missing 'latent' tensor")
+            t = f.get_tensor("latent").clone()
+        try:
+            os.utime(path, None)
+        except OSError:
+            pass
+        return t
+    except Exception:
+        try:
+            os.remove(path)
+        except OSError:
+            pass
+        return None
+
+
+def _vae_disk_cache_put(key: tuple, vae, latent_cpu: torch.Tensor) -> None:
+    nbytes = int(latent_cpu.numel()) * int(latent_cpu.element_size())
+    if nbytes <= 0 or nbytes > _VAE_DISK_CACHE_MAX_BYTES:
+        return
+    path = _vae_disk_cache_path(key, vae)
+    if path is None:
+        return
+    cache_dir = os.path.dirname(path)
+    tmp = f"{path}.{os.getpid()}.{threading.get_ident()}.tmp"
+    try:
+        from safetensors.torch import save_file
+
+        os.makedirs(cache_dir, exist_ok=True)
+        save_file({"latent": latent_cpu.contiguous()}, tmp)
+        os.replace(tmp, path)
+        _prune_vae_disk_cache(cache_dir)
+    except Exception as exc:
+        logger.debug("[MiniMaxH3FastRef] VAE disk cache write skipped: %s", exc)
+        try:
+            if os.path.exists(tmp):
+                os.remove(tmp)
+        except OSError:
+            pass
+
+
 def _clear_vae_latent_cache() -> None:
     with _VAE_LATENT_CACHE_LOCK:
         _VAE_LATENT_CACHE.clear()
+    try:
+        cache_dir = _vae_disk_cache_dir()
+        if os.path.isdir(cache_dir):
+            for fname in os.listdir(cache_dir):
+                if fname.endswith(".safetensors"):
+                    try:
+                        os.remove(os.path.join(cache_dir, fname))
+                    except OSError:
+                        pass
+    except Exception:
+        pass
 
 
 def _clear_qwen_vit_cache() -> None:
@@ -194,16 +312,28 @@ def _vae_cache_key(
 def _vae_cache_get(key: tuple, vae) -> torch.Tensor | None:
     with _VAE_LATENT_CACHE_LOCK:
         entry = _VAE_LATENT_CACHE.get(key)
-        if entry is None:
-            return None
-        ref, cached = entry
-        if ref is not None:
-            cur = getattr(vae, "first_stage_model", None) or vae
-            if ref() is not cur:
-                _VAE_LATENT_CACHE.pop(key, None)
-                return None
+        if entry is not None:
+            ref, cached = entry
+            if ref is not None:
+                cur = getattr(vae, "first_stage_model", None) or vae
+                if ref() is not cur:
+                    _VAE_LATENT_CACHE.pop(key, None)
+                else:
+                    _VAE_LATENT_CACHE.move_to_end(key)
+                    return cached.clone()
+            else:
+                _VAE_LATENT_CACHE.move_to_end(key)
+                return cached.clone()
+    disk_t = _vae_disk_cache_get(key, vae)
+    if disk_t is None:
+        return None
+    _, ref = _vae_model_token(vae)
+    with _VAE_LATENT_CACHE_LOCK:
+        _VAE_LATENT_CACHE[key] = (ref, disk_t)
         _VAE_LATENT_CACHE.move_to_end(key)
-        return cached.clone()
+        while len(_VAE_LATENT_CACHE) > _VAE_LATENT_CACHE_MAX:
+            _VAE_LATENT_CACHE.popitem(last=False)
+    return disk_t.clone()
 
 
 def _vae_cache_put(key: tuple, vae, latent: torch.Tensor) -> None:
@@ -216,6 +346,7 @@ def _vae_cache_put(key: tuple, vae, latent: torch.Tensor) -> None:
         _VAE_LATENT_CACHE.move_to_end(key)
         while len(_VAE_LATENT_CACHE) > _VAE_LATENT_CACHE_MAX:
             _VAE_LATENT_CACHE.popitem(last=False)
+    _vae_disk_cache_put(key, vae, cached)
 
 
 def _visual_model_token(visual):

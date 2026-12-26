@@ -1425,6 +1425,75 @@ def test_vae_latent_cache_cleared_by_global_clear_hook(tmp_path: Path, monkeypat
     assert len(minimax_fast_ref._VAE_LATENT_CACHE) == 0
 
 
+def test_vae_latent_disk_cache_persists_prunes_and_clears(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    import os
+    import time
+    import _mask_cache
+    import folder_paths
+
+    monkeypatch.setattr(folder_paths, "get_user_directory", lambda: str(tmp_path))
+    minimax_fast_ref._clear_vae_latent_cache()
+
+    def _make_vae(ckpt: str, patches=None):
+        patcher = SimpleNamespace(
+            cached_patcher_init=(None, (f"/models/vae/{ckpt}",)),
+            patches=patches or {},
+            object_patches={},
+            patches_uuid="uuid-1" if patches else "rand-uuid-" + str(id(ckpt)),
+        )
+        v = _FakeVAE()
+        v.patcher = patcher
+        return v
+
+    vae1 = _make_vae("minimax_h3_video_vae_int8_convrot.safetensors")
+    vae2 = _make_vae("minimax_h3_video_vae_int8_convrot.safetensors")  # fresh instance simulating restart
+    vae_other = _make_vae("other_vae.safetensors")
+    data = torch.full((1, 16, 16, 3), 0.25, dtype=torch.float32)
+    latent = torch.arange(64, dtype=torch.float32).reshape(1, 4, 2, 2, 4)
+
+    k1 = minimax_fast_ref._vae_cache_key("image", data, 16, 16, vae1, "tiled_768", True)
+    minimax_fast_ref._vae_cache_put(k1, vae1, latent)
+    disk_dir = Path(minimax_fast_ref._vae_disk_cache_dir())
+    files = list(disk_dir.glob("*.safetensors"))
+    assert len(files) == 1
+
+    # Simulate restart: wipe RAM dict only, query with brand-new vae2 instance
+    with minimax_fast_ref._VAE_LATENT_CACHE_LOCK:
+        minimax_fast_ref._VAE_LATENT_CACHE.clear()
+    k2 = minimax_fast_ref._vae_cache_key("image", data, 16, 16, vae2, "tiled_768", True)
+    hit = minimax_fast_ref._vae_cache_get(k2, vae2)
+    assert hit is not None and torch.equal(hit, latent)
+    hit.zero_()
+    assert torch.equal(minimax_fast_ref._vae_cache_get(k2, vae2), latent)
+
+    # Different checkpoint must miss disk cache
+    k_other = minimax_fast_ref._vae_cache_key("image", data, 16, 16, vae_other, "tiled_768", True)
+    assert minimax_fast_ref._vae_cache_get(k_other, vae_other) is None
+
+    # Corrupt file is removed and returns None cleanly
+    files[0].write_bytes(b"not-a-safetensor")
+    with minimax_fast_ref._VAE_LATENT_CACHE_LOCK:
+        minimax_fast_ref._VAE_LATENT_CACHE.clear()
+    assert minimax_fast_ref._vae_cache_get(k2, vae2) is None
+    assert not files[0].exists()
+
+    # LRU pruning trims oldest file first
+    f_old = disk_dir / "old.safetensors"
+    f_new = disk_dir / "new.safetensors"
+    f_old.write_bytes(b"x" * 100)
+    f_new.write_bytes(b"y" * 100)
+    now = time.time()
+    os.utime(f_old, (now - 60, now - 60))
+    os.utime(f_new, (now, now))
+    minimax_fast_ref._prune_vae_disk_cache(str(disk_dir), max_bytes=120)
+    assert not f_old.exists() and f_new.exists()
+
+    # Global clear removes disk .safetensors too
+    minimax_fast_ref._vae_cache_put(k1, vae1, latent)
+    _mask_cache.clear_cache(None, base_dir=str(tmp_path))
+    assert list(disk_dir.glob("*.safetensors")) == []
+
+
 def test_streamed_ref_video_caps_canvas_for_decode_images_parity(monkeypatch: pytest.MonkeyPatch):
     import _ffmpeg
 
