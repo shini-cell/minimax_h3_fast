@@ -271,13 +271,19 @@ def _load_rfdetr_predictor(
         raise ImportError(
             "rfdetr package is required for RFDetrAccessoryFast. Install it with: pip install rfdetr"
         ) from exc
+    try:
+        from rfdetr.detr import RFDETRInference
+    except ImportError:
+        RFDETRInference = None
 
     model = RFDETR.from_checkpoint(path, device="cpu")
     native_wrapper = getattr(model, "model", None)
     inner_model = getattr(native_wrapper, "model", None) if native_wrapper is not None else None
+    from_owned = getattr(RFDETRInference, "_from_owned_model", None) if RFDETRInference is not None else None
     if (
         inner_model is not None
         and callable(getattr(inner_model, "export", None))
+        and callable(from_owned)
         and hasattr(native_wrapper, "resolution")
     ):
         # We own this freshly loaded instance, so export in-place instead of deepcopying inside model.inference().
@@ -294,7 +300,7 @@ def _load_rfdetr_predictor(
         model._optimized_resolution = native_wrapper.resolution
         model._optimized_dtype = run_dtype
         model._optimized_inplace = True
-        predictor = model
+        predictor = from_owned(model)
     else:
         predictor = model.inference(compile=False, batch_size=int(batch_size), dtype=run_dtype)
     _PREDICTOR_CACHE = (key, predictor)

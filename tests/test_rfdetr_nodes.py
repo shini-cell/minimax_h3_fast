@@ -391,18 +391,32 @@ def test_rfdetr_inplace_export_and_fallback(tmp_path, monkeypatch):
         def inference(self, **kwargs):
             raise AssertionError("model.inference() (deepcopy) must not be called when export() exists")
 
+    class _FakeRFDETRInference:
+        def __init__(self, native):
+            self._native_model = native
+
+        @classmethod
+        def _from_owned_model(cls, native):
+            events.append("wrap_owned")
+            return cls(native)
+
+    fake_detr = ModuleType("rfdetr.detr")
+    fake_detr.RFDETRInference = _FakeRFDETRInference
     fake_mod = ModuleType("rfdetr")
     fake_mod.RFDETR = _InplaceRFDETR
     monkeypatch.setitem(sys.modules, "rfdetr", fake_mod)
+    monkeypatch.setitem(sys.modules, "rfdetr.detr", fake_detr)
 
     pred = rfdetr_nodes._load_rfdetr_predictor("rfdetr_seg.pth", run_dtype=torch.float16, run_device="cpu")
-    assert events == ["from_checkpoint", "eval", "export"]
-    assert pred._is_optimized_for_inference is True
-    assert pred._optimized_inplace is True
-    assert pred._optimized_resolution == 432
-    assert pred._optimized_dtype == torch.float16
-    assert pred.model.inference_model is pred.model.model
-    assert next(pred.model.inference_model.parameters()).dtype == torch.float16
+    assert events == ["from_checkpoint", "eval", "export", "wrap_owned"]
+    assert isinstance(pred, _FakeRFDETRInference)
+    native = pred._native_model
+    assert native._is_optimized_for_inference is True
+    assert native._optimized_inplace is True
+    assert native._optimized_resolution == 432
+    assert native._optimized_dtype == torch.float16
+    assert native.model.inference_model is native.model.model
+    assert next(native.model.inference_model.parameters()).dtype == torch.float16
     # Only the original checkpoint exists (no sidecar safetensors created)
     assert [p.name for p in ckpt_dir.iterdir()] == ["rfdetr_seg.pth"]
 
