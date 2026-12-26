@@ -26,7 +26,6 @@ try:
         get_cache_root,
         load_packed_masks,
         make_cache_ui,
-        resize_mask_chunked,
         save_packed_masks,
         unwrap_multicombo,
         video_identity,
@@ -41,7 +40,6 @@ except ImportError:
         get_cache_root,
         load_packed_masks,
         make_cache_ui,
-        resize_mask_chunked,
         save_packed_masks,
         unwrap_multicombo,
         video_identity,
@@ -457,6 +455,158 @@ def _select_run_dtype(run_device: torch.device) -> torch.dtype:
     return torch.float32
 
 
+def build_sapiens2_masks_from_preds(
+    preds_u8: torch.Tensor,
+    class_ids: list[int],
+    *,
+    skin_protect_ids: list[int] | None = None,
+    anatomy_anchor_ids: np.ndarray | None = None,
+    apparel_cc_filter: bool = False,
+    cc_touch_px: int = 3,
+    target_frames: int = 0,
+    out_size: tuple[int, int] | None = None,
+    return_skin_mask: bool = True,
+    return_apparel_moved: bool = True,
+    device: torch.device | None = None,
+) -> torch.Tensor | tuple[torch.Tensor, ...]:
+    """Reconstruct mask/skin_mask/apparel_moved_mask from [N, ih, iw] uint8 argmax class IDs."""
+    n, ih, iw = int(preds_u8.shape[0]), int(preds_u8.shape[1]), int(preds_u8.shape[2])
+    oh, ow = (int(out_size[0]), int(out_size[1])) if out_size is not None else (ih, iw)
+    need_resize = (ih, iw) != (oh, ow)
+    final_n = int(target_frames) if target_frames > n else n
+    idev = device if device is not None else comfy.model_management.intermediate_device()
+    out = torch.zeros((final_n, oh, ow), dtype=torch.float32, device=idev)
+    skin_out = torch.zeros((final_n, oh, ow), dtype=torch.float32, device=idev) if return_skin_mask else None
+    moved_out = torch.zeros((final_n, oh, ow), dtype=torch.float32, device=idev) if return_apparel_moved else None
+
+    base_skin = _SKIN_PROTECT_IDS if skin_protect_ids is None else skin_protect_ids
+    if n == 0 or (not class_ids and (not return_skin_mask or not base_skin)):
+        if return_apparel_moved:
+            return (out, skin_out, moved_out)
+        return (out, skin_out) if return_skin_mask else out
+
+    lut = np.zeros(256, dtype=bool)
+    for cid in class_ids:
+        if 0 <= cid < 256:
+            lut[cid] = True
+    skin_lut: np.ndarray | None = None
+    if return_skin_mask:
+        skin_lut = np.zeros(256, dtype=bool)
+        for cid in base_skin:
+            if cid not in class_ids and 0 <= cid < 256:
+                skin_lut[cid] = True
+
+    anchors = _ANATOMY_ANCHOR_IDS if anatomy_anchor_ids is None else anatomy_anchor_ids
+    do_cc = bool(apparel_cc_filter) and (1 in class_ids) and (anchors.size > 0)
+    preds_np = preds_u8.detach().cpu().numpy()
+
+    def _to_out(arr_b: np.ndarray) -> torch.Tensor:
+        t = torch.from_numpy(arr_b).to(dtype=torch.float32)
+        if need_resize:
+            t = F.interpolate(t.unsqueeze(1), size=(oh, ow), mode="bilinear", align_corners=False)[:, 0]
+        return t.to(device=idev)
+
+    from concurrent.futures import ThreadPoolExecutor
+
+    max_workers = min(4, os.cpu_count() or 1) if (do_cc and n > 1) else 1
+    with ThreadPoolExecutor(max_workers=max_workers) if max_workers > 1 else _NullExecutor() as pool:
+        for s in range(0, n, 16):
+            e = min(s + 16, n)
+            p_c = preds_np[s:e]
+            m_c = lut[p_c]
+            s_c = skin_lut[p_c] if (skin_out is not None and skin_lut is not None) else None
+            mv_c = np.zeros((e - s, ih, iw), dtype=bool) if (moved_out is not None and do_cc) else None
+            if do_cc:
+                def _cc_one(bi: int) -> tuple[int, np.ndarray]:
+                    return bi, filter_apparel_components(
+                        p_c[bi], touch_px=cc_touch_px, anatomy_anchor_ids=anchors
+                    )
+
+                results = pool.map(_cc_one, range(e - s)) if max_workers > 1 else map(_cc_one, range(e - s))
+                for bi, moved in results:
+                    if moved.any():
+                        m_c[bi][moved] = False
+                        if s_c is not None:
+                            s_c[bi][moved] = True
+                        if mv_c is not None:
+                            mv_c[bi] = moved
+            out[s:e] = _to_out(m_c)
+            if skin_out is not None and s_c is not None:
+                skin_out[s:e] = _to_out(s_c)
+            if moved_out is not None and mv_c is not None:
+                moved_out[s:e] = _to_out(mv_c)
+
+    if 0 < n < final_n:
+        out[n:] = out[n - 1]
+        if skin_out is not None:
+            skin_out[n:] = skin_out[n - 1]
+        if moved_out is not None:
+            moved_out[n:] = moved_out[n - 1]
+    if return_apparel_moved:
+        return (out, skin_out, moved_out)
+    return (out, skin_out) if return_skin_mask else out
+
+
+class _NullExecutor:
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+
+def run_sapiens2_preds(
+    model: nn.Module,
+    image: torch.Tensor,
+    *,
+    infer_h: int = 768,
+    infer_w: int = 576,
+    batch_size: int = 4,
+    active_frames: int = 0,
+    device: torch.device | None = None,
+    offload_to_cpu: bool = True,
+) -> torch.Tensor:
+    """Run batched Sapiens2 inference and return [eff_b, infer_h, infer_w] uint8 argmax class IDs on CPU."""
+    b = int(image.shape[0])
+    eff_b = b if not active_frames or active_frames <= 0 else min(int(active_frames), b)
+    if eff_b == 0:
+        return torch.empty((0, infer_h, infer_w), dtype=torch.uint8)
+
+    run_device = device if device is not None else comfy.model_management.get_torch_device()
+    run_dtype = _select_run_dtype(run_device)
+    mean = torch.tensor(_IMAGENET_MEAN, device=run_device, dtype=torch.float32).view(1, 3, 1, 1)
+    std = torch.tensor(_IMAGENET_STD, device=run_device, dtype=torch.float32).view(1, 3, 1, 1)
+    preds_u8 = torch.empty((eff_b, infer_h, infer_w), dtype=torch.uint8)
+
+    pbar = comfy.utils.ProgressBar(eff_b)
+    comfy.model_management.free_memory(int(2.5 * 1024**3), run_device)
+    model.to(device=run_device, dtype=run_dtype)
+    try:
+        with torch.inference_mode():
+            bs = max(1, int(batch_size))
+            for start in range(0, eff_b, bs):
+                comfy.model_management.throw_exception_if_processing_interrupted()
+                end = min(start + bs, eff_b)
+                chunk = image[start:end, :, :, :3].to(device=run_device, dtype=torch.float32).movedim(-1, 1)
+                if (int(chunk.shape[2]), int(chunk.shape[3])) != (infer_h, infer_w):
+                    chunk = F.interpolate(chunk, size=(infer_h, infer_w), mode="bilinear", align_corners=False)
+                chunk = ((chunk - mean) / std).to(dtype=run_dtype)
+                logits = model(chunk)
+                del chunk
+                if (int(logits.shape[2]), int(logits.shape[3])) != (infer_h, infer_w):
+                    logits = F.interpolate(logits.float(), size=(infer_h, infer_w), mode="bilinear", align_corners=False)
+                preds_u8[start:end].copy_(logits.argmax(dim=1).to(torch.uint8), non_blocking=False)
+                del logits
+                pbar.update(end - start)
+    finally:
+        if offload_to_cpu:
+            # Keep cached weights in run_dtype on CPU (~0.8 GB vs ~1.6 GB fp32).
+            model.to(device="cpu")
+        if run_device.type == "cuda":
+            comfy.model_management.soft_empty_cache()
+    return preds_u8
+
+
 def run_sapiens2_masks(
     model: nn.Module,
     image: torch.Tensor,
@@ -477,111 +627,44 @@ def run_sapiens2_masks(
     offload_to_cpu: bool = True,
 ) -> torch.Tensor | tuple[torch.Tensor, ...]:
     b, h, w = int(image.shape[0]), int(image.shape[1]), int(image.shape[2])
-    out_h, out_w = (infer_h, infer_w) if output_native_res else (h, w)
-    idev = comfy.model_management.intermediate_device()
-    eff_b = b if not active_frames or active_frames <= 0 else min(active_frames, b)
-    out = torch.zeros((b, out_h, out_w), dtype=torch.float32, device=idev)
-    skin_out = torch.zeros((b, out_h, out_w), dtype=torch.float32, device=idev) if return_skin_mask else None
-    moved_out = torch.zeros((b, out_h, out_w), dtype=torch.float32, device=idev) if return_apparel_moved else None
+    out_size = None if output_native_res else (h, w)
+    eff_b = b if not active_frames or active_frames <= 0 else min(int(active_frames), b)
     base_skin = _SKIN_PROTECT_IDS if skin_protect_ids is None else skin_protect_ids
     if eff_b == 0 or (not class_ids and (not return_skin_mask or not base_skin)):
-        if return_apparel_moved:
-            return (out, skin_out, moved_out)
-        return (out, skin_out) if return_skin_mask else out
-
-    run_device = device if device is not None else comfy.model_management.get_torch_device()
-    run_dtype = _select_run_dtype(run_device)
-
-    lut = torch.zeros(29, dtype=torch.bool, device=run_device)
-    if class_ids:
-        lut[torch.tensor(class_ids, dtype=torch.long, device=run_device)] = True
-    skin_lut = None
-    if return_skin_mask:
-        skin_ids = [i for i in base_skin if i not in class_ids]
-        skin_lut = torch.zeros(29, dtype=torch.bool, device=run_device)
-        if skin_ids:
-            skin_lut[torch.tensor(skin_ids, dtype=torch.long, device=run_device)] = True
-
-    anchors = _ANATOMY_ANCHOR_IDS if anatomy_anchor_ids is None else anatomy_anchor_ids
-    do_cc = bool(apparel_cc_filter) and (1 in class_ids) and (anchors.size > 0)
-    mean = torch.tensor(_IMAGENET_MEAN, device=run_device, dtype=torch.float32).view(1, 3, 1, 1)
-    std = torch.tensor(_IMAGENET_STD, device=run_device, dtype=torch.float32).view(1, 3, 1, 1)
-
-    pbar = comfy.utils.ProgressBar(eff_b)
-    comfy.model_management.free_memory(int(2.5 * 1024**3), run_device)
-    model.to(device=run_device, dtype=run_dtype)
-    try:
-        from concurrent.futures import ThreadPoolExecutor
-
-        cc_pool = ThreadPoolExecutor(max_workers=1) if do_cc else None
-        pending_cc = None
-
-        def _apply_cc(start_i: int, end_i: int, m_c: torch.Tensor, s_c: torch.Tensor | None, p_np: np.ndarray) -> None:
-            with torch.inference_mode():
-                for bi in range(p_np.shape[0]):
-                    moved = filter_apparel_components(
-                        p_np[bi], touch_px=cc_touch_px, anatomy_anchor_ids=anchors
-                    )
-                    if moved.any():
-                        mt = torch.from_numpy(moved).to(idev)
-                        m_c[bi].masked_fill_(mt, 0.0)
-                        if s_c is not None:
-                            s_c[bi].masked_fill_(mt, 1.0)
-                        if moved_out is not None:
-                            moved_out[start_i + bi].masked_fill_(mt, 1.0)
-                out[start_i:end_i] = m_c
-                if skin_out is not None and s_c is not None:
-                    skin_out[start_i:end_i] = s_c
-
-        try:
-            with torch.inference_mode():
-                for start in range(0, eff_b, max(1, int(batch_size))):
-                    comfy.model_management.throw_exception_if_processing_interrupted()
-                    end = min(start + max(1, int(batch_size)), eff_b)
-                    chunk = image[start:end, :, :, :3].to(device=run_device, dtype=torch.float32).movedim(-1, 1)
-                    if (int(chunk.shape[2]), int(chunk.shape[3])) != (infer_h, infer_w):
-                        chunk = F.interpolate(chunk, size=(infer_h, infer_w), mode="bilinear", align_corners=False)
-                    chunk = ((chunk - mean) / std).to(dtype=run_dtype)
-                    logits = model(chunk)
-                    del chunk
-                    if (int(logits.shape[2]), int(logits.shape[3])) != (out_h, out_w):
-                        logits = F.interpolate(logits.float(), size=(out_h, out_w), mode="bilinear", align_corners=False)
-                    preds = logits.argmax(dim=1)
-                    del logits
-                    m_chunk = lut[preds].float().to(idev)
-                    s_chunk = skin_lut[preds].float().to(idev) if (skin_out is not None and skin_lut is not None) else None
-                    if do_cc and cc_pool is not None:
-                        preds_np = preds.to(torch.uint8).cpu().numpy()
-                        if pending_cc is not None:
-                            pending_cc.result()
-                        pending_cc = cc_pool.submit(_apply_cc, start, end, m_chunk, s_chunk, preds_np)
-                    else:
-                        out[start:end] = m_chunk
-                        if skin_out is not None and s_chunk is not None:
-                            skin_out[start:end] = s_chunk
-                    pbar.update(end - start)
-            if pending_cc is not None:
-                pending_cc.result()
-                pending_cc = None
-        finally:
-            if cc_pool is not None:
-                cc_pool.shutdown(wait=True)
-    finally:
-        if offload_to_cpu:
-            # Keep cached weights in run_dtype on CPU (~0.8 GB vs ~1.6 GB fp32).
-            model.to(device="cpu")
-        if run_device.type == "cuda":
-            comfy.model_management.soft_empty_cache()
-
-    if 0 < eff_b < b:
-        out[eff_b:] = out[eff_b - 1]
-        if skin_out is not None:
-            skin_out[eff_b:] = skin_out[eff_b - 1]
-        if moved_out is not None:
-            moved_out[eff_b:] = moved_out[eff_b - 1]
-    if return_apparel_moved:
-        return (out, skin_out, moved_out)
-    return (out, skin_out) if return_skin_mask else out
+        return build_sapiens2_masks_from_preds(
+            torch.empty((0, infer_h, infer_w), dtype=torch.uint8),
+            class_ids,
+            skin_protect_ids=skin_protect_ids,
+            anatomy_anchor_ids=anatomy_anchor_ids,
+            apparel_cc_filter=apparel_cc_filter,
+            cc_touch_px=cc_touch_px,
+            target_frames=b,
+            out_size=out_size,
+            return_skin_mask=return_skin_mask,
+            return_apparel_moved=return_apparel_moved,
+        )
+    preds_u8 = run_sapiens2_preds(
+        model,
+        image,
+        infer_h=infer_h,
+        infer_w=infer_w,
+        batch_size=batch_size,
+        active_frames=active_frames,
+        device=device,
+        offload_to_cpu=offload_to_cpu,
+    )
+    return build_sapiens2_masks_from_preds(
+        preds_u8,
+        class_ids,
+        skin_protect_ids=skin_protect_ids,
+        anatomy_anchor_ids=anatomy_anchor_ids,
+        apparel_cc_filter=apparel_cc_filter,
+        cc_touch_px=cc_touch_px,
+        target_frames=b,
+        out_size=out_size,
+        return_skin_mask=return_skin_mask,
+        return_apparel_moved=return_apparel_moved,
+    )
 
 
 class Sapiens2SegFast(io.ComfyNode):
@@ -762,6 +845,7 @@ class Sapiens2SegFast(io.ComfyNode):
             return io.NodeOutput(z, z.clone(), z.clone(), ui=make_cache_ui("off", (time.perf_counter() - t0) * 1000.0))
 
         eff_b = b if not active_frames or active_frames <= 0 else min(int(active_frames), b)
+        out_size = None if output_native_res else (h, w)
         cpath: str | None = None
         if disk_cache:
             vid_id = video_identity(
@@ -780,46 +864,50 @@ class Sapiens2SegFast(io.ComfyNode):
                         "model": model,
                         "infer_size": infer_size,
                         "run_dtype": str(run_dtype),
-                        "class_ids": class_ids,
-                        "skin_protect_ids": skin_protect_ids,
-                        "anchor_ids": anchor_ids.tolist(),
-                        "apparel_cc_filter": bool(apparel_cc_filter),
-                        "cc_touch_px": int(cc_touch_px),
                         "active_frames": int(active_frames),
+                        "fmt": "class_map_v1",
                     },
                 )
                 cpath = cache_path("Sapiens2SegFast", key)
-                loaded = load_packed_masks(cpath, out_size=None if output_native_res else (h, w), target_frames=b)
+                loaded = load_packed_masks(cpath, target_frames=b)
                 if loaded is not None:
                     got, _ = loaded
-                    if {"mask", "skin_mask", "apparel_moved_mask"}.issubset(got.keys()):
-                        idev = comfy.model_management.intermediate_device()
+                    preds_cached = got.get("preds")
+                    if (
+                        isinstance(preds_cached, torch.Tensor)
+                        and preds_cached.dtype == torch.uint8
+                        and preds_cached.ndim == 3
+                        and tuple(preds_cached.shape) == (eff_b, ih, iw)
+                    ):
+                        masks, skin_masks, moved_masks = build_sapiens2_masks_from_preds(
+                            preds_cached,
+                            class_ids,
+                            skin_protect_ids=skin_protect_ids,
+                            anatomy_anchor_ids=anchor_ids,
+                            apparel_cc_filter=apparel_cc_filter,
+                            cc_touch_px=cc_touch_px,
+                            target_frames=b,
+                            out_size=out_size,
+                            return_skin_mask=True,
+                            return_apparel_moved=True,
+                        )
                         return io.NodeOutput(
-                            got["mask"].to(device=idev),
-                            got["skin_mask"].to(device=idev),
-                            got["apparel_moved_mask"].to(device=idev),
+                            masks,
+                            skin_masks,
+                            moved_masks,
                             ui=make_cache_ui("hit", (time.perf_counter() - t0) * 1000.0, file_size_safe(cpath)),
                         )
 
         global _MODEL_CACHE
         seg_model = _load_sapiens2_model(model)
-        infer_native = True if cpath is not None else output_native_res
         try:
-            masks, skin_masks, moved_masks = run_sapiens2_masks(
+            preds_u8 = run_sapiens2_preds(
                 seg_model,
                 image,
-                class_ids,
                 infer_h=ih,
                 infer_w=iw,
                 batch_size=batch_size,
                 active_frames=active_frames,
-                return_skin_mask=True,
-                apparel_cc_filter=apparel_cc_filter,
-                cc_touch_px=cc_touch_px,
-                return_apparel_moved=True,
-                output_native_res=infer_native,
-                skin_protect_ids=skin_protect_ids,
-                anatomy_anchor_ids=anchor_ids,
                 offload_to_cpu=keep_model_cached,
             )
         finally:
@@ -834,18 +922,23 @@ class Sapiens2SegFast(io.ComfyNode):
         if cpath is not None:
             save_packed_masks(
                 cpath,
-                {
-                    "mask": masks[:eff_b],
-                    "skin_mask": skin_masks[:eff_b],
-                    "apparel_moved_mask": moved_masks[:eff_b],
-                },
-                meta={"saved_n": eff_b},
+                {"preds": preds_u8},
+                meta={"saved_n": eff_b, "fmt": "class_map_v1"},
+                compress_u8=True,
                 prune_base_dir=get_cache_root(),
             )
-            if not output_native_res and (ih, iw) != (h, w):
-                masks = resize_mask_chunked(masks, (h, w))
-                skin_masks = resize_mask_chunked(skin_masks, (h, w))
-                moved_masks = resize_mask_chunked(moved_masks, (h, w))
+        masks, skin_masks, moved_masks = build_sapiens2_masks_from_preds(
+            preds_u8,
+            class_ids,
+            skin_protect_ids=skin_protect_ids,
+            anatomy_anchor_ids=anchor_ids,
+            apparel_cc_filter=apparel_cc_filter,
+            cc_touch_px=cc_touch_px,
+            target_frames=b,
+            out_size=out_size,
+            return_skin_mask=True,
+            return_apparel_moved=True,
+        )
         status = "miss" if cpath is not None else "off"
         return io.NodeOutput(
             masks,

@@ -421,3 +421,92 @@ def test_sapiens2_protect_only_empty_include_classes_and_free_memory(monkeypatch
     assert float(mask.sum()) == 0.0
     assert float(skin.mean()) == 1.0
     assert float(moved.sum()) == 0.0
+
+
+def test_sapiens2_class_map_cache_toggle_hits_and_parity(tmp_path, monkeypatch):
+    import folder_paths
+    import sapiens2_nodes
+
+    vid = tmp_path / "clip_toggle.mp4"
+    vid.write_bytes(b"sapiens2-toggle-bytes")
+    monkeypatch.setattr(folder_paths, "get_user_directory", lambda: str(tmp_path / "cache"))
+
+    class _RichLogitsModel(torch.nn.Module):
+        def forward(self, x):
+            b, _, h, w = x.shape
+            logits = torch.full((b, 29, h, w), -5.0, device=x.device, dtype=torch.float32)
+            logits[:, 23, 20:40, 20:40] = 5.0  # Upper_Clothing
+            logits[:, 13, 40:60, 20:40] = 5.0  # Lower_Clothing
+            logits[:, 4, 2:6, 2:8] = 5.0       # Hair
+            logits[:, 1, 8:12, 4:7] = 5.0      # Floating Apparel 2px below Hair
+            logits[:, 9, 60:70, 20:30] = 5.0   # Left_Shoe (feet_shoes)
+            logits[:, 3, 2:6, 12:18] = 5.0     # Face_Neck (protect_head)
+            return logits
+
+    calls = {"load": 0}
+
+    def _fake_load(model_name):
+        calls["load"] += 1
+        return _RichLogitsModel().eval()
+
+    monkeypatch.setattr(sapiens2_nodes, "_load_sapiens2_model", _fake_load)
+    img = torch.zeros((3, 80, 64, 3), dtype=torch.float32)
+
+    # First run populates class_map_v1 cache
+    res_miss = Sapiens2SegFast.execute(
+        image=img,
+        infer_size="512x384",
+        include_classes=["upper_clothing", "lower_clothing", "apparel"],
+        protect_regions=["protect_head", "protect_hair", "protect_arms", "protect_hands", "protect_legs", "protect_feet"],
+        apparel_cc_filter=True,
+        cc_touch_px=3,
+        active_frames=2,
+        output_native_res=True,
+        disk_cache=True,
+        source_video_path=str(vid),
+    )
+    assert calls["load"] == 1
+    assert res_miss.ui["minimax_cache"][0]["status"] == "miss"
+
+    # Toggle include_classes, protect_regions, apparel_cc_filter, cc_touch_px -> 0 GPU calls!
+    def _boom(model_name):
+        raise AssertionError("model loader must not be called on class_map_v1 cache hit")
+
+    configs = [
+        dict(include_classes=["upper_clothing", "feet_shoes"], protect_regions=["protect_hair"], apparel_cc_filter=True, cc_touch_px=3, output_native_res=True),
+        dict(include_classes=["upper_clothing", "apparel"], protect_regions=["protect_hair"], apparel_cc_filter=False, cc_touch_px=3, output_native_res=True),
+        dict(include_classes=["upper_clothing", "apparel"], protect_regions=["protect_hair"], apparel_cc_filter=True, cc_touch_px=1, output_native_res=True),
+        dict(include_classes=["upper_clothing", "apparel"], protect_regions=["protect_head", "protect_hair"], apparel_cc_filter=True, cc_touch_px=3, output_native_res=False),
+    ]
+    for cfg in configs:
+        monkeypatch.setattr(sapiens2_nodes, "_load_sapiens2_model", _boom)
+        hit = Sapiens2SegFast.execute(
+            image=img,
+            infer_size="512x384",
+            active_frames=2,
+            disk_cache=True,
+            source_video_path=str(vid),
+            **cfg,
+        )
+        assert hit.ui["minimax_cache"][0]["status"] == "hit"
+
+        monkeypatch.setattr(sapiens2_nodes, "_load_sapiens2_model", lambda *a: _RichLogitsModel().eval())
+        fresh = Sapiens2SegFast.execute(
+            image=img,
+            infer_size="512x384",
+            active_frames=2,
+            disk_cache=False,
+            source_video_path=str(vid),
+            **cfg,
+        )
+        for a, b_t in zip(hit.args, fresh.args):
+            assert torch.equal(a, b_t)
+
+    assert calls["load"] == 1
+    assert float(
+        Sapiens2SegFast.execute(
+            image=img, infer_size="512x384", include_classes=["upper_clothing", "apparel"],
+            protect_regions=["protect_hair"], apparel_cc_filter=True, cc_touch_px=1,
+            active_frames=2, disk_cache=False,
+        ).args[2].sum()
+    ) == 0.0  # cc_touch_px=1 misses the 2px gap between Hair and Apparel
