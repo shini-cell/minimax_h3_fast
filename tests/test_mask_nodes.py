@@ -862,3 +862,88 @@ def test_render_mask_preview_video_uses_gpu_yuv_pipe_and_metadata_png(tmp_path, 
         use_gpu_codec=False,
     )
     assert out2.is_file() and out2.stat().st_size > 0
+
+
+def test_maskprep_qa_anomaly_telemetry(monkeypatch: pytest.MonkeyPatch, caplog):
+    import logging
+    import mask_nodes
+
+    assert mask_nodes._format_frame_ranges([]) == ""
+    assert mask_nodes._format_frame_ranges([73]) == "f73"
+    assert mask_nodes._format_frame_ranges([1, 2, 3, 7, 9, 10]) == "f1-3, f7, f9-10"
+
+    # Clean run (both GPU and CPU paths): info pill, no detail, no warning
+    clean = torch.zeros((6, 32, 32), dtype=torch.float32)
+    clean[:, 8:24, 8:24] = 1.0  # 25% coverage every frame
+    with caplog.at_level(logging.WARNING, logger=mask_nodes.logger.name):
+        res_clean = MaskPrepFast.execute(mask=clean, save_mask_path=False)
+    st_clean = res_clean.ui["minimax_status"][0]
+    assert st_clean["tone"] == "info"
+    assert "masked" in st_clean["text"]
+    assert "detail" not in st_clean
+    assert caplog.text == ""
+
+    # Empty range + sharp jump (GPU path, zero-copy noop too)
+    bad = clean.clone()
+    bad[2:5] = 0.0  # f2-4 empty + jump f2 (-25%), f5 (+25%)
+    with caplog.at_level(logging.WARNING, logger=mask_nodes.logger.name):
+        res_bad = MaskPrepFast.execute(mask=bad, save_mask_path=False)
+    st_bad = res_bad.ui["minimax_status"][0]
+    assert st_bad["tone"] == "warn"
+    assert "QA alerts" in st_bad["text"]
+    assert "empty: f2-4 (3f)" in st_bad["detail"]
+    assert "jump: f2 (-25%), f5 (+25%)" in st_bad["detail"]
+    assert "QA alert:" in caplog.text
+
+    # Non-noop GPU path (grow=1) populates _cov_out and _pct_out without rmk_file
+    cov_gpu: list[float] = []
+    pct_gpu: list[float] = []
+    mask_nodes.prep_mask_single_channel(bad, grow=1, _pct_out=pct_gpu, _cov_out=cov_gpu)
+    assert len(cov_gpu) == 6
+    assert cov_gpu[2] == 0.0 and cov_gpu[3] == 0.0 and cov_gpu[4] == 0.0
+    assert cov_gpu[0] > 0.25
+    assert pct_gpu and abs(pct_gpu[0] - sum(cov_gpu) / len(cov_gpu) * 100.0) < 1e-4
+
+    # Single empty range keeps compact pill <= 28 chars (CPU path)
+    caplog.clear()
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    ramp = torch.zeros((6, 10, 10), dtype=torch.float32)
+    ramp[0, :2, :] = 1.0  # 0.20
+    ramp[1, :1, :] = 1.0  # 0.10
+    ramp[2:] = 0.0        # empty f2-5, max step 0.10 < 0.25
+    res_empty = MaskPrepFast.execute(mask=ramp, grow=0, blur=0, invert=False, save_mask_path=False)
+    st_empty = res_empty.ui["minimax_status"][0]
+    assert st_empty["tone"] == "warn"
+    assert st_empty["text"] == "5% \u2022 empty f2-5"
+    assert len(st_empty["text"]) <= 28
+    assert st_empty["detail"] == "empty: f2-5 (4f)"
+
+    # Full-frame spike (> 0.95)
+    full_spike = torch.zeros((5, 10, 10), dtype=torch.float32)
+    full_spike[:, :2, :] = 1.0  # 0.20
+    full_spike[2] = 1.0         # 1.00 -> full + jump
+    res_full = MaskPrepFast.execute(mask=full_spike, save_mask_path=False)
+    st_full = res_full.ui["minimax_status"][0]
+    assert st_full["tone"] == "warn"
+    assert "full: f2 (1f)" in st_full["detail"]
+
+    # Existing EMPTY 0% and FULL 100% pill text preserved
+    res_all_empty = MaskPrepFast.execute(mask=torch.zeros((4, 8, 8)), save_mask_path=False)
+    assert res_all_empty.ui["minimax_status"][0]["text"].startswith("EMPTY 0%")
+    assert res_all_empty.ui["minimax_status"][0]["tone"] == "warn"
+    res_all_full = MaskPrepFast.execute(mask=torch.ones((4, 8, 8)), save_mask_path=False)
+    assert res_all_full.ui["minimax_status"][0]["text"].startswith("FULL 100%")
+    assert res_all_full.ui["minimax_status"][0]["tone"] == "warn"
+
+    # CPU fallback with post-subtract modifies coverage before QA runs
+    cov_cpu: list[float] = []
+    cloth = torch.zeros((3, 16, 16), dtype=torch.float32)
+    cloth[:, 0:8, 0:8] = 1.0  # 25%
+    skin = torch.zeros((3, 16, 16), dtype=torch.float32)
+    skin[1] = 1.0             # wipes frame 1 to 0%
+    mask_nodes.prep_mask_single_channel(
+        cloth, grow=1, blur=0, skin_mask=skin, subtract_before=False, subtract_after=True, _cov_out=cov_cpu
+    )
+    assert len(cov_cpu) == 3
+    assert cov_cpu[1] == 0.0
+    assert cov_cpu[0] > 0.25

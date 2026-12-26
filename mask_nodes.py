@@ -364,6 +364,7 @@ def _prep_mask_cuda(
     post_subtract_grow: int = 0,
     post_subtract_blur: int = 0,
     rmk_file=None,
+    cov_out: list[float] | None = None,
 ) -> float:
     device = comfy.model_management.get_torch_device()
     frame_px = max(1, out_h * out_w)
@@ -479,6 +480,8 @@ def _prep_mask_cuda(
                 tf = _gpu_dilate_blur_4d(tf, post_subtract_grow, post_subtract_blur)
 
             tf3 = tf.squeeze(1)  # [M, out_h, out_w]
+            if cov_out is not None:
+                cov_out.extend((tf3 > 0.5).float().mean(dim=(1, 2)).tolist())
             out[s:e].copy_(tf3)
             if rmk_file is not None:
                 u8 = tf3.clamp(0.0, 1.0).mul_(255.0).round_().to(torch.uint8)
@@ -488,7 +491,11 @@ def _prep_mask_cuda(
             if pbar is not None:
                 pbar.update_absolute(e, total=copy_n)
 
-    return (float(mask_sum_t.item()) / mask_px * 100.0) if mask_px > 0 else -1.0
+    if mask_px > 0:
+        return float(mask_sum_t.item()) / mask_px * 100.0
+    if cov_out:
+        return sum(cov_out) / len(cov_out) * 100.0
+    return -1.0
 
 
 def _apply_temporal_max(src: torch.Tensor, window: int, *, inplace: bool = False) -> torch.Tensor:
@@ -617,6 +624,50 @@ def _build_protect_mask(
     return prot
 
 
+def _format_frame_ranges(indices: list[int]) -> str:
+    if not indices:
+        return ""
+    ranges: list[str] = []
+    start = prev = indices[0]
+    for idx in indices[1:]:
+        if idx == prev + 1:
+            prev = idx
+            continue
+        ranges.append(f"f{start}" if start == prev else f"f{start}-{prev}")
+        start = prev = idx
+    ranges.append(f"f{start}" if start == prev else f"f{start}-{prev}")
+    return ", ".join(ranges)
+
+
+def _analyze_mask_qa(cov: list[float]) -> tuple[str, str] | None:
+    """Return (compact_alert, full_detail) for localized empty/full/jump mask anomalies, or None."""
+    if not cov:
+        return None
+    empty = [i for i, c in enumerate(cov) if c < 0.001]
+    full = [i for i, c in enumerate(cov) if c > 0.95]
+    jumps = [(i, cov[i] - cov[i - 1]) for i in range(1, len(cov)) if abs(cov[i] - cov[i - 1]) >= 0.25]
+    if not empty and not full and not jumps:
+        return None
+    shorts: list[str] = []
+    details: list[str] = []
+    if empty:
+        rng = _format_frame_ranges(empty)
+        shorts.append(f"empty {rng}" if len(f"empty {rng}") <= 18 else f"{len(empty)} empty")
+        details.append(f"empty: {rng} ({len(empty)}f)")
+    if full:
+        rng = _format_frame_ranges(full)
+        shorts.append(f"full {rng}" if len(f"full {rng}") <= 18 else f"{len(full)} full")
+        details.append(f"full: {rng} ({len(full)}f)")
+    if jumps:
+        rng = _format_frame_ranges([i for i, _ in jumps])
+        shorts.append(f"jump {rng}" if len(f"jump {rng}") <= 18 else f"{len(jumps)} jumps")
+        shown = [f"f{i} ({d * 100:+.0f}%)" for i, d in jumps[:6]]
+        extra = f" +{len(jumps) - 6} more" if len(jumps) > 6 else ""
+        details.append(f"jump: {', '.join(shown)}{extra}")
+    short = shorts[0] if len(shorts) == 1 else f"{len(shorts)} QA alerts"
+    return short, "; ".join(details)
+
+
 def prep_mask_single_channel(
     mask_or_image: torch.Tensor,
     target_width: int = 0,
@@ -643,6 +694,7 @@ def prep_mask_single_channel(
     *,
     _rmk_out_path: str | None = None,
     _pct_out: list[float] | None = None,
+    _cov_out: list[float] | None = None,
 ) -> torch.Tensor:
     """Resize, union, protect-subtract (before/after), temporal-max, morph, blur, post-grow/blur, and tail-pad."""
     src = _to_3d_mask(mask_or_image)
@@ -674,6 +726,12 @@ def prep_mask_single_channel(
         and gate_mask is None
         and not need_prot
     ):
+        if _cov_out is not None:
+            for s in range(0, src_n, 16):
+                e = min(s + 16, src_n)
+                _cov_out.extend((src[s:e] > 0.5).float().mean(dim=(1, 2)).tolist())
+            if _pct_out is not None and _cov_out:
+                _pct_out.append(sum(_cov_out) / len(_cov_out) * 100.0)
         if _rmk_out_path:
             write_raw_mask_u8(src, _rmk_out_path)
         return src
@@ -681,6 +739,8 @@ def prep_mask_single_channel(
     out = torch.empty((out_n, out_h, out_w), dtype=torch.float32)
     if src_n == 0 or out_n == 0:
         out.zero_()
+        if _cov_out is not None and out_n > 0:
+            _cov_out.extend([0.0] * out_n)
         if _rmk_out_path:
             write_raw_mask_u8(out, _rmk_out_path)
         return out
@@ -718,6 +778,7 @@ def prep_mask_single_channel(
                 rmk_fh = open(tmp_rmk, "wb")
                 rmk_fh.write(_RAW_MASK_HEADER.pack(_RAW_MASK_MAGIC, out_n, out_h, out_w))
 
+            cuda_cov: list[float] | None = [] if _cov_out is not None else None
             pct = _prep_mask_cuda(
                 src,
                 out,
@@ -742,6 +803,7 @@ def prep_mask_single_channel(
                 post_subtract_grow=post_subtract_grow,
                 post_subtract_blur=post_subtract_blur,
                 rmk_file=rmk_fh,
+                cov_out=cuda_cov,
             )
             if rmk_fh is not None and tmp_rmk is not None and _rmk_out_path is not None:
                 if out_n > copy_n and copy_n > 0:
@@ -762,6 +824,8 @@ def prep_mask_single_channel(
                 os.replace(tmp_rmk, _rmk_out_path)
                 tmp_rmk = None
                 rmk_written = True
+            if _cov_out is not None and cuda_cov is not None:
+                _cov_out.extend(cuda_cov)
             if _pct_out is not None and pct >= 0.0:
                 _pct_out.append(pct)
             ran_cuda = True
@@ -849,8 +913,17 @@ def prep_mask_single_channel(
         if post_subtract_grow > 0 or post_subtract_blur > 0:
             _post_dilate_blur_frames(out, copy_n, post_subtract_grow, post_subtract_blur)
 
+        if _cov_out is not None:
+            for s in range(0, copy_n, 16):
+                e = min(s + 16, copy_n)
+                _cov_out.extend((out[s:e] > 0.5).float().mean(dim=(1, 2)).tolist())
+            if _pct_out is not None and _cov_out:
+                _pct_out.append(sum(_cov_out) / len(_cov_out) * 100.0)
+
     if out_n > src_n and src_n > 0:
         out[src_n:out_n] = out[src_n - 1]
+        if _cov_out is not None and _cov_out:
+            _cov_out.extend([_cov_out[-1]] * (out_n - src_n))
     if _rmk_out_path and not rmk_written:
         write_raw_mask_u8(out, _rmk_out_path)
     return out
@@ -1428,6 +1501,7 @@ class MaskPrepFast(io.ComfyNode):
             safe_id = re.sub(r"[^A-Za-z0-9_-]", "_", node_key) if node_key is not None else "anon"
             mask_path = os.path.join(tmp_dir, f"minimax_mask_{safe_id}_{time.time_ns()}.rmk")
         pct_out: list[float] = []
+        cov_out: list[float] = []
         out_mask = prep_mask_single_channel(
             mask,
             target_width=target_width,
@@ -1453,6 +1527,7 @@ class MaskPrepFast(io.ComfyNode):
             gate_blur=gate_blur,
             _rmk_out_path=mask_path or None,
             _pct_out=pct_out,
+            _cov_out=cov_out,
         )
         if save_mask_path and node_key is not None:
             prev = _MASK_FILE_STATE.get(node_key)
@@ -1466,6 +1541,8 @@ class MaskPrepFast(io.ComfyNode):
                     pass
         if pct_out:
             pct = pct_out[0]
+        elif cov_out:
+            pct = sum(cov_out) / len(cov_out) * 100.0
         else:
             n_m = int(out_mask.shape[0]) if out_mask.ndim >= 1 else 0
             if n_m > 0:
@@ -1473,15 +1550,22 @@ class MaskPrepFast(io.ComfyNode):
                 pct = float((out_mask[::step] > 0.5).float().mean().item() * 100.0)
             else:
                 pct = 0.0
+        qa = _analyze_mask_qa(cov_out)
+        qa_detail: str | None = None
+        if qa is not None:
+            qa_short, qa_detail = qa
+            logger.warning("[MaskPrepFast] QA alert: %s", qa_detail)
         dur = format_duration_short(time.perf_counter() - t0)
         rmk_tag = " \u2022 rmk" if mask_path else ""
         if pct < 0.05:
             st_text, st_tone = f"EMPTY 0% \u2022 {dur}{rmk_tag}", "warn"
         elif pct > 99.5:
             st_text, st_tone = f"FULL 100% \u2022 {dur}{rmk_tag}", "warn"
+        elif qa is not None:
+            st_text, st_tone = f"{pct:.0f}% \u2022 {qa_short}", "warn"
         else:
             st_text, st_tone = f"{pct:.0f}% masked \u2022 {dur}{rmk_tag}", "info"
-        return io.NodeOutput(out_mask, mask_path, ui=make_status_ui(st_text, st_tone))
+        return io.NodeOutput(out_mask, mask_path, ui=make_status_ui(st_text, st_tone, detail=qa_detail))
 
 
 class MaskVideoPreviewFast(io.ComfyNode):

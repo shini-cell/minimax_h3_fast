@@ -396,8 +396,11 @@ def format_bytes_short(nbytes: int) -> str:
     return f"{n / (1024.0 * 1024.0 * 1024.0):.2f}GB"
 
 
-def make_status_ui(text: str, tone: str = "info") -> dict[str, list[dict[str, str]]]:
-    return {"minimax_status": [{"text": str(text), "tone": str(tone)}]}
+def make_status_ui(text: str, tone: str = "info", detail: str | None = None) -> dict[str, list[dict[str, str]]]:
+    entry: dict[str, str] = {"text": str(text), "tone": str(tone)}
+    if detail:
+        entry["detail"] = str(detail)
+    return {"minimax_status": [entry]}
 
 
 def preview_with_status(preview: Any, text: str, tone: str = "info") -> Any:

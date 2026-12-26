@@ -509,4 +509,22 @@ const statusExt = registered["minimax_h3_fast.status_ui"];
     assert.equal(mctx3.ops.find((o) => o.op === "roundRect" || o.op === "rect").y, 101);
 }
 
+// #9: status_ui toast fires ONLY when entry.detail is present
+{
+    state.toasts.length = 0;
+    const NT = makeNodeType("MaskPrepFast");
+    await statusExt.beforeRegisterNodeDef(NT, { name: "MaskPrepFast" });
+    const node = new NT();
+    node.onExecuted({ minimax_status: [{ text: "28% masked • 12ms • rmk", tone: "info" }] });
+    assert.equal(state.toasts.length, 0);
+
+    node.onExecuted({
+        minimax_status: [{ text: "28% • empty f3-5", tone: "warn", detail: "empty: f3-5 (3f)" }],
+    });
+    assert.equal(state.toasts.length, 1);
+    assert.equal(state.toasts[0].severity, "warn");
+    assert.match(state.toasts[0].summary, /MaskPrepFast/);
+    assert.equal(state.toasts[0].detail, "empty: f3-5 (3f)");
+}
+
 console.log("test_frontend_js.mjs: ALL PASSED");

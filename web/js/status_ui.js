@@ -213,6 +213,14 @@ app.registerExtension({
             const entry = output?.minimax_status?.[0];
             if (entry && typeof entry === "object" && entry.text) {
                 this._minimaxNodeStatus = entry;
+                if (entry.detail) {
+                    app.extensionManager?.toast?.add?.({
+                        severity: entry.tone === "warn" ? "warn" : "info",
+                        summary: `${name}: ${entry.text}`,
+                        detail: String(entry.detail),
+                        life: 6000,
+                    });
+                }
                 if (isVideo) {
                     updateVideoStatusBar(this, entry);
                     requestAnimationFrame(() => {
