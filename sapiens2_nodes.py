@@ -149,6 +149,7 @@ def filter_apparel_components(
     touch_px: int = 3,
     min_area: int = 4,
     anatomy_anchor_ids: np.ndarray | None = None,
+    anchor_lut: np.ndarray | None = None,
 ) -> np.ndarray:
     """Return bool mask of floating Apparel(1) CCs touching enabled anatomy anchors but not clothing."""
     anchors = _ANATOMY_ANCHOR_IDS if anatomy_anchor_ids is None else anatomy_anchor_ids
@@ -158,7 +159,13 @@ def filter_apparel_components(
     if not apparel.any():
         return np.zeros(cls_map.shape, dtype=bool)
     clothing = ((cls_map == 13) | (cls_map == 23)).astype(np.uint8)
-    anatomy = np.isin(cls_map, anchors).astype(np.uint8)
+    if anchor_lut is None:
+        anchor_lut = np.zeros(256, dtype=np.uint8)
+        for aid in anchors:
+            ai = int(aid)
+            if 0 <= ai < 256:
+                anchor_lut[ai] = 1
+    anatomy = anchor_lut[cls_map]
     r = max(1, int(touch_px))
     k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (r * 2 + 1, r * 2 + 1))
     cloth_dil = cv2.dilate(clothing, k) > 0
@@ -475,66 +482,116 @@ def build_sapiens2_masks_from_preds(
     need_resize = (ih, iw) != (oh, ow)
     final_n = int(target_frames) if target_frames > n else n
     idev = device if device is not None else comfy.model_management.intermediate_device()
-    out = torch.zeros((final_n, oh, ow), dtype=torch.float32, device=idev)
-    skin_out = torch.zeros((final_n, oh, ow), dtype=torch.float32, device=idev) if return_skin_mask else None
-    moved_out = torch.zeros((final_n, oh, ow), dtype=torch.float32, device=idev) if return_apparel_moved else None
-
     base_skin = _SKIN_PROTECT_IDS if skin_protect_ids is None else skin_protect_ids
     if n == 0 or (not class_ids and (not return_skin_mask or not base_skin)):
+        out = torch.zeros((final_n, oh, ow), dtype=torch.float32, device=idev)
+        skin_out = torch.zeros((final_n, oh, ow), dtype=torch.float32, device=idev) if return_skin_mask else None
+        moved_out = torch.zeros((final_n, oh, ow), dtype=torch.float32, device=idev) if return_apparel_moved else None
         if return_apparel_moved:
             return (out, skin_out, moved_out)
         return (out, skin_out) if return_skin_mask else out
 
-    lut = np.zeros(256, dtype=bool)
-    for cid in class_ids:
-        if 0 <= cid < 256:
-            lut[cid] = True
-    skin_lut: np.ndarray | None = None
-    if return_skin_mask:
-        skin_lut = np.zeros(256, dtype=bool)
-        for cid in base_skin:
-            if cid not in class_ids and 0 <= cid < 256:
-                skin_lut[cid] = True
-
     anchors = _ANATOMY_ANCHOR_IDS if anatomy_anchor_ids is None else anatomy_anchor_ids
     do_cc = bool(apparel_cc_filter) and (1 in class_ids) and (anchors.size > 0)
-    preds_np = preds_u8.detach().cpu().numpy()
+    out = torch.empty((final_n, oh, ow), dtype=torch.float32, device=idev)
+    skin_out = torch.empty((final_n, oh, ow), dtype=torch.float32, device=idev) if return_skin_mask else None
+    moved_out = (
+        (torch.empty((final_n, oh, ow), dtype=torch.float32, device=idev) if do_cc else torch.zeros((final_n, oh, ow), dtype=torch.float32, device=idev))
+        if return_apparel_moved
+        else None
+    )
 
-    def _to_out(arr_b: np.ndarray) -> torch.Tensor:
-        t = torch.from_numpy(arr_b).to(dtype=torch.float32)
-        if need_resize:
-            t = F.interpolate(t.unsqueeze(1), size=(oh, ow), mode="bilinear", align_corners=False)[:, 0]
-        return t.to(device=idev)
+    lut_f32 = np.zeros(256, dtype=np.float32)
+    for cid in class_ids:
+        if 0 <= cid < 256:
+            lut_f32[cid] = 1.0
+    skin_lut_f32: np.ndarray | None = None
+    if return_skin_mask:
+        skin_lut_f32 = np.zeros(256, dtype=np.float32)
+        for cid in base_skin:
+            if cid not in class_ids and 0 <= cid < 256:
+                skin_lut_f32[cid] = 1.0
+
+    anchor_lut: np.ndarray | None = None
+    if do_cc:
+        anchor_lut = np.zeros(256, dtype=np.uint8)
+        for aid in anchors:
+            ai = int(aid)
+            if 0 <= ai < 256:
+                anchor_lut[ai] = 1
+    preds_np = np.ascontiguousarray(preds_u8.detach().cpu().numpy())
 
     from concurrent.futures import ThreadPoolExecutor
 
-    max_workers = min(4, os.cpu_count() or 1) if (do_cc and n > 1) else 1
-    with ThreadPoolExecutor(max_workers=max_workers) if max_workers > 1 else _NullExecutor() as pool:
-        for s in range(0, n, 16):
-            e = min(s + 16, n)
-            p_c = preds_np[s:e]
-            m_c = lut[p_c]
-            s_c = skin_lut[p_c] if (skin_out is not None and skin_lut is not None) else None
-            mv_c = np.zeros((e - s, ih, iw), dtype=bool) if (moved_out is not None and do_cc) else None
-            if do_cc:
-                def _cc_one(bi: int) -> tuple[int, np.ndarray]:
-                    return bi, filter_apparel_components(
-                        p_c[bi], touch_px=cc_touch_px, anatomy_anchor_ids=anchors
-                    )
+    fast_direct = (not need_resize) and (idev.type == "cpu")
+    max_workers = min(8, os.cpu_count() or 1) if n > 1 else 1
+    if fast_direct:
+        out_np = out.numpy()
+        skin_np = skin_out.numpy() if skin_out is not None else None
+        moved_np = moved_out.numpy() if (moved_out is not None and do_cc) else None
 
-                results = pool.map(_cc_one, range(e - s)) if max_workers > 1 else map(_cc_one, range(e - s))
-                for bi, moved in results:
-                    if moved.any():
-                        m_c[bi][moved] = False
-                        if s_c is not None:
-                            s_c[bi][moved] = True
-                        if mv_c is not None:
-                            mv_c[bi] = moved
-            out[s:e] = _to_out(m_c)
-            if skin_out is not None and s_c is not None:
-                skin_out[s:e] = _to_out(s_c)
-            if moved_out is not None and mv_c is not None:
-                moved_out[s:e] = _to_out(mv_c)
+        def _proc_one(i: int) -> None:
+            p = preds_np[i]
+            cv2.LUT(p, lut_f32, dst=out_np[i])
+            if skin_np is not None and skin_lut_f32 is not None:
+                cv2.LUT(p, skin_lut_f32, dst=skin_np[i])
+            if do_cc:
+                moved = filter_apparel_components(
+                    p, touch_px=cc_touch_px, anatomy_anchor_ids=anchors, anchor_lut=anchor_lut
+                )
+                if moved.any():
+                    out_np[i][moved] = 0.0
+                    if skin_np is not None:
+                        skin_np[i][moved] = 1.0
+                    if moved_np is not None:
+                        moved_np[i][:] = moved
+                elif moved_np is not None:
+                    moved_np[i].fill(0.0)
+
+        with ThreadPoolExecutor(max_workers=max_workers) if max_workers > 1 else _NullExecutor() as pool:
+            if max_workers > 1:
+                list(pool.map(_proc_one, range(n)))
+            else:
+                for i in range(n):
+                    _proc_one(i)
+    else:
+        def _write_resized(dst: torch.Tensor, s: int, e: int, arr_f: np.ndarray) -> None:
+            t = torch.from_numpy(arr_f)
+            if need_resize:
+                t = F.interpolate(t.unsqueeze(1), size=(oh, ow), mode="bilinear", align_corners=False)[:, 0]
+            dst[s:e] = t.to(device=idev)
+
+        cc_workers = max_workers if do_cc else 1
+        with ThreadPoolExecutor(max_workers=cc_workers) if cc_workers > 1 else _NullExecutor() as pool:
+            for s in range(0, n, 16):
+                e = min(s + 16, n)
+                p_c = preds_np[s:e]
+                m_c = np.empty((e - s, ih, iw), dtype=np.float32)
+                s_c = np.empty((e - s, ih, iw), dtype=np.float32) if (skin_out is not None and skin_lut_f32 is not None) else None
+                mv_c = np.zeros((e - s, ih, iw), dtype=np.float32) if (moved_out is not None and do_cc) else None
+                for bi in range(e - s):
+                    cv2.LUT(p_c[bi], lut_f32, dst=m_c[bi])
+                    if s_c is not None and skin_lut_f32 is not None:
+                        cv2.LUT(p_c[bi], skin_lut_f32, dst=s_c[bi])
+                if do_cc:
+                    def _cc_one(bi: int) -> tuple[int, np.ndarray]:
+                        return bi, filter_apparel_components(
+                            p_c[bi], touch_px=cc_touch_px, anatomy_anchor_ids=anchors, anchor_lut=anchor_lut
+                        )
+
+                    results = pool.map(_cc_one, range(e - s)) if cc_workers > 1 else map(_cc_one, range(e - s))
+                    for bi, moved in results:
+                        if moved.any():
+                            m_c[bi][moved] = 0.0
+                            if s_c is not None:
+                                s_c[bi][moved] = 1.0
+                            if mv_c is not None:
+                                mv_c[bi][moved] = 1.0
+                _write_resized(out, s, e, m_c)
+                if skin_out is not None and s_c is not None:
+                    _write_resized(skin_out, s, e, s_c)
+                if moved_out is not None and mv_c is not None:
+                    _write_resized(moved_out, s, e, mv_c)
 
     if 0 < n < final_n:
         out[n:] = out[n - 1]

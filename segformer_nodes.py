@@ -260,37 +260,70 @@ def build_segformer_masks_from_preds(
     final_n = int(target_frames) if target_frames > n else n
     idev = device if device is not None else comfy.model_management.intermediate_device()
     want_protect = bool(protect_class_ids)
-    out = torch.zeros((final_n, oh, ow), dtype=torch.float32, device=idev)
-    prot = torch.zeros((final_n, oh, ow), dtype=torch.float32, device=idev) if want_protect else None
     if n == 0 or (not class_ids and not want_protect):
+        out = torch.zeros((final_n, oh, ow), dtype=torch.float32, device=idev)
+        prot = torch.zeros((final_n, oh, ow), dtype=torch.float32, device=idev) if want_protect else None
         return (out, prot) if want_protect else out
 
-    lut = np.zeros(256, dtype=bool)
+    out = torch.empty((final_n, oh, ow), dtype=torch.float32, device=idev) if class_ids else torch.zeros((final_n, oh, ow), dtype=torch.float32, device=idev)
+    prot = torch.empty((final_n, oh, ow), dtype=torch.float32, device=idev) if want_protect else None
+
+    lut_f32 = np.zeros(256, dtype=np.float32)
     for cid in class_ids:
         if 0 <= cid < 256:
-            lut[cid] = True
-    prot_lut: np.ndarray | None = None
+            lut_f32[cid] = 1.0
+    prot_lut_f32: np.ndarray | None = None
     if want_protect:
-        prot_lut = np.zeros(256, dtype=bool)
+        prot_lut_f32 = np.zeros(256, dtype=np.float32)
         for cid in protect_class_ids or ():
             if cid not in class_ids and 0 <= cid < 256:
-                prot_lut[cid] = True
+                prot_lut_f32[cid] = 1.0
 
-    preds_np = preds_u8.detach().cpu().numpy()
+    preds_np = np.ascontiguousarray(preds_u8.detach().cpu().numpy())
 
-    def _to_out(arr_b: np.ndarray) -> torch.Tensor:
-        t = torch.from_numpy(arr_b).to(dtype=torch.float32)
-        if need_resize:
-            t = F.interpolate(t.unsqueeze(1), size=(oh, ow), mode="bilinear", align_corners=False)[:, 0]
-        return t.to(device=idev)
+    if (not need_resize) and (idev.type == "cpu"):
+        import cv2
+        from concurrent.futures import ThreadPoolExecutor
 
-    for s in range(0, n, 16):
-        e = min(s + 16, n)
-        p_c = preds_np[s:e]
-        if class_ids:
-            out[s:e] = _to_out(lut[p_c])
-        if want_protect and prot_lut is not None and prot is not None:
-            prot[s:e] = _to_out(prot_lut[p_c])
+        out_np = out.numpy() if class_ids else None
+        prot_np = prot.numpy() if (want_protect and prot_lut_f32 is not None and prot is not None) else None
+
+        def _proc_one(i: int) -> None:
+            p = preds_np[i]
+            if out_np is not None:
+                cv2.LUT(p, lut_f32, dst=out_np[i])
+            if prot_np is not None and prot_lut_f32 is not None:
+                cv2.LUT(p, prot_lut_f32, dst=prot_np[i])
+
+        max_workers = min(8, os.cpu_count() or 1) if n > 1 else 1
+        if max_workers > 1:
+            with ThreadPoolExecutor(max_workers=max_workers) as pool:
+                list(pool.map(_proc_one, range(n)))
+        else:
+            for i in range(n):
+                _proc_one(i)
+    else:
+        import cv2
+
+        def _write_resized(dst: torch.Tensor, s: int, e: int, arr_f: np.ndarray) -> None:
+            t = torch.from_numpy(arr_f)
+            if need_resize:
+                t = F.interpolate(t.unsqueeze(1), size=(oh, ow), mode="bilinear", align_corners=False)[:, 0]
+            dst[s:e] = t.to(device=idev)
+
+        for s in range(0, n, 16):
+            e = min(s + 16, n)
+            p_c = preds_np[s:e]
+            if class_ids:
+                m_c = np.empty((e - s, ih, iw), dtype=np.float32)
+                for bi in range(e - s):
+                    cv2.LUT(p_c[bi], lut_f32, dst=m_c[bi])
+                _write_resized(out, s, e, m_c)
+            if want_protect and prot_lut_f32 is not None and prot is not None:
+                p_out = np.empty((e - s, ih, iw), dtype=np.float32)
+                for bi in range(e - s):
+                    cv2.LUT(p_c[bi], prot_lut_f32, dst=p_out[bi])
+                _write_resized(prot, s, e, p_out)
 
     if 0 < n < final_n:
         out[n:] = out[n - 1]
