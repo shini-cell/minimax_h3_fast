@@ -53,11 +53,28 @@ from comfy.text_encoders.llama import apply_rope
 from comfy.text_encoders.minimax import QWEN_IMAGE_MEAN, QWEN_IMAGE_STD
 from comfy.text_encoders.qwen_vl import smart_resize
 
+if __package__:
+    from ._mask_cache import model_patches_key, register_global_clear_hook
+else:
+    from _mask_cache import model_patches_key, register_global_clear_hook
+
 logger = logging.getLogger("MiniMaxH3FastRef")
 
 _MAX_VIT_BLOCKS = 8
 _VAE_LATENT_CACHE_MAX = 4
 _VAE_LATENT_CACHE: OrderedDict[tuple, tuple[object, torch.Tensor]] = OrderedDict()
+_QWEN_VIT_CACHE_MAX_BYTES = 128 * 1024 * 1024
+_QWEN_VIT_CACHE: OrderedDict[tuple, tuple[object, torch.Tensor, list[torch.Tensor], torch.Tensor, int]] = OrderedDict()
+_QWEN_VIT_CACHE_BYTES = 0
+
+
+def _clear_qwen_vit_cache() -> None:
+    global _QWEN_VIT_CACHE_BYTES
+    _QWEN_VIT_CACHE.clear()
+    _QWEN_VIT_CACHE_BYTES = 0
+
+
+register_global_clear_hook(_clear_qwen_vit_cache)
 
 
 def _tensor_fingerprint(t: torch.Tensor, source_key: object = None) -> str:
@@ -155,6 +172,92 @@ def _vae_cache_put(key: tuple, vae, latent: torch.Tensor) -> None:
     _VAE_LATENT_CACHE.move_to_end(key)
     while len(_VAE_LATENT_CACHE) > _VAE_LATENT_CACHE_MAX:
         _VAE_LATENT_CACHE.popitem(last=False)
+
+
+def _visual_model_token(visual):
+    try:
+        ref = weakref.ref(visual)
+    except TypeError:
+        ref = None
+    return id(visual), ref
+
+
+def _tensor_nbytes(t: torch.Tensor) -> int:
+    return int(t.numel()) * int(t.element_size())
+
+
+def _qwen_vit_cache_key(
+    visual,
+    patcher,
+    qwen_precision: str,
+    target_dtype: torch.dtype,
+    kind: str,
+    data: torch.Tensor,
+    grid: torch.Tensor,
+) -> tuple:
+    obj_id, _ = _visual_model_token(visual)
+    fp = _tensor_fingerprint(data, source_key=getattr(data, "_minimax_source_key", None))
+    grid_tuple = tuple(int(v) for v in grid.reshape(-1).tolist())
+    return (
+        obj_id,
+        model_patches_key(patcher),
+        str(qwen_precision),
+        str(target_dtype),
+        kind,
+        fp,
+        grid_tuple,
+    )
+
+
+def _qwen_vit_cache_get(
+    key: tuple,
+    visual,
+    device,
+    target_dtype: torch.dtype,
+) -> tuple[torch.Tensor, list[torch.Tensor], torch.Tensor] | None:
+    global _QWEN_VIT_CACHE_BYTES
+    entry = _QWEN_VIT_CACHE.get(key)
+    if entry is None:
+        return None
+    ref, merged_cpu, ds_cpu, grid_cpu, nbytes = entry
+    if ref is not None and ref() is not visual:
+        _QWEN_VIT_CACHE.pop(key, None)
+        _QWEN_VIT_CACHE_BYTES = max(0, _QWEN_VIT_CACHE_BYTES - nbytes)
+        return None
+    _QWEN_VIT_CACHE.move_to_end(key)
+    return (
+        merged_cpu.to(device=device, dtype=target_dtype),
+        [d.to(device=device, dtype=target_dtype) for d in ds_cpu],
+        grid_cpu.clone(),
+    )
+
+
+def _qwen_vit_cache_put(
+    key: tuple,
+    visual,
+    merged: torch.Tensor,
+    deepstack: list[torch.Tensor] | tuple[torch.Tensor, ...] | None,
+    grid: torch.Tensor,
+    target_dtype: torch.dtype,
+) -> None:
+    global _QWEN_VIT_CACHE_BYTES
+    if not isinstance(merged, torch.Tensor) or not isinstance(grid, torch.Tensor):
+        return
+    merged_cpu = merged.detach().to(device="cpu", dtype=target_dtype).contiguous()
+    ds_cpu = [d.detach().to(device="cpu", dtype=target_dtype).contiguous() for d in (deepstack or ())]
+    grid_cpu = grid.detach().cpu().contiguous()
+    nbytes = _tensor_nbytes(merged_cpu) + sum(_tensor_nbytes(d) for d in ds_cpu) + _tensor_nbytes(grid_cpu)
+    if nbytes > _QWEN_VIT_CACHE_MAX_BYTES:
+        return
+    old = _QWEN_VIT_CACHE.pop(key, None)
+    if old is not None:
+        _QWEN_VIT_CACHE_BYTES = max(0, _QWEN_VIT_CACHE_BYTES - old[4])
+    while _QWEN_VIT_CACHE and _QWEN_VIT_CACHE_BYTES + nbytes > _QWEN_VIT_CACHE_MAX_BYTES:
+        _, evicted = _QWEN_VIT_CACHE.popitem(last=False)
+        _QWEN_VIT_CACHE_BYTES = max(0, _QWEN_VIT_CACHE_BYTES - evicted[4])
+    _, ref = _visual_model_token(visual)
+    _QWEN_VIT_CACHE[key] = (ref, merged_cpu, ds_cpu, grid_cpu, nbytes)
+    _QWEN_VIT_CACHE_BYTES += nbytes
 
 
 def _cuda_sync(device=None):
@@ -307,10 +410,12 @@ def _causal_sdpa_attention(q, k, v, heads, mask=None, attn_precision=None,
     return out
 
 
-def _make_fast_process_tokens(target_dtype, use_prefetch, stats):
+def _make_fast_process_tokens(target_dtype, use_prefetch, stats, *, patcher=None, qwen_precision=""):
     """Drop-in replacement for SDClipModel.process_tokens with batched ViT + single-cat assembly."""
     def fast_process_tokens(self, tokens, device):
         t_start = time.perf_counter()
+        stats.setdefault("vit_cache_hits", 0)
+        stats.setdefault("vit_cache_total", 0)
         end_token = self.special_tokens.get("end", None)
         pad_token = self.special_tokens.get("pad", -1)
         cmp_token = pad_token if end_token is None else end_token
@@ -362,9 +467,22 @@ def _make_fast_process_tokens(target_dtype, use_prefetch, stats):
                 for pos_i, (_, raw_emb) in enumerate(other_embeds):
                     if isinstance(raw_emb, dict) and raw_emb.get("type") == "image":
                         if raw_emb.get("minimax_video_block", False):
-                            flatten, grid = _fast_process_video_block(raw_emb["data"])
+                            raw_data = raw_emb["data"]
+                            flatten, grid = _fast_process_video_block(raw_data)
+                            ckey = None
+                            if torch.is_tensor(raw_data):
+                                ckey = _qwen_vit_cache_key(
+                                    visual, patcher, qwen_precision, target_dtype, "video_block", raw_data, grid
+                                )
+                                stats["vit_cache_total"] += 1
+                                hit = _qwen_vit_cache_get(ckey, visual, device, target_dtype)
+                                if hit is not None:
+                                    stats["vit_cache_hits"] += 1
+                                    merged_h, ds_h, grid_h = hit
+                                    precomputed[pos_i] = (merged_h, {"grid": grid_h, "deepstack": ds_h})
+                                    continue
                             key = tuple(grid[0].tolist())
-                            shape_groups.setdefault(key, []).append((pos_i, flatten, grid))
+                            shape_groups.setdefault(key, []).append((pos_i, flatten, grid, ckey))
                         else:
                             ungrouped_imgs += 1
                 vit_calls = (
@@ -391,8 +509,10 @@ def _make_fast_process_tokens(target_dtype, use_prefetch, stats):
                         vit_done += 1
                         merged_chunks = merged.chunk(n_blocks, dim=0)
                         ds_chunks = [ds.chunk(n_blocks, dim=0) for ds in deepstack] if deepstack else []
-                        for idx_in_group, (pos_i, _, single_grid) in enumerate(sub):
+                        for idx_in_group, (pos_i, _, single_grid, ckey) in enumerate(sub):
                             ds_i = [c[idx_in_group] for c in ds_chunks]
+                            if ckey is not None:
+                                _qwen_vit_cache_put(ckey, visual, merged_chunks[idx_in_group], ds_i, single_grid, target_dtype)
                             precomputed[pos_i] = (merged_chunks[idx_in_group], {"grid": single_grid, "deepstack": ds_i})
 
             # Assemble tokens_embed in a single torch.cat (bit-exact indices with stock SDClipModel).
@@ -424,13 +544,28 @@ def _make_fast_process_tokens(target_dtype, use_prefetch, stats):
                     emb = emb.get("data", None)
                 elif hasattr(self.transformer, "preprocess_embed"):
                     if emb_type == "image" and visual is not None and hasattr(visual, "fast_pos_embed_interpolate"):
+                        raw_data = emb["data"]
                         image, grid = comfy.text_encoders.qwen_vl.process_qwen2vl_images(
-                            emb["data"], patch_size=16, image_mean=[0.5, 0.5, 0.5], image_std=[0.5, 0.5, 0.5]
+                            raw_data, patch_size=16, image_mean=[0.5, 0.5, 0.5], image_std=[0.5, 0.5, 0.5]
                         )
-                        merged, deepstack = _fast_vision_forward(
-                            visual, image.to(device=device, dtype=target_dtype), grid, equal_blocks=1, use_prefetch=use_prefetch,
-                            progress_fn=_vit_progress if vit_pct > 0 else None,
-                        )
+                        ckey = None
+                        hit = None
+                        if torch.is_tensor(raw_data):
+                            ckey = _qwen_vit_cache_key(
+                                visual, patcher, qwen_precision, target_dtype, "ref_image", raw_data, grid
+                            )
+                            stats["vit_cache_total"] += 1
+                            hit = _qwen_vit_cache_get(ckey, visual, device, target_dtype)
+                        if hit is not None:
+                            stats["vit_cache_hits"] += 1
+                            merged, deepstack, grid = hit
+                        else:
+                            merged, deepstack = _fast_vision_forward(
+                                visual, image.to(device=device, dtype=target_dtype), grid, equal_blocks=1, use_prefetch=use_prefetch,
+                                progress_fn=_vit_progress if vit_pct > 0 else None,
+                            )
+                            if ckey is not None:
+                                _qwen_vit_cache_put(ckey, visual, merged, deepstack, grid, target_dtype)
                         vit_done += 1
                         emb, extra = merged, {"grid": grid, "deepstack": deepstack}
                     else:
@@ -760,7 +895,9 @@ def _fast_clip_context(clip, tokens, qwen_precision, stats):
             c_patcher = getattr(c, "patcher", patcher)
             c.load_model = lambda _tokens={}, _p=c_patcher: _p
         if has_process:
-            inner.process_tokens = _make_fast_process_tokens(target_dtype, use_prefetch, stats).__get__(inner, type(inner))
+            inner.process_tokens = _make_fast_process_tokens(
+                target_dtype, use_prefetch, stats, patcher=patcher, qwen_precision=qwen_precision
+            ).__get__(inner, type(inner))
         if lm is not None and orig_llama_fwd is not None:
             lm.forward = _make_fast_llama_forward(orig_llama_fwd, use_prefetch, stats).__get__(lm, type(lm))
         yield
@@ -1232,6 +1369,7 @@ class MiniMaxH3ReferenceToVideoFast(io.ComfyNode):
         latent, frame_count = _empty_av_latent(width, height, length)
         stats = {
             "clip_load": 0.0, "vit": 0.0, "lm": 0.0, "seq_len": 0, "quant_layers": 0,
+            "vit_cache_hits": 0, "vit_cache_total": 0,
             "vae_load": 0.0, "vae_dtype": "none", "fp16_conv3d": False,
             "eff_mode": vae_tiling, "eff_batch": 1,
         }
@@ -1509,9 +1647,12 @@ class MiniMaxH3ReferenceToVideoFast(io.ComfyNode):
             gpu_name = torch.cuda.get_device_name(dev.index if dev.index is not None else 0)
         else:
             gpu_name = "cpu"
+        vit_hits = int(stats.get("vit_cache_hits", 0))
+        vit_tot = int(stats.get("vit_cache_total", 0))
+        vit_hit = vit_tot > 0 and vit_hits == vit_tot
         logger.info(
-            "[MiniMaxH3FastRef] VAE cache: %d/%d hit (%.1f MB)",
-            cache_hits, cache_total, cache_mb,
+            "[MiniMaxH3FastRef] VAE cache: %d/%d hit (%.1f MB); ViT cache: %d/%d hit (%.1f MiB)",
+            cache_hits, cache_total, cache_mb, vit_hits, vit_tot, _QWEN_VIT_CACHE_BYTES / (1024 * 1024),
         )
         logger.info(
             "[MiniMaxH3FastRef] [%s] prep=%.2fs clip=%.2fs(load=%.2f vit=%.2f lm=%.2f tok=%d q=%d %s) "
@@ -1525,12 +1666,16 @@ class MiniMaxH3ReferenceToVideoFast(io.ComfyNode):
         )
         qwen_s = t_clip - t_prep
         eff_mode = str(stats.get("eff_mode") or vae_tiling)
+        vit_part = " \u2022 vit hit" if vit_hit else ""
         if cache_total == 0:
-            st_text, st_tone = f"qwen {qwen_s:.1f}s \u2022 no refs", "info"
+            if vit_hit:
+                st_text, st_tone = f"vit hit \u2022 qwen {qwen_s:.1f}s", "ok"
+            else:
+                st_text, st_tone = f"qwen {qwen_s:.1f}s \u2022 no refs", "info"
         elif not has_vae_miss:
-            st_text, st_tone = f"vae hit \u2022 qwen {qwen_s:.1f}s", "ok"
+            st_text, st_tone = f"vae hit{vit_part} \u2022 qwen {qwen_s:.1f}s", "ok"
         elif eff_mode != vae_tiling:
-            st_text, st_tone = f"vae {vae_enc_s:.1f}s ({eff_mode}) \u2022 qwen {qwen_s:.1f}s", "warn"
+            st_text, st_tone = f"vae {vae_enc_s:.1f}s ({eff_mode}){vit_part} \u2022 qwen {qwen_s:.1f}s", "warn"
         else:
-            st_text, st_tone = f"vae {vae_enc_s:.1f}s ({eff_mode}) \u2022 qwen {qwen_s:.1f}s", "info"
+            st_text, st_tone = f"vae {vae_enc_s:.1f}s ({eff_mode}){vit_part} \u2022 qwen {qwen_s:.1f}s", "info"
         return io.NodeOutput(cond, latent, ref_video_latent, ui={"minimax_status": [{"text": st_text, "tone": st_tone}]})

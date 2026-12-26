@@ -1040,3 +1040,207 @@ def test_estimate_vae_reserve_bytes_and_target_memory_used_encode(monkeypatch: p
     minimax_fast_ref._encode_video_resized_chunked(vae, frames, 64, 32)
     assert seen_shapes and seen_shapes[0][-2:] == (32, 64)
     assert vae.memory_used_encode is _spy_mem_used  # restored in finally
+
+
+def test_qwen_vit_cache_hits_and_invalidates(monkeypatch: pytest.MonkeyPatch):
+    import _mask_cache
+
+    minimax_fast_ref._clear_qwen_vit_cache()
+    try:
+        calls = {"n": 0}
+
+        def _fake_process_video_block(frames):
+            return torch.ones((4, 8), dtype=torch.float32), torch.tensor([[1, 2, 2]], dtype=torch.long)
+
+        def _fake_process_qwen2vl_images(data, patch_size=16, image_mean=None, image_std=None):
+            return torch.ones((2, 8), dtype=torch.float32), torch.tensor([[1, 1, 2]], dtype=torch.long)
+
+        def _fake_vision_forward(visual, x, grid_thw, equal_blocks, use_prefetch=False, progress_fn=None):
+            calls["n"] += 1
+            val = float(calls["n"])
+            merged = torch.full((x.shape[0], 8), val, dtype=x.dtype, device=x.device)
+            ds = [torch.full((x.shape[0], 8), val + 10.0, dtype=x.dtype, device=x.device)]
+            return merged, ds
+
+        monkeypatch.setattr(minimax_fast_ref, "_fast_process_video_block", _fake_process_video_block)
+        monkeypatch.setattr(minimax_fast_ref, "_fast_vision_forward", _fake_vision_forward)
+        monkeypatch.setattr(
+            sys.modules["comfy.text_encoders.qwen_vl"],
+            "process_qwen2vl_images",
+            _fake_process_qwen2vl_images,
+            raising=False,
+        )
+
+        class _FakeVisual:
+            def fast_pos_embed_interpolate(self, grid):
+                return grid
+
+        class _FakeEmbed(nn.Module):
+            def forward(self, ids, out_dtype=None):
+                return torch.zeros((ids.shape[0], ids.shape[1], 8), dtype=out_dtype or torch.float32)
+
+        class _FakeSDClip:
+            special_tokens = {"pad": 0, "end": 1}
+            transformer = SimpleNamespace(
+                visual=_FakeVisual(),
+                get_input_embeddings=lambda: _FakeEmbed(),
+                preprocess_embed=lambda emb, device=None: (None, None),
+            )
+
+        sdclip = _FakeSDClip()
+        patcher = SimpleNamespace(patches=None, object_patches=None, patches_uuid="u1")
+        v0 = torch.zeros((2, 16, 16, 3), dtype=torch.float32)
+        v1 = torch.ones((2, 16, 16, 3), dtype=torch.float32)
+        img = torch.full((1, 16, 16, 3), 0.5, dtype=torch.float32)
+        tokens_p1 = [[10, {"type": "image", "minimax_video_block": True, "data": v0},
+                      {"type": "image", "minimax_video_block": True, "data": v1},
+                      {"type": "image", "data": img}, 11]]
+        tokens_p2 = [[10, 12, 13, {"type": "image", "minimax_video_block": True, "data": v0},
+                      {"type": "image", "minimax_video_block": True, "data": v1},
+                      {"type": "image", "data": img}, 11]]
+
+        stats1 = {"vit": 0.0, "vit_pct": 0}
+        fn1 = minimax_fast_ref._make_fast_process_tokens(
+            torch.float32, False, stats1, patcher=patcher, qwen_precision="bf16_force_nvfp4"
+        )
+        emb1, _, _, info1 = fn1(sdclip, tokens_p1, torch.device("cpu"))
+        assert calls["n"] == 2  # 1 batched video call + 1 ref_image call
+        assert stats1["vit_cache_total"] == 3 and stats1["vit_cache_hits"] == 0
+        assert minimax_fast_ref._QWEN_VIT_CACHE_BYTES > 0
+
+        # Prompt-only change hits all 3 cached visual items (0 ViT calls)
+        stats2 = {"vit": 0.0, "vit_pct": 0}
+        fn2 = minimax_fast_ref._make_fast_process_tokens(
+            torch.float32, False, stats2, patcher=patcher, qwen_precision="bf16_force_nvfp4"
+        )
+        emb2, _, _, info2 = fn2(sdclip, tokens_p2, torch.device("cpu"))
+        assert calls["n"] == 2
+        assert stats2["vit_cache_total"] == 3 and stats2["vit_cache_hits"] == 3
+        for i in range(3):
+            assert torch.equal(info1[i]["extra"]["grid"], info2[i]["extra"]["grid"])
+            assert torch.equal(info1[i]["extra"]["deepstack"][0], info2[i]["extra"]["deepstack"][0])
+            s1, sz1 = info1[i]["index"], info1[i]["size"]
+            s2, sz2 = info2[i]["index"], info2[i]["size"]
+            assert torch.equal(emb1[:, s1 : s1 + sz1], emb2[:, s2 : s2 + sz2])
+
+        # Precision change -> miss
+        stats3 = {"vit": 0.0, "vit_pct": 0}
+        fn3 = minimax_fast_ref._make_fast_process_tokens(
+            torch.float32, False, stats3, patcher=patcher, qwen_precision="bf16"
+        )
+        fn3(sdclip, tokens_p1, torch.device("cpu"))
+        assert calls["n"] == 4 and stats3["vit_cache_hits"] == 0
+
+        # Patch change -> miss
+        patcher.patches = {"lora": 1}
+        patcher.patches_uuid = "u2"
+        stats4 = {"vit": 0.0, "vit_pct": 0}
+        fn4 = minimax_fast_ref._make_fast_process_tokens(
+            torch.float32, False, stats4, patcher=patcher, qwen_precision="bf16"
+        )
+        fn4(sdclip, tokens_p1, torch.device("cpu"))
+        assert calls["n"] == 6 and stats4["vit_cache_hits"] == 0
+
+        # Video content change -> miss on modified block only (v0 + img hit, v1_mod misses)
+        v1_mod = v1.clone()
+        v1_mod[0, 0, 0, 0] = 0.0
+        tokens_mod = [[10, {"type": "image", "minimax_video_block": True, "data": v0},
+                       {"type": "image", "minimax_video_block": True, "data": v1_mod},
+                       {"type": "image", "data": img}, 11]]
+        stats5 = {"vit": 0.0, "vit_pct": 0}
+        fn5 = minimax_fast_ref._make_fast_process_tokens(
+            torch.float32, False, stats5, patcher=patcher, qwen_precision="bf16"
+        )
+        fn5(sdclip, tokens_mod, torch.device("cpu"))
+        assert calls["n"] == 7 and stats5["vit_cache_total"] == 3 and stats5["vit_cache_hits"] == 2
+
+        # Different visual instance (even if key forged) misses due to weakref identity check
+        other_vis = _FakeVisual()
+        ckey = next(iter(minimax_fast_ref._QWEN_VIT_CACHE.keys()))
+        assert minimax_fast_ref._qwen_vit_cache_get(ckey, other_vis, torch.device("cpu"), torch.float32) is None
+
+        # Clear hook: single-node clear keeps ViT cache; global clear(None) wipes it
+        _mask_cache.clear_cache("RFDetrAccessoryFast")
+        assert len(minimax_fast_ref._QWEN_VIT_CACHE) > 0
+        _mask_cache.clear_cache(None)
+        assert len(minimax_fast_ref._QWEN_VIT_CACHE) == 0
+        assert minimax_fast_ref._QWEN_VIT_CACHE_BYTES == 0
+    finally:
+        minimax_fast_ref._clear_qwen_vit_cache()
+
+
+def test_qwen_vit_cache_lru_cap_and_status_pill(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
+    assert minimax_fast_ref._QWEN_VIT_CACHE_MAX_BYTES == 128 * 1024 * 1024
+    minimax_fast_ref._clear_qwen_vit_cache()
+    try:
+        class _Vis:
+            pass
+
+        vis = _Vis()
+        grid = torch.tensor([[1, 2, 2]], dtype=torch.long)
+        # 10 floats * 4 B = 40 B merged + 24 B grid = 64 B per entry
+        monkeypatch.setattr(minimax_fast_ref, "_QWEN_VIT_CACHE_MAX_BYTES", 150)
+        keys = []
+        for i in range(3):
+            d = torch.full((1, 2, 2, 3), float(i))
+            k = minimax_fast_ref._qwen_vit_cache_key(vis, None, "bf16", torch.float32, "video_block", d, grid)
+            keys.append(k)
+            minimax_fast_ref._qwen_vit_cache_put(k, vis, torch.full((1, 10), float(i)), [], grid, torch.float32)
+
+        assert minimax_fast_ref._QWEN_VIT_CACHE_BYTES <= 150
+        assert minimax_fast_ref._qwen_vit_cache_get(keys[0], vis, torch.device("cpu"), torch.float32) is None
+        assert minimax_fast_ref._qwen_vit_cache_get(keys[1], vis, torch.device("cpu"), torch.float32) is not None
+        assert minimax_fast_ref._qwen_vit_cache_get(keys[2], vis, torch.device("cpu"), torch.float32) is not None
+
+        # Touch key 1 so key 2 becomes LRU; inserting key 3 evicts key 2
+        d3 = torch.full((1, 2, 2, 3), 3.0)
+        k3 = minimax_fast_ref._qwen_vit_cache_key(vis, None, "bf16", torch.float32, "video_block", d3, grid)
+        # Re-read key 1 to make it MRU
+        assert minimax_fast_ref._qwen_vit_cache_get(keys[1], vis, torch.device("cpu"), torch.float32) is not None
+        minimax_fast_ref._qwen_vit_cache_put(k3, vis, torch.full((1, 10), 3.0), [], grid, torch.float32)
+        assert minimax_fast_ref._qwen_vit_cache_get(keys[2], vis, torch.device("cpu"), torch.float32) is None
+        assert minimax_fast_ref._qwen_vit_cache_get(keys[1], vis, torch.device("cpu"), torch.float32) is not None
+
+        # Oversized single entry is not cached
+        big_k = minimax_fast_ref._qwen_vit_cache_key(vis, None, "bf16", torch.float32, "video_block", torch.zeros(1, 2, 2, 3), grid)
+        minimax_fast_ref._qwen_vit_cache_put(big_k, vis, torch.zeros((10, 10)), [], grid, torch.float32)
+        assert minimax_fast_ref._qwen_vit_cache_get(big_k, vis, torch.device("cpu"), torch.float32) is None
+
+        # Status pill surfaces 'vit hit' on full ViT cache hit
+        monkeypatch.setattr(minimax_fast_ref, "_QWEN_VIT_CACHE_MAX_BYTES", 128 * 1024 * 1024)
+        minimax_fast_ref._clear_qwen_vit_cache()
+        monkeypatch.setattr(minimax_fast_ref, "_fast_process_video_block", lambda f: (torch.ones((4, 8)), torch.tensor([[1, 2, 2]])))
+        monkeypatch.setattr(minimax_fast_ref, "_fast_vision_forward", lambda *a, **kw: (torch.ones((4, 8)), []))
+        monkeypatch.setattr(sys.modules["comfy_extras.nodes_minimax_h3"], "adapt_canvas", _real_adapt_canvas)
+        monkeypatch.setattr(sys.modules["comfy_extras.nodes_minimax_h3"], "_empty_av_latent", _real_empty_av_latent)
+
+        class _VClip(_FakeClip):
+            def __init__(self):
+                super().__init__()
+                self.cond_stage_model.qwen3vl = SimpleNamespace(
+                    special_tokens={"pad": 0, "end": 1},
+                    transformer=SimpleNamespace(
+                        model=None,
+                        visual=_Vis(),
+                        get_input_embeddings=lambda: (lambda ids, out_dtype=None: torch.zeros((ids.shape[0], ids.shape[1], 8), dtype=out_dtype or torch.float32)),
+                    ),
+                )
+                self.cond_stage_model.qwen3vl.transformer.visual.fast_pos_embed_interpolate = lambda g: g
+                self.cond_stage_model.qwen3vl.process_tokens = lambda tokens, dev: None
+
+            def encode_from_tokens_scheduled(self, tokens, *args, **kwargs):
+                self.load_model(tokens)
+                self.cond_stage_model.qwen3vl.process_tokens(
+                    [[{"type": "image", "minimax_video_block": True, "data": torch.zeros((2, 16, 16, 3))}]],
+                    torch.device("cpu"),
+                )
+                return [[torch.ones((1, 4, 8)), {"minimax_token_tags": torch.zeros((1, 4), dtype=torch.long)}]]
+
+        vc = _VClip()
+        out1 = MiniMaxH3ReferenceToVideoFast.execute(clip=vc, prompt="p1", width=256, height=256, length=22, vae=None)
+        assert "vit hit" not in out1.ui["minimax_status"][0]["text"]
+        out2 = MiniMaxH3ReferenceToVideoFast.execute(clip=vc, prompt="p2", width=256, height=256, length=22, vae=None)
+        assert "vit hit" in out2.ui["minimax_status"][0]["text"]
+        assert out2.ui["minimax_status"][0]["tone"] == "ok"
+    finally:
+        minimax_fast_ref._clear_qwen_vit_cache()

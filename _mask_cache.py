@@ -314,6 +314,7 @@ CACHED_MASK_NODES: tuple[str, ...] = (
 _CACHE_STATE_LOCK = threading.Lock()
 _CACHE_EPOCHS: dict[str, int] = {name: 0 for name in CACHED_MASK_NODES}
 _CLEAR_HOOKS: dict[str, list[Callable[[], None]]] = {}
+_GLOBAL_CLEAR_HOOKS: list[Callable[[], None]] = []
 _ROUTES_REGISTERED: bool = False
 
 
@@ -335,6 +336,13 @@ def register_clear_hook(node_name: str, fn: Callable[[], None]) -> None:
         hooks = _CLEAR_HOOKS.setdefault(name, [])
         if fn not in hooks:
             hooks.append(fn)
+
+
+def register_global_clear_hook(fn: Callable[[], None]) -> None:
+    """Register a callback invoked only when clear_cache(None) clears all caches."""
+    with _CACHE_STATE_LOCK:
+        if fn not in _GLOBAL_CLEAR_HOOKS:
+            _GLOBAL_CLEAR_HOOKS.append(fn)
 
 
 def get_cache_epoch(node_name: str) -> int:
@@ -478,6 +486,11 @@ def clear_cache(node_name: str | None = None, base_dir: str | None = None) -> di
             _CACHE_EPOCHS[name] = int(_CACHE_EPOCHS.get(name, 0)) + 1
             hooks = list(_CLEAR_HOOKS.get(name, ()))
         for fn in hooks:
+            fn()
+    if target is None:
+        with _CACHE_STATE_LOCK:
+            global_hooks = list(_GLOBAL_CLEAR_HOOKS)
+        for fn in global_hooks:
             fn()
     return {
         "scope": target or "all",
