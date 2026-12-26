@@ -35,7 +35,7 @@ def _make_fake_sam3(called: dict[str, int]):
 def test_fg_gate_cache_hit_skips_decode_yolo_sam3_and_reapplies_feather(tmp_path, monkeypatch):
     vid = tmp_path / "clip.mp4"
     vid.write_bytes(b"video-bytes")
-    monkeypatch.setattr(folder_paths, "get_temp_directory", lambda: str(tmp_path / "cache"))
+    monkeypatch.setattr(folder_paths, "get_user_directory", lambda: str(tmp_path / "cache"))
 
     called = {"decode": 0, "yolo": 0, "sam3": 0}
     model = _make_fake_sam3(called)
@@ -89,7 +89,7 @@ def test_fg_gate_cache_hit_skips_decode_yolo_sam3_and_reapplies_feather(tmp_path
 def test_fg_gate_cache_empty_f0_and_stride(tmp_path, monkeypatch):
     vid = tmp_path / "clip2.mp4"
     vid.write_bytes(b"video-bytes-2")
-    monkeypatch.setattr(folder_paths, "get_temp_directory", lambda: str(tmp_path / "cache"))
+    monkeypatch.setattr(folder_paths, "get_user_directory", lambda: str(tmp_path / "cache"))
 
     called = {"yolo": 0, "sam3": 0}
     model = _make_fake_sam3(called)
@@ -116,7 +116,7 @@ def test_fg_gate_cache_empty_f0_and_stride(tmp_path, monkeypatch):
 
 
 def test_fg_gate_cache_with_image_tensor_input(tmp_path, monkeypatch):
-    monkeypatch.setattr(folder_paths, "get_temp_directory", lambda: str(tmp_path / "cache"))
+    monkeypatch.setattr(folder_paths, "get_user_directory", lambda: str(tmp_path / "cache"))
     called = {"yolo": 0, "sam3": 0}
     model = _make_fake_sam3(called)
 
@@ -177,7 +177,7 @@ def test_fg_gate_caps_4k_and_1080p_source_decode_at_1008(tmp_path, monkeypatch):
 
     vid = tmp_path / "clip4k.mp4"
     vid.write_bytes(b"4k-bytes")
-    monkeypatch.setattr(folder_paths, "get_temp_directory", lambda: str(tmp_path / "cache"))
+    monkeypatch.setattr(folder_paths, "get_user_directory", lambda: str(tmp_path / "cache"))
     monkeypatch.setattr(foreground_gate_nodes, "probe_video", lambda path: {"width": 2160, "height": 3840})
     seen_dims: list[tuple[int, int]] = []
 
@@ -328,7 +328,7 @@ def test_yolo_f0_frees_memory_and_passes_device(monkeypatch):
 def test_fg_gate_patches_uuid_cross_restart_and_invalidation(tmp_path, monkeypatch):
     vid = tmp_path / "clip_patch.mp4"
     vid.write_bytes(b"video-bytes-patch")
-    monkeypatch.setattr(folder_paths, "get_temp_directory", lambda: str(tmp_path / "cache"))
+    monkeypatch.setattr(folder_paths, "get_user_directory", lambda: str(tmp_path / "cache"))
 
     called = {"yolo": 0, "sam3": 0}
     model = _make_fake_sam3(called)
@@ -388,7 +388,7 @@ def test_fg_gate_output_native_res_and_meta_hw_skips_probe(tmp_path, monkeypatch
 
     vid = tmp_path / "clip_meta.mp4"
     vid.write_bytes(b"video-meta-bytes")
-    monkeypatch.setattr(folder_paths, "get_temp_directory", lambda: str(tmp_path / "cache"))
+    monkeypatch.setattr(folder_paths, "get_user_directory", lambda: str(tmp_path / "cache"))
     called = {"yolo": 0, "sam3": 0, "probe": 0}
     model = _make_fake_sam3(called)
 

@@ -170,7 +170,7 @@ def test_rfdetr_cache_hit_and_param_invalidation(tmp_path, monkeypatch):
 
     vid = tmp_path / "clip.mp4"
     vid.write_bytes(b"video-bytes")
-    monkeypatch.setattr(folder_paths, "get_temp_directory", lambda: str(tmp_path / "cache"))
+    monkeypatch.setattr(folder_paths, "get_user_directory", lambda: str(tmp_path / "cache"))
 
     m_hat = np.zeros((384, 384), dtype=bool)
     m_hat[100:200, 100:200] = True

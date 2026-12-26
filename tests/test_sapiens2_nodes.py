@@ -215,7 +215,7 @@ def test_sapiens2_cache_hit_skips_model_load_and_handles_res_and_native_toggle(t
 
     vid = tmp_path / "clip.mp4"
     vid.write_bytes(b"video-bytes")
-    monkeypatch.setattr(folder_paths, "get_temp_directory", lambda: str(tmp_path / "cache"))
+    monkeypatch.setattr(folder_paths, "get_user_directory", lambda: str(tmp_path / "cache"))
 
     cfg = {
         "embed_dims": 64,
@@ -289,7 +289,7 @@ def test_sapiens2_cache_image_only_fallback(tmp_path, monkeypatch):
     import folder_paths
     import sapiens2_nodes
 
-    monkeypatch.setattr(folder_paths, "get_temp_directory", lambda: str(tmp_path / "cache"))
+    monkeypatch.setattr(folder_paths, "get_user_directory", lambda: str(tmp_path / "cache"))
     cfg = {
         "embed_dims": 64,
         "num_layers": 2,

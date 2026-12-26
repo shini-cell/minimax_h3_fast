@@ -204,7 +204,7 @@ def test_segformer_cache_hit_and_dual_mask_invalidation(tmp_path, monkeypatch):
 
     vid = tmp_path / "clip.mp4"
     vid.write_bytes(b"video-bytes")
-    monkeypatch.setattr(folder_paths, "get_temp_directory", lambda: str(tmp_path / "cache"))
+    monkeypatch.setattr(folder_paths, "get_user_directory", lambda: str(tmp_path / "cache"))
 
     calls = {"load": 0}
 
@@ -301,7 +301,7 @@ def test_segformer_cache_protect_only_selection(tmp_path, monkeypatch):
 
     vid = tmp_path / "clip.mp4"
     vid.write_bytes(b"video-bytes-2")
-    monkeypatch.setattr(folder_paths, "get_temp_directory", lambda: str(tmp_path / "cache"))
+    monkeypatch.setattr(folder_paths, "get_user_directory", lambda: str(tmp_path / "cache"))
 
     calls = {"load": 0}
 
@@ -346,7 +346,7 @@ def test_segformer_include_wins_over_protect_and_cache_key(tmp_path, monkeypatch
 
     vid = tmp_path / "clip.mp4"
     vid.write_bytes(b"video-bytes-overlap")
-    monkeypatch.setattr(folder_paths, "get_temp_directory", lambda: str(tmp_path / "cache"))
+    monkeypatch.setattr(folder_paths, "get_user_directory", lambda: str(tmp_path / "cache"))
 
     calls = {"load": 0}
 

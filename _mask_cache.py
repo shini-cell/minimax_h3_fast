@@ -25,7 +25,7 @@ def get_cache_root(base_dir: str | None = None) -> str:
         return base_dir
     import folder_paths
 
-    return os.path.join(folder_paths.get_temp_directory(), "minimax_mask_cache")
+    return os.path.join(folder_paths.get_user_directory(), "minimax_mask_cache")
 
 
 def get_cache_dir(node_name: str, base_dir: str | None = None) -> str:

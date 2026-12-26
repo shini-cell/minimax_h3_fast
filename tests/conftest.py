@@ -340,6 +340,7 @@ def _install_comfy_stubs() -> None:
         fp.get_input_directory = lambda: tempfile.gettempdir()
         fp.get_output_directory = lambda: tempfile.gettempdir()
         fp.get_temp_directory = lambda: tempfile.gettempdir()
+        fp.get_user_directory = lambda: tempfile.gettempdir()
         fp.models_dir = os.path.join(tempfile.gettempdir(), "models")
         fp.get_annotated_filepath = lambda name: os.path.join(tempfile.gettempdir(), name)
         fp.exists_annotated_filepath = lambda name: os.path.exists(os.path.join(tempfile.gettempdir(), name))

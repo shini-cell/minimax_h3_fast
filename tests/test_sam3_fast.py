@@ -237,7 +237,7 @@ def test_sam3_fast_active_frames_tail_pad_and_no_stack(tmp_path, monkeypatch):
     import folder_paths
 
     plugin = _load_plugin()
-    monkeypatch.setattr(folder_paths, "get_temp_directory", lambda: str(tmp_path / "cache"))
+    monkeypatch.setattr(folder_paths, "get_user_directory", lambda: str(tmp_path / "cache"))
     called_frames: list[int] = []
     model = _build_mock_sam3(called_frames)
 
@@ -292,7 +292,7 @@ def test_sam3_fast_schema_and_edge_cases(tmp_path, monkeypatch):
     import folder_paths
 
     plugin = _load_plugin()
-    monkeypatch.setattr(folder_paths, "get_temp_directory", lambda: str(tmp_path / "cache"))
+    monkeypatch.setattr(folder_paths, "get_user_directory", lambda: str(tmp_path / "cache"))
     schema = plugin.SAM3_DetectFast.define_schema()
     active_inp = next(inp for inp in schema.inputs if inp.id == "active_frames")
     assert active_inp.default == 0
@@ -461,7 +461,7 @@ def test_sam3_fast_disk_cache(tmp_path, monkeypatch):
 
     plugin = _load_plugin()
     plugin._SAM3_MASK_CACHE = None
-    monkeypatch.setattr(folder_paths, "get_temp_directory", lambda: str(tmp_path / "cache"))
+    monkeypatch.setattr(folder_paths, "get_user_directory", lambda: str(tmp_path / "cache"))
 
     schema = plugin.SAM3_DetectFast.define_schema()
     dc_inp = next(inp for inp in schema.inputs if inp.id == "disk_cache")
@@ -608,7 +608,7 @@ def test_sam3_fast_custom_freqs_uses_exec_device(tmp_path, monkeypatch):
     import folder_paths
 
     plugin = _load_plugin()
-    monkeypatch.setattr(folder_paths, "get_temp_directory", lambda: str(tmp_path / "cache"))
+    monkeypatch.setattr(folder_paths, "get_user_directory", lambda: str(tmp_path / "cache"))
     called_frames: list[int] = []
     model = _build_mock_sam3(called_frames)
     trunk = model.model.diffusion_model.detector.backbone["vision_backbone"].trunk

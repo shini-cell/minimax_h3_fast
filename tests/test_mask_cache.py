@@ -466,3 +466,14 @@ def test_load_packed_masks_uses_memoryview_slice(tmp_path, monkeypatch):
     got, _ = load_packed_masks(p)
     assert memoryview in seen_types
     assert torch.equal(got["mask"], m)
+
+
+def test_get_cache_root_uses_user_dir_not_temp(monkeypatch, tmp_path):
+    import folder_paths
+    from _mask_cache import get_cache_root
+
+    user_dir = tmp_path / "user"
+    temp_dir = tmp_path / "temp"
+    monkeypatch.setattr(folder_paths, "get_user_directory", lambda: str(user_dir))
+    monkeypatch.setattr(folder_paths, "get_temp_directory", lambda: str(temp_dir))
+    assert get_cache_root() == str(user_dir / "minimax_mask_cache")
