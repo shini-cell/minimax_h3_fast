@@ -151,8 +151,12 @@ def _list_rfdetr_models() -> list[str]:
     return found
 
 
+def _get_predictor_native(predictor: Any) -> Any:
+    return getattr(predictor, "_native_model", predictor)
+
+
 def _get_predictor_model(predictor: Any) -> Any:
-    native = getattr(predictor, "_native_model", None)
+    native = _get_predictor_native(predictor)
     wrapper = getattr(native, "model", None) if native is not None else None
     return getattr(wrapper, "inference_model", None)
 
@@ -162,10 +166,85 @@ def _set_predictor_device(predictor: Any, device: torch.device | str) -> None:
     inf_model = _get_predictor_model(predictor)
     if inf_model is not None:
         inf_model.to(device=dev)
-    native = getattr(predictor, "_native_model", None)
+    native = _get_predictor_native(predictor)
     wrapper = getattr(native, "model", None) if native is not None else None
     if wrapper is not None and hasattr(wrapper, "device"):
         wrapper.device = dev
+
+
+def _get_direct_rfdetr_spec(
+    predictor: Any,
+) -> tuple[Any, int, list[float], list[float], int, torch.dtype] | None:
+    """Return (inf_model, resolution, means, stds, num_select, dtype) if direct GPU forward is supported."""
+    native = _get_predictor_native(predictor)
+    wrapper = getattr(native, "model", None) if native is not None else None
+    inf_model = getattr(wrapper, "inference_model", None) if wrapper is not None else None
+    if inf_model is None or not callable(inf_model):
+        return None
+    if getattr(getattr(wrapper, "args", None), "use_grouppose_keypoints", False):
+        return None
+    res = getattr(wrapper, "resolution", None)
+    means = getattr(native, "means", None)
+    stds = getattr(native, "stds", None)
+    num_select = getattr(getattr(wrapper, "postprocess", None), "num_select", None)
+    if (
+        not isinstance(res, int)
+        or res <= 0
+        or not means
+        or not stds
+        or len(means) != 3
+        or len(stds) != 3
+        or not isinstance(num_select, int)
+        or num_select <= 0
+    ):
+        return None
+    opt_dtype = getattr(native, "_optimized_dtype", None)
+    if opt_dtype is None:
+        try:
+            opt_dtype = next(inf_model.parameters()).dtype
+        except (AttributeError, StopIteration):
+            opt_dtype = torch.float32
+    return inf_model, res, [float(v) for v in means], [float(v) for v in stds], num_select, opt_dtype
+
+
+def _parse_rfdetr_outputs(raw_out: Any) -> tuple[torch.Tensor, torch.Tensor] | None:
+    """Extract (pred_logits, pred_masks) from exported tuple or dict model outputs."""
+    if isinstance(raw_out, dict):
+        logits = raw_out.get("pred_logits")
+        masks = raw_out.get("pred_masks")
+    elif isinstance(raw_out, tuple) and len(raw_out) == 3:
+        logits, masks = raw_out[1], raw_out[2]
+    else:
+        return None
+    if (
+        torch.is_tensor(logits)
+        and torch.is_tensor(masks)
+        and logits.ndim == 3
+        and masks.ndim == 4
+    ):
+        return logits, masks
+    return None
+
+
+def _union_selected_masks_gpu(
+    masks_b: torch.Tensor,
+    q_indices: torch.Tensor,
+    out_h: int,
+    out_w: int,
+) -> torch.Tensor | None:
+    if q_indices.numel() == 0:
+        return None
+    sel_m = masks_b[q_indices].float()
+    acc = torch.zeros((out_h, out_w), dtype=torch.bool, device=masks_b.device)
+    for ms in range(0, sel_m.shape[0], 32):
+        up = F.interpolate(
+            sel_m[ms : ms + 32].unsqueeze(1),
+            size=(out_h, out_w),
+            mode="bilinear",
+            align_corners=False,
+        ).squeeze(1)
+        acc |= (up > 0.0).any(dim=0)
+    return acc
 
 
 def _load_rfdetr_predictor(
@@ -194,7 +273,30 @@ def _load_rfdetr_predictor(
         ) from exc
 
     model = RFDETR.from_checkpoint(path, device="cpu")
-    predictor = model.inference(compile=False, batch_size=int(batch_size), dtype=run_dtype)
+    native_wrapper = getattr(model, "model", None)
+    inner_model = getattr(native_wrapper, "model", None) if native_wrapper is not None else None
+    if (
+        inner_model is not None
+        and callable(getattr(inner_model, "export", None))
+        and hasattr(native_wrapper, "resolution")
+    ):
+        # We own this freshly loaded instance, so export in-place instead of deepcopying inside model.inference().
+        inner_model.eval()
+        inner_model.export()
+        inner_model.to(dtype=run_dtype)
+        native_wrapper.inference_model = inner_model
+        if hasattr(native_wrapper, "device"):
+            native_wrapper.device = torch.device("cpu")
+        model._is_optimized_for_inference = True
+        model._has_warned_about_not_being_optimized_for_inference = False
+        model._optimized_has_been_compiled = False
+        model._optimized_batch_size = None
+        model._optimized_resolution = native_wrapper.resolution
+        model._optimized_dtype = run_dtype
+        model._optimized_inplace = True
+        predictor = model
+    else:
+        predictor = model.inference(compile=False, batch_size=int(batch_size), dtype=run_dtype)
     _PREDICTOR_CACHE = (key, predictor)
     return predictor
 
@@ -232,11 +334,70 @@ def run_rfdetr_accessory_masks(
     pbar = comfy.utils.ProgressBar(eff_b)
     comfy.model_management.free_memory(int(1.5 * 1024**3), run_device)
     _set_predictor_device(predictor, run_device)
+    direct = _get_direct_rfdetr_spec(predictor)
+    mean_t = std_t = None
+    always_lut: torch.Tensor | None = None
+    thresh_f = float(threshold)
     try:
         with torch.inference_mode():
             for start in range(0, eff_b, bs):
                 comfy.model_management.throw_exception_if_processing_interrupted()
                 end = min(start + bs, eff_b)
+                cb = end - start
+
+                if direct is not None:
+                    inf_model, model_res, means, stds, num_select, opt_dtype = direct
+                    if mean_t is None or std_t is None:
+                        mean_t = torch.tensor(means, dtype=torch.float32, device=run_device).view(1, 3, 1, 1)
+                        std_t = torch.tensor(stds, dtype=torch.float32, device=run_device).view(1, 3, 1, 1)
+                    chunk = (
+                        image[start:end, :, :, :3]
+                        .to(device=run_device, dtype=torch.float32)
+                        .clamp_(0.0, 1.0)
+                        .movedim(-1, 1)
+                    )
+                    if (int(chunk.shape[2]), int(chunk.shape[3])) != (model_res, model_res):
+                        chunk = F.interpolate(
+                            chunk, size=(model_res, model_res), mode="bilinear", align_corners=False, antialias=False
+                        )
+                    inp = ((chunk - mean_t) / std_t).to(dtype=opt_dtype)
+                    parsed = _parse_rfdetr_outputs(inf_model(inp))
+                    if parsed is not None:
+                        pred_logits, pred_masks = parsed
+                        num_cls = int(pred_logits.shape[2])
+                        if always_lut is None or int(always_lut.shape[0]) != num_cls:
+                            always_lut = torch.zeros(num_cls, dtype=torch.bool, device=run_device)
+                            for cid in always_ids:
+                                if 0 <= cid < num_cls:
+                                    always_lut[cid] = True
+                        flat = pred_logits.float().sigmoid().view(cb, -1)
+                        k = min(num_select, int(flat.shape[1]))
+                        topk_idx = torch.argsort(flat, dim=1, descending=True, stable=True)[:, :k]
+                        scores = flat.gather(1, topk_idx)
+                        q_idx = topk_idx // num_cls
+                        labels = topk_idx % num_cls
+                        batch_always = torch.zeros((cb, out_h, out_w), dtype=torch.bool, device=run_device)
+                        has_any_always = False
+                        for bi in range(cb):
+                            keep_base = scores[bi] > thresh_f
+                            if always_ids:
+                                a_sel = q_idx[bi][keep_base & always_lut[labels[bi]]]
+                                am = _union_selected_masks_gpu(pred_masks[bi], a_sel, out_h, out_w)
+                                if am is not None:
+                                    batch_always[bi] = am
+                                    has_any_always = True
+                            if glove_enabled:
+                                g_sel = q_idx[bi][keep_base & (labels[bi] == _GLOVE_CLASS_ID)]
+                                gm_t = _union_selected_masks_gpu(pred_masks[bi], g_sel, out_h, out_w)
+                                if gm_t is not None:
+                                    glove_raw[start + bi] = gm_t.cpu().numpy()
+                                    glove_flags[start + bi] = True
+                        if has_any_always:
+                            always_np[start:end] = batch_always.cpu().numpy()
+                        pbar.update(cb)
+                        continue
+                    direct = None
+
                 if pre_resize:
                     chunk = image[start:end, :, :, :3].to(device=run_device, dtype=torch.float32).movedim(-1, 1)
                     chunk = F.interpolate(chunk, size=(out_h, out_w), mode="bilinear", align_corners=False)
@@ -256,7 +417,7 @@ def run_rfdetr_accessory_masks(
                         .numpy()
                     )
                 frames = [chunk_u8[k] for k in range(chunk_u8.shape[0])]
-                batch_out = predictor.predict(frames, threshold=float(threshold), include_source_image=False, batch=bs)
+                batch_out = predictor.predict(frames, threshold=thresh_f, include_source_image=False, batch=bs)
                 if not isinstance(batch_out, list):
                     batch_out = [batch_out]
 
@@ -282,7 +443,7 @@ def run_rfdetr_accessory_masks(
                     if gm is not None:
                         glove_raw[fidx] = gm
                         glove_flags[fidx] = True
-                pbar.update(end - start)
+                pbar.update(cb)
     finally:
         if offload_to_cpu:
             _set_predictor_device(predictor, "cpu")

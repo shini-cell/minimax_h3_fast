@@ -338,3 +338,182 @@ def test_rfdetr_passes_batch_and_cache_key_ignores_batch_size(tmp_path, monkeypa
         device=torch.device("cpu"),
     )
     assert spy.batch_args == [12]
+
+
+def test_rfdetr_inplace_export_and_fallback(tmp_path, monkeypatch):
+    import sys
+    from types import ModuleType
+    import folder_paths
+    import rfdetr_nodes
+
+    ckpt_dir = tmp_path / "models" / "rfdetr"
+    ckpt_dir.mkdir(parents=True)
+    (ckpt_dir / "rfdetr_seg.pth").write_bytes(b"ckpt")
+    monkeypatch.setattr(folder_paths, "models_dir", str(tmp_path / "models"))
+    rfdetr_nodes._PREDICTOR_CACHE = None
+
+    events: list[str] = []
+
+    class _InnerModule(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.w = torch.nn.Parameter(torch.zeros(1))
+
+        def export(self):
+            events.append("export")
+
+        def eval(self):
+            events.append("eval")
+            return super().eval()
+
+        def forward(self, x):
+            return x
+
+    class _InplaceRFDETR:
+        means = [0.485, 0.456, 0.406]
+        stds = [0.229, 0.224, 0.225]
+
+        def __init__(self):
+            self.model = SimpleNamespace(
+                model=_InnerModule(),
+                inference_model=None,
+                resolution=432,
+                device=torch.device("cpu"),
+                postprocess=SimpleNamespace(num_select=10),
+                args=SimpleNamespace(use_grouppose_keypoints=False),
+            )
+
+        @classmethod
+        def from_checkpoint(cls, path, **kwargs):
+            events.append("from_checkpoint")
+            return cls()
+
+        def inference(self, **kwargs):
+            raise AssertionError("model.inference() (deepcopy) must not be called when export() exists")
+
+    fake_mod = ModuleType("rfdetr")
+    fake_mod.RFDETR = _InplaceRFDETR
+    monkeypatch.setitem(sys.modules, "rfdetr", fake_mod)
+
+    pred = rfdetr_nodes._load_rfdetr_predictor("rfdetr_seg.pth", run_dtype=torch.float16, run_device="cpu")
+    assert events == ["from_checkpoint", "eval", "export"]
+    assert pred._is_optimized_for_inference is True
+    assert pred._optimized_inplace is True
+    assert pred._optimized_resolution == 432
+    assert pred._optimized_dtype == torch.float16
+    assert pred.model.inference_model is pred.model.model
+    assert next(pred.model.inference_model.parameters()).dtype == torch.float16
+    # Only the original checkpoint exists (no sidecar safetensors created)
+    assert [p.name for p in ckpt_dir.iterdir()] == ["rfdetr_seg.pth"]
+
+
+def test_rfdetr_direct_forward_dynamic_res_parity_and_fallback(tmp_path, monkeypatch):
+    import rfdetr_nodes
+
+    seen_shapes: list[tuple[int, ...]] = []
+    seen_vals: list[tuple[float, float]] = []
+
+    class _FakeInfModel(torch.nn.Module):
+        def __init__(self, mode: str = "tuple"):
+            super().__init__()
+            self.mode = mode
+            self.offset = 0
+            self.p = torch.nn.Parameter(torch.zeros(1))
+
+        def forward(self, x):
+            seen_shapes.append(tuple(x.shape))
+            seen_vals.append((float(x.min()), float(x.max())))
+            b = x.shape[0]
+            logits = torch.full((b, 4, 30), -10.0, dtype=x.dtype, device=x.device)
+            masks = torch.full((b, 4, 8, 8), -5.0, dtype=x.dtype, device=x.device)
+            # q0: hat (14) score sigmoid(2.0) ~= 0.88, top-left quadrant
+            logits[:, 0, 14] = 2.0
+            masks[:, 0, 0:4, 0:4] = 5.0
+            # q1: glove (17) only on f0 (1-frame blip dropped) and f2..f4 (real run kept)
+            for bi in range(b):
+                fidx = self.offset + bi
+                if fidx in (0, 2, 3, 4):
+                    logits[bi, 1, 17] = 2.0
+            self.offset += b
+            masks[:, 1, 4:8, 4:8] = 5.0
+            # q2: hat (14) right at threshold 0.5 -> logit 0.0 -> strict '>' drops it
+            logits[:, 2, 14] = 0.0
+            masks[:, 2, 0:4, 4:8] = 5.0
+            # q3: low-score disabled/ignored class 24
+            logits[:, 3, 24] = 5.0
+            masks[:, 3, :, :] = 5.0
+            if self.mode == "tuple":
+                return (torch.zeros((b, 4, 4)), logits, masks)
+            if self.mode == "dict":
+                return {"pred_logits": logits, "pred_masks": masks}
+            return (torch.zeros((b, 4, 4)), logits)  # unsupported 2-tuple -> fallback
+
+    class _FakeDirectPredictor:
+        means = [0.5, 0.5, 0.5]
+        stds = [0.5, 0.5, 0.5]
+
+        def __init__(self, mode: str = "tuple", res: int = 432, num_select: int = 3, keypoints: bool = False):
+            self.model = SimpleNamespace(
+                inference_model=_FakeInfModel(mode),
+                resolution=res,
+                device=torch.device("cpu"),
+                postprocess=SimpleNamespace(num_select=num_select),
+                args=SimpleNamespace(use_grouppose_keypoints=keypoints),
+            )
+            self._optimized_dtype = torch.float32
+            self.predict_calls = 0
+
+        def predict(self, frames, threshold=0.30, include_source_image=False, batch=None):
+            self.predict_calls += 1
+            m = np.zeros((16, 16), dtype=bool)
+            m[0:2, 0:2] = True
+            return [SimpleNamespace(detections=_FakeDet(np.array([14], dtype=np.int32), m[None])) for _ in frames]
+
+    images = torch.full((6, 16, 16, 3), 0.75, dtype=torch.float32)  # normalized = (0.75 - 0.5) / 0.5 = 0.5
+    for mode in ("tuple", "dict"):
+        seen_shapes.clear()
+        seen_vals.clear()
+        p = _FakeDirectPredictor(mode=mode, res=432, num_select=3)
+        out = run_rfdetr_accessory_masks(
+            p,
+            images,
+            always_ids={14},
+            glove_enabled=True,
+            threshold=0.5,
+            batch_size=3,
+            glove_min_consec_frames=3,
+            active_frames=5,
+            device=torch.device("cpu"),
+            output_native_res=False,
+        )
+        assert p.predict_calls == 0
+        assert seen_shapes == [(3, 3, 432, 432), (2, 3, 432, 432)]
+        assert abs(seen_vals[0][0] - 0.5) < 1e-5 and abs(seen_vals[0][1] - 0.5) < 1e-5
+        assert out.shape == (6, 16, 16)
+        assert out[0, 2, 2].item() == 1.0   # hat kept
+        assert out[0, 2, 12].item() == 0.0  # score == threshold dropped (strict >)
+        assert out[0, 12, 12].item() == 0.0 # 1-frame glove blip dropped
+        for fi in (2, 3, 4, 5):
+            assert out[fi, 12, 12].item() == 1.0  # 3-frame glove kept + f5 tail copied
+
+    # Unsupported model output falls back cleanly to predictor.predict()
+    p_bad = _FakeDirectPredictor(mode="bad2")
+    out_fb = run_rfdetr_accessory_masks(
+        p_bad, images[:2], always_ids={14}, glove_enabled=False, device=torch.device("cpu")
+    )
+    assert p_bad.predict_calls == 1
+    assert out_fb[0, 1, 1].item() == 1.0
+
+    # Keypoint model skips direct path immediately
+    p_kp = _FakeDirectPredictor(mode="tuple", keypoints=True)
+    out_kp = run_rfdetr_accessory_masks(
+        p_kp, images[:2], always_ids={14}, glove_enabled=False, device=torch.device("cpu")
+    )
+    assert p_kp.predict_calls == 1
+    assert out_kp[0, 1, 1].item() == 1.0
+
+    # keep_model_cached=False evicts _PREDICTOR_CACHE
+    monkeypatch.setattr(rfdetr_nodes, "_load_rfdetr_predictor", lambda *a, **kw: p_bad)
+    rfdetr_nodes._PREDICTOR_CACHE = (("k", torch.float32, "cpu"), p_bad)
+    RFDetrAccessoryFast.execute(image=images[:2], keep_model_cached=False, disk_cache=False)
+    assert rfdetr_nodes._PREDICTOR_CACHE is None
