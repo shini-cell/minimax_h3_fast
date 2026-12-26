@@ -14,6 +14,7 @@ const VIDEO_STATUS_NODES = new Set([
 ]);
 
 const STATUS_WIDGET_NAME = "minimax_status_bar";
+const STATUS_BAR_HEIGHT = 18;
 
 const TONE_STYLES = {
     ok: {
@@ -69,7 +70,8 @@ function placeBeforePreview(node) {
 function updateVideoStatusBar(node, entry) {
     if (!entry?.text) return;
     let w = node.widgets?.find((x) => x?.name === STATUS_WIDGET_NAME);
-    if (!w) {
+    const isNew = !w;
+    if (isNew) {
         w = node.addCustomWidget({
             name: STATUS_WIDGET_NAME,
             type: "minimax.status_bar",
@@ -78,7 +80,7 @@ function updateVideoStatusBar(node, entry) {
             serialize: false,
             _entry: entry,
             computeSize(width) {
-                return [width, 18];
+                return [width, STATUS_BAR_HEIGHT];
             },
             draw(ctx, _node, widgetWidth, y, H) {
                 const LG = globalThis.LiteGraph;
@@ -125,6 +127,18 @@ function updateVideoStatusBar(node, entry) {
     }
 
     placeBeforePreview(node);
+    if (isNew) {
+        if (node.properties?.hidePreview) {
+            if (typeof node._minimaxExpandedHeight === "number") {
+                node._minimaxExpandedHeight += STATUS_BAR_HEIGHT;
+            }
+        } else if (Array.isArray(node.size)) {
+            const computed = node.computeSize?.();
+            const targetW = Math.max(node.size[0] ?? 0, computed?.[0] ?? 0);
+            const targetH = Math.max(computed?.[1] ?? 0, (node.size[1] ?? 0) + STATUS_BAR_HEIGHT);
+            node.setSize?.([targetW, targetH]);
+        }
+    }
     node.arrange?.();
     node.setDirtyCanvas?.(true, true);
 }
@@ -155,9 +169,30 @@ function canDrawInsideBottomRight(node, ctx, nw, nh, pillW, pillH) {
     const pillTop = nh - pillH - 4;
     if (maxWidgetBottom > pillTop - 2) return false;
 
-    const lastInp = node.inputs?.[node.inputs.length - 1];
-    const labelW = lastInp ? ctx.measureText(lastInp.label || lastInp.name || "").width + 32 : 0;
-    return nw - pillW - 16 > labelW;
+    const pillLeft = nw - pillW - 8;
+    let maxInputW = 0;
+    for (const inp of node.inputs || []) {
+        if (!inp || inp.hidden) continue;
+        const label = inp.label || inp.name || "";
+        if (label) {
+            maxInputW = Math.max(maxInputW, ctx.measureText(label).width + 32);
+        }
+    }
+    if (maxInputW > pillLeft - 8) return false;
+
+    const slotH = globalThis.LiteGraph?.NODE_SLOT_HEIGHT ?? 20;
+    const outputs = node.outputs || [];
+    for (let i = 0; i < outputs.length; i++) {
+        const out = outputs[i];
+        if (!out || out.hidden) continue;
+        const cy = Array.isArray(out.pos) ? out.pos[1] : (i + 0.5) * slotH;
+        const rowTop = cy - slotH * 0.5;
+        const rowBottom = cy + slotH * 0.5;
+        if (rowBottom >= pillTop && rowTop <= nh) {
+            return false;
+        }
+    }
+    return true;
 }
 
 app.registerExtension({

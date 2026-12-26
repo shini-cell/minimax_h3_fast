@@ -24,6 +24,7 @@ const PREVIEW_NODES = new Set([
 ]);
 
 const TOGGLE_WIDGET_NAME = "minimax_advanced_toggle";
+const STATUS_BAR_WIDGET_NAME = "minimax_status_bar";
 
 function collectAdvancedNames(nodeData) {
     const names = new Set();
@@ -50,6 +51,10 @@ function isPreviewWidget(w) {
     );
 }
 
+function isPreviewAnchorWidget(w) {
+    return Boolean(w && (w.name === STATUS_BAR_WIDGET_NAME || isPreviewWidget(w)));
+}
+
 function isWidgetLinked(node, w) {
     return Boolean(
         node.inputs?.some(
@@ -68,8 +73,16 @@ function syncNodeSize(node) {
     if (computed) {
         const w = Math.max(node.size?.[0] ?? 0, computed[0]);
         if (PREVIEW_NODES.has(node.comfyClass || node.type)) {
-            if (node.showAdvanced && computed[1] > (node.size?.[1] ?? 0)) {
-                node.setSize([w, computed[1]]);
+            const curH = node.size?.[1] ?? 0;
+            if (node.showAdvanced) {
+                if (computed[1] > curH) {
+                    node._minimaxAdvAddedHeight = (node._minimaxAdvAddedHeight ?? 0) + (computed[1] - curH);
+                    node.setSize([w, computed[1]]);
+                }
+            } else if (node._minimaxAdvAddedHeight > 0) {
+                const targetH = Math.max(computed[1], curH - node._minimaxAdvAddedHeight);
+                delete node._minimaxAdvAddedHeight;
+                node.setSize([w, targetH]);
             }
         } else {
             node.setSize([w, computed[1]]);
@@ -146,16 +159,16 @@ function applyAdvancedCanvas(node, advancedNames) {
         toggle.label = `Show Advanced (${count})`;
     }
 
-    // Place toggle right before the first advanced widget (or before preview if earlier) so advanced rows expand downward.
+    // Place toggle right before the first advanced widget (or before status bar / preview if earlier) so advanced rows expand downward.
     const curIdx = node.widgets.indexOf(toggle);
     const firstAdvIdx = node.widgets.findIndex((w) => isAdvancedWidget(w, advancedNames));
-    const previewIdx = node.widgets.findIndex((w) => isPreviewWidget(w));
+    const previewIdx = node.widgets.findIndex((w) => isPreviewAnchorWidget(w));
     let targetIdx = firstAdvIdx === -1 ? node.widgets.length : firstAdvIdx;
     if (previewIdx !== -1 && previewIdx < targetIdx) targetIdx = previewIdx;
     if (curIdx !== -1 && curIdx !== targetIdx && curIdx !== targetIdx - 1) {
         node.widgets.splice(curIdx, 1);
         const newAdvIdx = node.widgets.findIndex((w) => isAdvancedWidget(w, advancedNames));
-        const newPrevIdx = node.widgets.findIndex((w) => isPreviewWidget(w));
+        const newPrevIdx = node.widgets.findIndex((w) => isPreviewAnchorWidget(w));
         let insIdx = newAdvIdx === -1 ? node.widgets.length : newAdvIdx;
         if (newPrevIdx !== -1 && newPrevIdx < insIdx) insIdx = newPrevIdx;
         node.widgets.splice(insIdx, 0, toggle);

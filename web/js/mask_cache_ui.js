@@ -76,6 +76,22 @@ function notify(summary, detail, severity = "info") {
     console.info(`[minimax_h3_fast] ${summary}: ${detail}`);
 }
 
+function collectGraphNodes(rootGraph, out = [], visited = new Set()) {
+    if (!rootGraph || visited.has(rootGraph)) return out;
+    visited.add(rootGraph);
+    for (const n of rootGraph._nodes || []) {
+        out.push(n);
+        if (n?.subgraph) collectGraphNodes(n.subgraph, out, visited);
+    }
+    const subs = rootGraph.subgraphs;
+    if (subs && typeof subs.values === "function") {
+        for (const sg of subs.values()) {
+            collectGraphNodes(sg, out, visited);
+        }
+    }
+    return out;
+}
+
 async function clearMaskCache(node, scopeNodeName) {
     try {
         const res = await api.fetchApi("/minimax_h3_fast/mask_cache/clear", {
@@ -89,19 +105,11 @@ async function clearMaskCache(node, scopeNodeName) {
             return;
         }
         const clearedState = { status: "cleared", elapsed_ms: 0, bytes: 0 };
-        if (scopeNodeName) {
-            for (const n of app.graph?._nodes || []) {
-                if ((n.comfyClass || n.type) === scopeNodeName) {
-                    n._minimaxCacheStatus = clearedState;
-                    n.setDirtyCanvas?.(true, true);
-                }
-            }
-        } else {
-            for (const n of app.graph?._nodes || []) {
-                if (CACHED_MASK_NODES.has(n.comfyClass || n.type)) {
-                    n._minimaxCacheStatus = clearedState;
-                    n.setDirtyCanvas?.(true, true);
-                }
+        for (const n of collectGraphNodes(app.graph)) {
+            const cls = n.comfyClass || n.type;
+            if (scopeNodeName ? cls === scopeNodeName : CACHED_MASK_NODES.has(cls)) {
+                n._minimaxCacheStatus = clearedState;
+                n.setDirtyCanvas?.(true, true);
             }
         }
         const label = scopeNodeName || "all mask nodes";
@@ -160,9 +168,30 @@ function canDrawInsideBottomRight(node, ctx, nw, nh, pillW, pillH) {
     const pillTop = nh - pillH - 4;
     if (maxWidgetBottom > pillTop - 2) return false;
 
-    const lastInp = node.inputs?.[node.inputs.length - 1];
-    const labelW = lastInp ? ctx.measureText(lastInp.label || lastInp.name || "").width + 32 : 0;
-    return nw - pillW - 16 > labelW;
+    const pillLeft = nw - pillW - 8;
+    let maxInputW = 0;
+    for (const inp of node.inputs || []) {
+        if (!inp || inp.hidden) continue;
+        const label = inp.label || inp.name || "";
+        if (label) {
+            maxInputW = Math.max(maxInputW, ctx.measureText(label).width + 32);
+        }
+    }
+    if (maxInputW > pillLeft - 8) return false;
+
+    const slotH = globalThis.LiteGraph?.NODE_SLOT_HEIGHT ?? 20;
+    const outputs = node.outputs || [];
+    for (let i = 0; i < outputs.length; i++) {
+        const out = outputs[i];
+        if (!out || out.hidden) continue;
+        const cy = Array.isArray(out.pos) ? out.pos[1] : (i + 0.5) * slotH;
+        const rowTop = cy - slotH * 0.5;
+        const rowBottom = cy + slotH * 0.5;
+        if (rowBottom >= pillTop && rowTop <= nh) {
+            return false;
+        }
+    }
+    return true;
 }
 
 app.registerExtension({

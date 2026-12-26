@@ -13,9 +13,22 @@ const MIN_PREVIEW_HEIGHT = 60;
 const DEFAULT_VIDEO_VOLUME = 0.15;
 const RESET_ZERO_WIDGETS = new Set(["frame_load_cap", "skip_first_frames"]);
 
+const savedWidgetSizing = new WeakMap();
+const previewObservers = new WeakMap();
+const nodeObservedElements = new WeakMap();
+const hookedRemoveWidgets = new WeakSet();
+const hookedRemovedNodes = new WeakSet();
+
+function parseStrictInt(val) {
+    if (val == null) return null;
+    if (typeof val === "string" && val.trim() === "") return null;
+    const n = Math.round(Number(val));
+    return Number.isFinite(n) ? n : null;
+}
+
 function clampIntWidget(widget, val) {
-    let n = Math.round(Number(val));
-    if (!Number.isFinite(n)) n = 0;
+    let n = parseStrictInt(val);
+    if (n === null) n = 0;
     const min = widget.options?.min;
     const max = widget.options?.max;
     if (min != null && n < min) n = min;
@@ -23,169 +36,190 @@ function clampIntWidget(widget, val) {
     return n;
 }
 
-function buildResetToZeroWidget(node, orig) {
-    const origCallback = typeof orig.callback === "function" ? orig.callback : null;
-    const w = {
-        name: orig.name,
-        label: orig.label,
-        type: "minimax.int_reset",
-        value: clampIntWidget(orig, orig.value ?? orig.options?.default ?? 0),
-        options: Object.assign({}, orig.options || {}),
-        config: orig.config,
-        y: orig.y,
-        last_y: orig.last_y,
-        _minimaxResetAttached: true,
-        _minimaxDownZone: 0,
-        _minimaxDragged: false,
-        computeSize(width) {
-            return [width, 20];
-        },
-        callback(v, canvas, targetNode, pos, event) {
-            const clamped = clampIntWidget(this, v);
-            this.value = clamped;
-            if (origCallback) {
-                return origCallback.call(this, clamped, canvas, targetNode, pos, event);
-            }
-        },
-        draw(ctx, _node, widget_width, y, H) {
-            const LG = globalThis.LiteGraph;
-            const showText =
-                LG?.vueNodesMode ||
-                (app.canvas?.ds?.scale ?? 1) >= (app.canvas?.low_quality_zoom_threshold ?? 0.5);
-            const margin = 15;
+function isWidgetConvertedOrHidden(node, w) {
+    return Boolean(
+        !w ||
+        w.type === "converted-widget" ||
+        w.visibility?.suppression?.byConnection ||
+        w.hidden ||
+        node?.inputs?.some(
+            (inp) => inp?.link != null && (inp.widget?.name === w.name || inp.name === w.name)
+        )
+    );
+}
+
+function decorateResetToZeroWidget(node, w) {
+    if (w._minimaxResetAttached) return;
+    if (globalThis.LiteGraph?.vueNodesMode || isWidgetConvertedOrHidden(node, w)) return;
+
+    const origCallback = typeof w.callback === "function" ? w.callback : null;
+    const origDraw = typeof w.draw === "function" ? w.draw : null;
+    const origMouse = typeof w.mouse === "function" ? w.mouse : null;
+
+    w._minimaxResetAttached = true;
+    w._minimaxDownZone = 0;
+    w._minimaxDragged = false;
+
+    w.callback = function (v, canvas, targetNode, pos, event) {
+        const parsed = parseStrictInt(v);
+        const clamped = parsed === null ? clampIntWidget(this, this.value ?? 0) : clampIntWidget(this, parsed);
+        this.value = clamped;
+        if (origCallback) {
+            return origCallback.call(this, clamped, canvas, targetNode, pos, event);
+        }
+    };
+
+    w.draw = function (ctx, targetNode, widget_width, y, H) {
+        const LG = globalThis.LiteGraph;
+        const n = targetNode || node;
+        if (LG?.vueNodesMode || isWidgetConvertedOrHidden(n, this)) {
+            return origDraw ? origDraw.call(this, ctx, n, widget_width, y, H) : undefined;
+        }
+        const showText =
+            (app.canvas?.ds?.scale ?? 1) >= (app.canvas?.low_quality_zoom_threshold ?? 0.5);
+        const margin = 15;
+        ctx.save();
+        ctx.strokeStyle = LG?.WIDGET_OUTLINE_COLOR || "#666";
+        ctx.fillStyle = LG?.WIDGET_BGCOLOR || "#222";
+        ctx.beginPath();
+        if (showText && ctx.roundRect) {
+            ctx.roundRect(margin, y, widget_width - margin * 2, H, [H * 0.5]);
+        } else {
+            ctx.rect(margin, y, widget_width - margin * 2, H);
+        }
+        ctx.fill();
+
+        if (showText) {
+            if (!this.disabled) ctx.stroke();
+
+            // Circular reset-to-0 icon just left of the right stepper arrow
+            const active = Number(this.value) !== 0 && !this.disabled;
+            const rcx = widget_width - margin - 26;
+            const rcy = y + H * 0.5;
             ctx.save();
-            ctx.strokeStyle = LG?.WIDGET_OUTLINE_COLOR || "#666";
-            ctx.fillStyle = LG?.WIDGET_BGCOLOR || "#222";
+            ctx.strokeStyle = active
+                ? (LG?.WIDGET_TEXT_COLOR || "#ddd")
+                : (LG?.WIDGET_OUTLINE_COLOR || "#666");
+            ctx.fillStyle = ctx.strokeStyle;
+            ctx.lineWidth = 1.25;
             ctx.beginPath();
-            if (showText && ctx.roundRect) {
-                ctx.roundRect(margin, y, widget_width - margin * 2, H, [H * 0.5]);
-            } else {
-                ctx.rect(margin, y, widget_width - margin * 2, H);
-            }
+            ctx.arc(rcx, rcy, 4, Math.PI * 1.5, Math.PI);
+            ctx.stroke();
+            ctx.beginPath();
+            ctx.moveTo(rcx, rcy - 1.5);
+            ctx.lineTo(rcx, rcy - 6.5);
+            ctx.lineTo(rcx - 4, rcy - 3.5);
+            ctx.closePath();
             ctx.fill();
+            ctx.restore();
 
-            if (showText) {
-                if (!this.disabled) ctx.stroke();
-
-                // Circular reset-to-0 icon just left of the right stepper arrow
-                const active = Number(this.value) !== 0 && !this.disabled;
-                const rcx = widget_width - margin - 26;
-                const rcy = y + H * 0.5;
-                ctx.save();
-                ctx.strokeStyle = active
-                    ? (LG?.WIDGET_TEXT_COLOR || "#ddd")
-                    : (LG?.WIDGET_OUTLINE_COLOR || "#666");
-                ctx.fillStyle = ctx.strokeStyle;
-                ctx.lineWidth = 1.25;
+            // Left / right stepper triangles
+            if (!this.disabled) {
+                ctx.fillStyle = LG?.WIDGET_TEXT_COLOR || "#ddd";
                 ctx.beginPath();
-                ctx.arc(rcx, rcy, 4, Math.PI * 1.5, Math.PI);
-                ctx.stroke();
-                ctx.beginPath();
-                ctx.moveTo(rcx, rcy - 1.5);
-                ctx.lineTo(rcx, rcy - 6.5);
-                ctx.lineTo(rcx - 4, rcy - 3.5);
+                ctx.moveTo(margin + 16, y + 5);
+                ctx.lineTo(margin + 6, y + H * 0.5);
+                ctx.lineTo(margin + 16, y + H - 5);
                 ctx.closePath();
                 ctx.fill();
-                ctx.restore();
 
-                // Left / right stepper triangles
-                if (!this.disabled) {
-                    ctx.fillStyle = LG?.WIDGET_TEXT_COLOR || "#ddd";
-                    ctx.beginPath();
-                    ctx.moveTo(margin + 16, y + 5);
-                    ctx.lineTo(margin + 6, y + H * 0.5);
-                    ctx.lineTo(margin + 16, y + H - 5);
-                    ctx.closePath();
-                    ctx.fill();
-
-                    ctx.beginPath();
-                    ctx.moveTo(widget_width - margin - 16, y + 5);
-                    ctx.lineTo(widget_width - margin - 6, y + H * 0.5);
-                    ctx.lineTo(widget_width - margin - 16, y + H - 5);
-                    ctx.closePath();
-                    ctx.fill();
-                }
-
-                // Label and value
-                ctx.textAlign = "left";
-                ctx.fillStyle = LG?.WIDGET_SECONDARY_TEXT_COLOR || "#999";
-                ctx.fillText(this.label || this.name, margin * 2 + 5, y + H * 0.7);
-
-                ctx.textAlign = "right";
-                ctx.fillStyle = LG?.WIDGET_TEXT_COLOR || "#ddd";
-                ctx.fillText(String(this.value ?? 0), widget_width - margin * 2 - 20, y + H * 0.7);
-            }
-            ctx.restore();
-        },
-        mouse(event, pos, targetNode) {
-            if (this.disabled) return false;
-            const n = targetNode || node;
-            const widgetWidth = this.width || n.size?.[0] || 200;
-            const margin = 15;
-            const x = pos[0];
-            const step = Math.max(1, Math.round((this.options?.step2 ?? this.options?.step ?? 10) / 10));
-
-            let zone = 0; // -1=dec, 1=inc, 2=reset
-            if (x > margin + 2 && x < margin + 18) {
-                zone = -1;
-            } else if (x > widgetWidth - margin - 18 && x < widgetWidth - margin - 2) {
-                zone = 1;
-            } else if (x > widgetWidth - margin - 34 && x < widgetWidth - margin - 18) {
-                zone = 2;
+                ctx.beginPath();
+                ctx.moveTo(widget_width - margin - 16, y + 5);
+                ctx.lineTo(widget_width - margin - 6, y + H * 0.5);
+                ctx.lineTo(widget_width - margin - 16, y + H - 5);
+                ctx.closePath();
+                ctx.fill();
             }
 
-            const commit = (nextVal) => {
-                const clamped = clampIntWidget(this, nextVal);
-                if (clamped !== this.value) {
-                    this.value = clamped;
-                    this.callback?.(this.value, app.canvas, n, pos, event);
-                    n.setDirtyCanvas?.(true, true);
-                }
-            };
+            // Label and value
+            ctx.textAlign = "left";
+            ctx.fillStyle = LG?.WIDGET_SECONDARY_TEXT_COLOR || "#999";
+            ctx.fillText(this.label || this.name, margin * 2 + 5, y + H * 0.7);
 
-            if (event.type === "pointerdown") {
-                this._minimaxDownZone = zone;
-                this._minimaxDragged = false;
-                if (zone === 2) {
-                    commit(0);
-                    return true;
-                }
-                if (zone === -1 || zone === 1) {
-                    commit(Number(this.value || 0) + zone * step);
-                    return true;
-                }
-            } else if (event.type === "pointermove" && this._minimaxDownZone !== 2 && event.deltaX) {
-                this._minimaxDragged = true;
-                commit(Number(this.value || 0) + Math.sign(event.deltaX) * step);
+            ctx.textAlign = "right";
+            ctx.fillStyle = LG?.WIDGET_TEXT_COLOR || "#ddd";
+            ctx.fillText(String(this.value ?? 0), widget_width - margin * 2 - 20, y + H * 0.7);
+        }
+        ctx.restore();
+    };
+
+    w.mouse = function (event, pos, targetNode) {
+        const LG = globalThis.LiteGraph;
+        const n = targetNode || node;
+        if (LG?.vueNodesMode || isWidgetConvertedOrHidden(n, this)) {
+            return origMouse ? origMouse.call(this, event, pos, n) : false;
+        }
+        if (this.disabled) return false;
+        const widgetWidth = this.width || n.size?.[0] || 200;
+        const margin = 15;
+        const x = pos[0];
+        const step = Math.max(1, Math.round((this.options?.step2 ?? this.options?.step ?? 10) / 10));
+
+        let zone = 0; // -1=dec, 1=inc, 2=reset
+        if (x > margin + 2 && x < margin + 18) {
+            zone = -1;
+        } else if (x > widgetWidth - margin - 18 && x < widgetWidth - margin - 2) {
+            zone = 1;
+        } else if (x > widgetWidth - margin - 34 && x < widgetWidth - margin - 18) {
+            zone = 2;
+        }
+
+        const commit = (nextVal) => {
+            const parsed = parseStrictInt(nextVal);
+            if (parsed === null) return;
+            const clamped = clampIntWidget(this, parsed);
+            if (clamped !== this.value) {
+                n.graph?.beforeChange?.();
+                this.value = clamped;
+                this.callback?.(this.value, app.canvas, n, pos, event);
+                n.graph?.incrementVersion?.();
+                n.graph?.afterChange?.();
+                n.setDirtyCanvas?.(true, true);
+            }
+        };
+
+        if (event.type === "pointerdown") {
+            this._minimaxDownZone = zone;
+            this._minimaxDragged = false;
+            if (zone === 2) {
+                commit(0);
                 return true;
-            } else if (event.type === "pointerup") {
-                const wasButton = this._minimaxDownZone !== 0 || zone !== 0;
-                const dragged = this._minimaxDragged;
-                this._minimaxDownZone = 0;
-                this._minimaxDragged = false;
-                if (!wasButton && !dragged && event.click_time < 200) {
-                    app.canvas?.prompt?.(
-                        "Value",
-                        String(this.value ?? 0),
-                        (v) => commit(v),
-                        event
-                    );
-                }
+            }
+            if (zone === -1 || zone === 1) {
+                commit(Number(this.value || 0) + zone * step);
                 return true;
+            }
+        } else if (event.type === "pointermove" && this._minimaxDownZone !== 2 && event.deltaX) {
+            this._minimaxDragged = true;
+            commit(Number(this.value || 0) + Math.sign(event.deltaX) * step);
+            return true;
+        } else if (event.type === "pointerup") {
+            const wasButton = this._minimaxDownZone !== 0 || zone !== 0;
+            const dragged = this._minimaxDragged;
+            this._minimaxDownZone = 0;
+            this._minimaxDragged = false;
+            if (!wasButton && !dragged && event.click_time < 200) {
+                app.canvas?.prompt?.(
+                    "Value",
+                    String(this.value ?? 0),
+                    (v) => commit(v),
+                    event
+                );
             }
             return true;
-        },
+        }
+        return true;
     };
-    return w;
 }
 
 function attachLoadVideoResetButtons(node) {
     const cls = node?.comfyClass || node?.type;
     if (cls !== "LoadVideoFast" || !Array.isArray(node.widgets)) return;
+    if (globalThis.LiteGraph?.vueNodesMode) return;
     for (let i = 0; i < node.widgets.length; i++) {
         const w = node.widgets[i];
         if (w && RESET_ZERO_WIDGETS.has(w.name) && !w._minimaxResetAttached) {
-            node.widgets[i] = buildResetToZeroWidget(node, w);
+            decorateResetToZeroWidget(node, w);
         }
     }
 }
@@ -199,14 +233,66 @@ function applyDefaultVideoVolume(root) {
     }
 }
 
-function observePreviewVolume(element) {
+function disconnectPreviewObserver(element) {
+    if (!element) return;
+    const obs = previewObservers.get(element);
+    if (obs) {
+        obs.disconnect();
+        previewObservers.delete(element);
+    }
+    if (element.dataset) {
+        delete element.dataset.minimaxVolObserved;
+    }
+}
+
+function observePreviewVolume(element, widget, node) {
     applyDefaultVideoVolume(element);
-    if (!element || element.dataset?.minimaxVolObserved || typeof MutationObserver !== "function") return;
-    element.dataset.minimaxVolObserved = "1";
-    new MutationObserver(() => applyDefaultVideoVolume(element)).observe(element, {
-        childList: true,
-        subtree: true,
-    });
+    if (!element || typeof MutationObserver !== "function") return;
+    if (!previewObservers.has(element)) {
+        if (element.dataset) {
+            element.dataset.minimaxVolObserved = "1";
+        }
+        const obs = new MutationObserver(() => applyDefaultVideoVolume(element));
+        obs.observe(element, {
+            childList: true,
+            subtree: true,
+        });
+        previewObservers.set(element, obs);
+    }
+    if (node) {
+        let els = nodeObservedElements.get(node);
+        if (!els) {
+            els = new Set();
+            nodeObservedElements.set(node, els);
+        }
+        els.add(element);
+        if (!hookedRemovedNodes.has(node)) {
+            hookedRemovedNodes.add(node);
+            const origOnRemoved = node.onRemoved;
+            node.onRemoved = function (...args) {
+                const tracked = nodeObservedElements.get(this);
+                if (tracked) {
+                    for (const el of tracked) {
+                        disconnectPreviewObserver(el);
+                    }
+                    tracked.clear();
+                }
+                return origOnRemoved?.apply(this, args);
+            };
+        }
+    }
+    if (widget && !hookedRemoveWidgets.has(widget)) {
+        hookedRemoveWidgets.add(widget);
+        const origOnRemove = widget.onRemove;
+        widget.onRemove = function (...args) {
+            const target = this.element || element;
+            disconnectPreviewObserver(target);
+            if (node) {
+                nodeObservedElements.get(node)?.delete(target);
+            }
+            return origOnRemove?.apply(this, args);
+        };
+    }
 }
 
 function isPreviewWidget(w) {
@@ -225,31 +311,64 @@ function isPreviewWidget(w) {
 }
 
 function hasPlaceholder(node) {
+    if (node._minimaxOverlayEl && !node._minimaxOverlayEl.isConnected) {
+        delete node._minimaxOverlayEl;
+    }
     return Boolean(
         node._minimaxOverlayEl ||
         node.widgets?.some((w) => w.name === PLACEHOLDER_WIDGET)
     );
 }
 
-function applyWidgetSizing(w, hidden) {
+function applyWidgetSizing(w, hidden, node) {
     if (!w) return;
     if (hidden) {
+        if (!savedWidgetSizing.has(w)) {
+            savedWidgetSizing.set(w, {
+                hasComputeSize: Object.prototype.hasOwnProperty.call(w, "computeSize"),
+                computeSize: w.computeSize,
+                hasComputeLayoutSize: Object.prototype.hasOwnProperty.call(w, "computeLayoutSize"),
+                computeLayoutSize: w.computeLayoutSize,
+                hasGetMinHeight: Boolean(w.options && Object.prototype.hasOwnProperty.call(w.options, "getMinHeight")),
+                getMinHeight: w.options?.getMinHeight,
+            });
+        }
         w.computeSize = () => [0, -4];
         w.hidden = true;
+        if (w.options && typeof w.options === "object") {
+            w.options.getMinHeight = () => 0;
+        }
     } else {
-        // Delete fixed computeSize so LiteGraph measureWidget treats it as growable via computeLayoutSize
-        delete w.computeSize;
-        w.computeLayoutSize = () => ({ minHeight: MIN_PREVIEW_HEIGHT, minWidth: 1 });
-        delete w.hidden;
-    }
-    if (w.options && typeof w.options === "object") {
-        w.options.getMinHeight = () => (hidden ? 0 : MIN_PREVIEW_HEIGHT);
+        const saved = savedWidgetSizing.get(w);
+        if (saved || w.hidden || w.visibility?.suppression?.byExtension) {
+            w.hidden = false;
+        }
+        if (saved) {
+            if (saved.hasComputeSize) {
+                w.computeSize = saved.computeSize;
+            } else {
+                delete w.computeSize;
+            }
+            if (saved.hasComputeLayoutSize) {
+                w.computeLayoutSize = saved.computeLayoutSize;
+            } else {
+                delete w.computeLayoutSize;
+            }
+            if (w.options && typeof w.options === "object") {
+                if (saved.hasGetMinHeight) {
+                    w.options.getMinHeight = saved.getMinHeight;
+                } else {
+                    delete w.options.getMinHeight;
+                }
+            }
+            savedWidgetSizing.delete(w);
+        }
     }
     if (w.element) {
         w.element.hidden = hidden;
         w.element.style.display = hidden ? "none" : "";
         w.element.style.overflow = "hidden";
-        observePreviewVolume(w.element);
+        observePreviewVolume(w.element, w, node);
         for (const media of w.element.querySelectorAll?.("video, img") || []) {
             media.style.width = "100%";
             media.style.height = "100%";
@@ -356,7 +475,7 @@ function applyPreviewVisibility(node, resize = true) {
     if (Array.isArray(node.widgets)) {
         for (const w of node.widgets) {
             if (!isPreviewWidget(w)) continue;
-            applyWidgetSizing(w, hidden);
+            applyWidgetSizing(w, hidden, node);
         }
     }
 
@@ -385,8 +504,24 @@ function applyPreviewVisibility(node, resize = true) {
     node.setDirtyCanvas?.(true, true);
 }
 
+function collectGraphNodes(rootGraph, out = [], visited = new Set()) {
+    if (!rootGraph || visited.has(rootGraph)) return out;
+    visited.add(rootGraph);
+    for (const n of rootGraph._nodes || []) {
+        out.push(n);
+        if (n?.subgraph) collectGraphNodes(n.subgraph, out, visited);
+    }
+    const subs = rootGraph.subgraphs;
+    if (subs && typeof subs.values === "function") {
+        for (const sg of subs.values()) {
+            collectGraphNodes(sg, out, visited);
+        }
+    }
+    return out;
+}
+
 function toggleAllPlaceholders(show) {
-    const nodes = app.graph?._nodes || [];
+    const nodes = collectGraphNodes(app.graph);
     for (const n of nodes) {
         const cls = n.comfyClass || n.type;
         if (!PREVIEW_NODES.has(cls)) continue;
@@ -413,7 +548,7 @@ app.registerExtension({
                     const hidden = Boolean(this.properties?.hidePreview);
                     // Defer one microtask/frame so ComfyUI finishes attaching its computeLayoutSize first
                     Promise.resolve().then(() => {
-                        applyWidgetSizing(w, Boolean(this.properties?.hidePreview));
+                        applyWidgetSizing(w, Boolean(this.properties?.hidePreview), this);
                         if (this.properties?.hidePreview) {
                             applyPreviewVisibility(this, true);
                         } else {
@@ -460,7 +595,7 @@ app.registerExtension({
 
             const hidden = Boolean(this.properties?.hidePreview);
             const placeholderActive = hasPlaceholder(this);
-            const anyPlaceholder = (app.graph?._nodes || []).some(
+            const anyPlaceholder = collectGraphNodes(app.graph).some(
                 (n) => PREVIEW_NODES.has(n.comfyClass || n.type) && hasPlaceholder(n)
             );
 

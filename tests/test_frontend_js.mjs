@@ -1,0 +1,471 @@
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const JS_DIR = path.resolve(__dirname, "../web/js");
+
+const registered = {};
+const fetchCalls = [];
+const state = {
+    graph: { _nodes: [], subgraphs: new Map() },
+    canvas: {
+        ds: { scale: 1 },
+        low_quality_zoom_threshold: 0.5,
+        prompt: null,
+    },
+    toasts: [],
+};
+
+globalThis.__MINIMAX_TEST_APP__ = {
+    get graph() { return state.graph; },
+    get canvas() { return state.canvas; },
+    extensionManager: { toast: { add: (t) => state.toasts.push(t) } },
+    registerExtension(ext) { registered[ext.name] = ext; },
+};
+globalThis.__MINIMAX_TEST_API__ = {
+    async fetchApi(url, opts) {
+        fetchCalls.push({ url, opts });
+        return {
+            ok: true,
+            status: 200,
+            async json() { return { cleared_files: 1, freed_bytes: 1024, nodes: {}, total_files: 0, total_bytes: 0 }; },
+        };
+    },
+};
+
+function makeFakeElement(tag = "div") {
+    const attrs = {};
+    const children = [];
+    let connected = true;
+    const el = {
+        tagName: tag.toUpperCase(),
+        style: {},
+        dataset: {},
+        hidden: false,
+        innerHTML: "",
+        children,
+        get isConnected() { return connected; },
+        setConnected(v) { connected = v; },
+        appendChild(c) { children.push(c); c.parentNode = el; return c; },
+        remove() { connected = false; },
+        querySelector() { return null; },
+        querySelectorAll() { return []; },
+        setAttribute(k, v) { attrs[k] = v; },
+    };
+    return el;
+}
+
+const observers = [];
+class FakeMutationObserver {
+    constructor(cb) {
+        this.cb = cb;
+        this.disconnected = false;
+        this.target = null;
+        observers.push(this);
+    }
+    observe(target) { this.target = target; }
+    disconnect() { this.disconnected = true; }
+}
+
+globalThis.MutationObserver = FakeMutationObserver;
+globalThis.document = { createElement: (tag) => makeFakeElement(tag) };
+globalThis.requestAnimationFrame = (fn) => fn();
+globalThis.LiteGraph = { vueNodesMode: false, NODE_SLOT_HEIGHT: 20 };
+
+async function loadExt(filename) {
+    const raw = fs.readFileSync(path.join(JS_DIR, filename), "utf8");
+    const rewritten = raw
+        .replace(
+            /import\s+\{\s*app\s*\}\s+from\s+"[^"]+app\.js";/,
+            "const app = globalThis.__MINIMAX_TEST_APP__;"
+        )
+        .replace(
+            /import\s+\{\s*api\s*\}\s+from\s+"[^"]+api\.js";/,
+            "const api = globalThis.__MINIMAX_TEST_API__;"
+        );
+    const dataUrl = `data:text/javascript;base64,${Buffer.from(rewritten, "utf8").toString("base64")}`;
+    await import(dataUrl);
+}
+
+function makeBaseWidget(name, type, value, options = {}) {
+    const w = {
+        name,
+        label: name,
+        type,
+        value,
+        options: { ...options },
+        _visibility: { suppression: { byExtension: false, byConnection: false } },
+        get visibility() { return this._visibility; },
+        get hidden() { return this._visibility.suppression.byExtension; },
+        set hidden(v) { this._visibility.suppression.byExtension = Boolean(v); },
+        computeSize(width) { return [width, 20]; },
+    };
+    return w;
+}
+
+function makeMockCtx() {
+    const ops = [];
+    return {
+        ops,
+        font: "",
+        fillStyle: "",
+        strokeStyle: "",
+        lineWidth: 1,
+        textAlign: "",
+        textBaseline: "",
+        save() {},
+        restore() {},
+        beginPath() {},
+        closePath() {},
+        arc() {},
+        moveTo() {},
+        lineTo() {},
+        fill() {},
+        stroke() {},
+        rect(x, y, w, h) { ops.push({ op: "rect", x, y, w, h }); },
+        roundRect(x, y, w, h) { ops.push({ op: "roundRect", x, y, w, h }); },
+        fillText(text, x, y) { ops.push({ op: "fillText", text, x, y }); },
+        measureText(text) { return { width: String(text).length * 6 }; },
+    };
+}
+
+function makeNodeType(name) {
+    function Node() {
+        this.comfyClass = name;
+        this.type = name;
+        this.properties = {};
+        this.widgets = [];
+        this.inputs = [];
+        this.outputs = [];
+        this.size = [260, 200];
+        this.flags = {};
+        this.graph = {
+            beforeCalls: 0,
+            afterCalls: 0,
+            beforeChange() { this.beforeCalls++; },
+            afterChange() { this.afterCalls++; },
+            incrementVersion() {},
+        };
+    }
+    Node.prototype.addDOMWidget = function (wName, wType, el, opts = {}) {
+        const w = makeBaseWidget(wName, wType, undefined, opts);
+        w.element = el;
+        this.widgets.push(w);
+        return w;
+    };
+    Node.prototype.addCustomWidget = function (obj) {
+        this.widgets.push(obj);
+        return obj;
+    };
+    Node.prototype.addWidget = function (wType, wName, val, cb, opts = {}) {
+        const w = makeBaseWidget(wName, wType, val, opts);
+        w.callback = cb;
+        this.widgets.push(w);
+        return w;
+    };
+    Node.prototype.computeSize = function () {
+        let h = 30;
+        for (const w of this.widgets) {
+            if (w.hidden) continue;
+            const sz = w.computeSize ? w.computeSize(this.size[0]) : [this.size[0], 20];
+            h += (sz?.[1] ?? 20) + 4;
+        }
+        return [this.size[0], h];
+    };
+    Node.prototype.setSize = function (sz) { this.size = [sz[0], sz[1]]; };
+    Node.prototype.arrange = function () {};
+    Node.prototype.setDirtyCanvas = function () {};
+    Node.prototype.getExtraMenuOptions = function () {};
+    return Node;
+}
+
+await loadExt("preview_toggle.js");
+await loadExt("advanced_canvas.js");
+await loadExt("mask_cache_ui.js");
+await loadExt("status_ui.js");
+
+const previewExt = registered["minimax_h3_fast.preview_toggle"];
+const advExt = registered["minimax_h3_fast.advanced_canvas"];
+const cacheExt = registered["minimax_h3_fast.mask_cache_ui"];
+const statusExt = registered["minimax_h3_fast.status_ui"];
+
+// #1: hide/show clears byExtension and preserves ComfyUI computeLayoutSize / getMinHeight
+{
+    const NT = makeNodeType("LoadVideoFast");
+    await previewExt.beforeRegisterNodeDef(NT, { name: "LoadVideoFast" });
+    const node = new NT();
+    const origLayout = () => ({ minHeight: 173, minWidth: 99 });
+    const origGetMin = () => 173;
+    const prevEl = makeFakeElement("div");
+    const prev = node.addDOMWidget("video-preview", "preview", prevEl, { getMinHeight: origGetMin });
+    prev.computeLayoutSize = origLayout;
+    delete prev.computeSize;
+
+    // Never-hidden widget keeps original computeLayoutSize
+    node.onNodeCreated();
+    await Promise.resolve();
+    assert.equal(prev.computeLayoutSize, origLayout);
+    assert.equal(prev.options.getMinHeight, origGetMin);
+
+    // Hide -> Show twice restores visibility & exact callbacks
+    for (let i = 0; i < 2; i++) {
+        const opts = [];
+        node.getExtraMenuOptions(null, opts);
+        opts[0].callback(); // Hide preview
+        assert.equal(prev.visibility.suppression.byExtension, true);
+        assert.equal(prev.options.getMinHeight(), 0);
+
+        const opts2 = [];
+        node.getExtraMenuOptions(null, opts2);
+        opts2[0].callback(); // Show preview
+        assert.equal(prev.visibility.suppression.byExtension, false);
+        assert.equal(prev.computeLayoutSize, origLayout);
+        assert.equal(prev.options.getMinHeight, origGetMin);
+        assert.equal(Object.prototype.hasOwnProperty.call(prev, "computeSize"), false);
+    }
+}
+
+// #2: decorate native BaseWidget in-place, ignore invalid prompt, skip in vueNodesMode
+{
+    const NT = makeNodeType("LoadVideoFast");
+    await previewExt.beforeRegisterNodeDef(NT, { name: "LoadVideoFast" });
+    const node = new NT();
+    const cap = makeBaseWidget("frame_load_cap", "number", 42, { min: 0, max: 1000 });
+    node.widgets.push(cap);
+    node.onNodeCreated();
+    assert.equal(node.widgets[0], cap); // Same object identity
+    assert.equal(cap.type, "number");
+
+    // Prompt invalid values keep 42
+    state.canvas.prompt = (_t, _def, cb) => cb("abc");
+    cap.mouse({ type: "pointerup", click_time: 50 }, [80, 10], node);
+    assert.equal(cap.value, 42);
+    state.canvas.prompt = (_t, _def, cb) => cb("   ");
+    cap.mouse({ type: "pointerup", click_time: 50 }, [80, 10], node);
+    assert.equal(cap.value, 42);
+
+    // Valid prompt updates value and fires graph undo hooks
+    state.canvas.prompt = (_t, _def, cb) => cb("99");
+    cap.mouse({ type: "pointerup", click_time: 50 }, [80, 10], node);
+    assert.equal(cap.value, 99);
+    assert.equal(node.graph.beforeCalls, 1);
+    assert.equal(node.graph.afterCalls, 1);
+
+    // Vue Nodes 2.0 skips decorating
+    globalThis.LiteGraph.vueNodesMode = true;
+    const node2 = new NT();
+    const cap2 = makeBaseWidget("skip_first_frames", "number", 5, { min: 0 });
+    node2.widgets.push(cap2);
+    node2.onNodeCreated();
+    assert.equal(cap2._minimaxResetAttached, undefined);
+    globalThis.LiteGraph.vueNodesMode = false;
+}
+
+// #3: MutationObserver disconnected on widget.onRemove and node.onRemoved
+{
+    const beforeCount = observers.length;
+    const NT = makeNodeType("VideoSaveFast");
+    await previewExt.beforeRegisterNodeDef(NT, { name: "VideoSaveFast" });
+    const node = new NT();
+    const el1 = makeFakeElement("div");
+    const w1 = node.addDOMWidget("video-preview", "preview", el1);
+    node.onNodeCreated();
+    await Promise.resolve();
+    assert.equal(observers.length, beforeCount + 1);
+    const obs1 = observers[observers.length - 1];
+    assert.equal(obs1.disconnected, false);
+    w1.onRemove();
+    assert.equal(obs1.disconnected, true);
+    assert.equal(el1.dataset.minimaxVolObserved, undefined);
+
+    const el2 = makeFakeElement("div");
+    node.addDOMWidget("video-preview", "preview", el2);
+    node.onNodeCreated();
+    await Promise.resolve();
+    const obs2 = observers[observers.length - 1];
+    assert.equal(obs2.disconnected, false);
+    node.onRemoved();
+    assert.equal(obs2.disconnected, true);
+}
+
+// #4: disconnected _minimaxOverlayEl clears and allows fresh placeholder
+{
+    const NT = makeNodeType("VideoSaveFast");
+    await previewExt.beforeRegisterNodeDef(NT, { name: "VideoSaveFast" });
+    const node = new NT();
+    const el = makeFakeElement("div");
+    node.addDOMWidget("video-preview", "preview", el);
+    node.onNodeCreated();
+    await Promise.resolve();
+
+    let opts = [];
+    node.getExtraMenuOptions(null, opts);
+    assert.equal(opts[1].content, "Show layout placeholder");
+    opts[1].callback();
+    assert.ok(node._minimaxOverlayEl);
+
+    // Simulate ComfyUI replacing/detaching preview DOM
+    node._minimaxOverlayEl.setConnected(false);
+    opts = [];
+    node.getExtraMenuOptions(null, opts);
+    assert.equal(opts[1].content, "Show layout placeholder");
+    assert.equal(node._minimaxOverlayEl, undefined);
+    opts[1].callback();
+    assert.ok(node._minimaxOverlayEl?.isConnected);
+}
+
+// #5 & #8: advanced_canvas shrinks PREVIEW_NODES back & stays above minimax_status_bar
+{
+    const NT = makeNodeType("VideoSaveFast");
+    await statusExt.beforeRegisterNodeDef(NT, { name: "VideoSaveFast" });
+    await advExt.beforeRegisterNodeDef(NT, {
+        name: "VideoSaveFast",
+        input: { required: { adv1: ["INT", { advanced: true }], adv2: ["INT", { advanced: true }] } },
+    });
+    const node = new NT();
+    node.widgets.push(makeBaseWidget("adv1", "number", 1, { advanced: true }));
+    node.widgets.push(makeBaseWidget("adv2", "number", 2, { advanced: true }));
+    const prevEl = makeFakeElement("div");
+    const prev = node.addDOMWidget("video-preview", "preview", prevEl);
+    prev.computeSize = () => [260, 120];
+    node.size = [260, 190];
+    node.onNodeCreated();
+    await Promise.resolve();
+
+    // First status bar insertion grows node height by 18 px
+    node.onExecuted({ minimax_status: [{ text: "ok", tone: "ok" }] });
+    assert.equal(node.size[1], 208);
+
+    // Order must be toggle -> status_bar -> preview
+    const tIdx = node.widgets.findIndex((w) => w.name === "minimax_advanced_toggle");
+    const sIdx = node.widgets.findIndex((w) => w.name === "minimax_status_bar");
+    const pIdx = node.widgets.findIndex((w) => w.name === "video-preview");
+    assert.ok(tIdx < sIdx && sIdx < pIdx, `Expected t(${tIdx}) < s(${sIdx}) < p(${pIdx})`);
+
+    // Re-running onConfigure must NOT move toggle below status_bar
+    node.onConfigure();
+    await Promise.resolve();
+    const tIdx2 = node.widgets.findIndex((w) => w.name === "minimax_advanced_toggle");
+    const sIdx2 = node.widgets.findIndex((w) => w.name === "minimax_status_bar");
+    const pIdx2 = node.widgets.findIndex((w) => w.name === "video-preview");
+    assert.ok(tIdx2 < sIdx2 && sIdx2 < pIdx2, `After configure: t(${tIdx2}) < s(${sIdx2}) < p(${pIdx2})`);
+
+    // Toggling Show Advanced ON grows, OFF restores (respecting manual resize)
+    const beforeH = node.size[1];
+    node.widgets[tIdx2].callback(true);
+    assert.ok(node.size[1] > beforeH, `Expected grow from ${beforeH}, got ${node.size[1]}`);
+    node.size[1] += 30; // simulate user manually stretching preview
+    node.widgets[tIdx2].callback(false);
+    assert.equal(node.size[1], beforeH + 30);
+    assert.equal(node._minimaxAdvAddedHeight, undefined);
+}
+
+// #8 extra: inserting status bar while hidePreview=true bumps _minimaxExpandedHeight instead
+{
+    const NT = makeNodeType("MaskVideoPreviewFast");
+    await previewExt.beforeRegisterNodeDef(NT, { name: "MaskVideoPreviewFast" });
+    await statusExt.beforeRegisterNodeDef(NT, { name: "MaskVideoPreviewFast" });
+    const node = new NT();
+    node.properties.hidePreview = true;
+    node._minimaxExpandedHeight = 300;
+    node.size = [260, 30];
+    node.onExecuted({ minimax_status: [{ text: "ok", tone: "ok" }] });
+    assert.equal(node.size[1], 30);
+    assert.equal(node._minimaxExpandedHeight, 318);
+}
+
+// #6: subgraph nodes updated for cache clear and placeholder toggle + anyPlaceholder menu label
+{
+    const MaskNT = makeNodeType("SAM3_DetectFast");
+    await cacheExt.beforeRegisterNodeDef(MaskNT, { name: "SAM3_DetectFast" });
+    const PrevNT = makeNodeType("VideoSaveFast");
+    await previewExt.beforeRegisterNodeDef(PrevNT, { name: "VideoSaveFast" });
+
+    const topMask = new MaskNT();
+    const subMask = new MaskNT();
+    const topPrev = new PrevNT();
+    topPrev.addDOMWidget("video-preview", "preview", makeFakeElement("div"));
+    const subPrev = new PrevNT();
+    subPrev.addDOMWidget("video-preview", "preview", makeFakeElement("div"));
+
+    const sg = { _nodes: [subMask, subPrev], subgraphs: new Map() };
+    state.graph = {
+        _nodes: [topMask, topPrev],
+        subgraphs: new Map([["sg1", sg]]),
+    };
+
+    const mOpts = [];
+    topMask.getExtraMenuOptions(null, mOpts);
+    await mOpts[1].callback(); // Clear all mask caches
+    assert.equal(topMask._minimaxCacheStatus?.status, "cleared");
+    assert.equal(subMask._minimaxCacheStatus?.status, "cleared");
+
+    // Placeholder ONLY on subgraph node -> top-level menu must say "Clear all layout placeholders"
+    const sOpts = [];
+    subPrev.getExtraMenuOptions(null, sOpts);
+    sOpts[1].callback();
+    assert.ok(subPrev._minimaxOverlayEl?.isConnected);
+
+    const tOpts = [];
+    topPrev.getExtraMenuOptions(null, tOpts);
+    assert.equal(tOpts[2].content, "Clear all layout placeholders");
+    tOpts[2].callback();
+    assert.equal(subPrev._minimaxOverlayEl, undefined);
+}
+
+// #7: canDrawInsideBottomRight checks ALL visible inputs + bottom-row outputs
+{
+    const NT = makeNodeType("MiniMaxH3ReferenceToVideoFast");
+    await statusExt.beforeRegisterNodeDef(NT, { name: "MiniMaxH3ReferenceToVideoFast" });
+    const node = new NT();
+    node.size = [200, 120];
+    node._minimaxNodeStatus = { text: "ok • 1s", tone: "ok" };
+
+    // Wide FIRST input, short LAST input -> must fall back below border (y = 123)
+    node.inputs = [{ name: "very_long_first_input_label" }, { name: "x" }];
+    node.outputs = [{ name: "out" }];
+    const ctx1 = makeMockCtx();
+    node.onDrawForeground(ctx1);
+    const box1 = ctx1.ops.find((o) => o.op === "roundRect" || o.op === "rect");
+    assert.equal(box1.y, 123, `Expected below border on wide first input, got y=${box1.y}`);
+
+    // Short inputs, output sitting in bottom row overlapping pillTop (101..120) -> below border
+    node.inputs = [{ name: "a" }];
+    node.outputs = Array.from({ length: 6 }, (_, i) => ({ name: `o${i}` }));
+    const ctx2 = makeMockCtx();
+    node.onDrawForeground(ctx2);
+    const box2 = ctx2.ops.find((o) => o.op === "roundRect" || o.op === "rect");
+    assert.equal(box2.y, 123, `Expected below border on bottom output row, got y=${box2.y}`);
+
+    // Short inputs, single top output -> draws inside bottom-right (y = 120 - 15 - 4 = 101)
+    node.outputs = [{ name: "o0" }];
+    const ctx3 = makeMockCtx();
+    node.onDrawForeground(ctx3);
+    const box3 = ctx3.ops.find((o) => o.op === "roundRect" || o.op === "rect");
+    assert.equal(box3.y, 101, `Expected inside bottom-right when clear, got y=${box3.y}`);
+
+    // Same #7 checks for mask_cache_ui.js
+    const MaskNT = makeNodeType("SAM3_DetectFast");
+    await cacheExt.beforeRegisterNodeDef(MaskNT, { name: "SAM3_DetectFast" });
+    const mnode = new MaskNT();
+    mnode.size = [200, 120];
+    mnode._minimaxCacheStatus = { status: "hit", elapsed_ms: 12 };
+    mnode.inputs = [{ name: "very_long_first_input_label" }, { name: "x" }];
+    mnode.outputs = [{ name: "out" }];
+    const mctx1 = makeMockCtx();
+    mnode.onDrawForeground(mctx1);
+    assert.equal(mctx1.ops.find((o) => o.op === "roundRect" || o.op === "rect").y, 123);
+    mnode.inputs = [{ name: "a" }];
+    mnode.outputs = Array.from({ length: 6 }, (_, i) => ({ name: `o${i}` }));
+    const mctx2 = makeMockCtx();
+    mnode.onDrawForeground(mctx2);
+    assert.equal(mctx2.ops.find((o) => o.op === "roundRect" || o.op === "rect").y, 123);
+    mnode.outputs = [{ name: "o0" }];
+    const mctx3 = makeMockCtx();
+    mnode.onDrawForeground(mctx3);
+    assert.equal(mctx3.ops.find((o) => o.op === "roundRect" || o.op === "rect").y, 101);
+}
+
+console.log("test_frontend_js.mjs: ALL PASSED");
