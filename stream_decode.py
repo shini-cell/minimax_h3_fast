@@ -568,9 +568,9 @@ def stream_decode_composite_save(
     skip_first_frames: int = 0,
     anti_brick: bool = True,
     mask_path: str | None = None,
-    color_match_mode: str = "global",
-    blend_mode: str = "linear",
-    blend_band_radius: int = 16,
+    color_match_mode: str = "local_ring",
+    blend_mode: str = "laplacian_2band",
+    blend_band_radius: int = 32,
     blend_hf_sharpness: float = 4.0,
 ) -> tuple[str, int]:
     """Stream VAE decode blocks, optionally composite over source_video/source_video_path, and encode/mux MP4."""
@@ -1009,7 +1009,7 @@ class MiniMaxH3StreamDecodeSave(io.ComfyNode):
                 io.Combo.Input(
                     "color_match_mode",
                     options=["global", "local_ring"],
-                    default="global",
+                    default="local_ring",
                     optional=True,
                     advanced=True,
                     tooltip="global matches whole unmasked background; local_ring matches a smoothed ring right outside the mask seam.",
@@ -1017,14 +1017,14 @@ class MiniMaxH3StreamDecodeSave(io.ComfyNode):
                 io.Combo.Input(
                     "blend_mode",
                     options=["linear", "laplacian_2band"],
-                    default="linear",
+                    default="laplacian_2band",
                     optional=True,
                     advanced=True,
                     tooltip="linear alpha cross-fade vs laplacian_2band (wide low-freq lighting blend, crisp high-freq texture seam).",
                 ),
                 io.Int.Input(
                     "blend_band_radius",
-                    default=16,
+                    default=32,
                     min=2,
                     max=64,
                     optional=True,
@@ -1069,9 +1069,9 @@ class MiniMaxH3StreamDecodeSave(io.ComfyNode):
         skip_first_frames: int = 0,
         anti_brick: bool = True,
         mask_path: str | None = None,
-        color_match_mode: str = "global",
-        blend_mode: str = "linear",
-        blend_band_radius: int = 16,
+        color_match_mode: str = "local_ring",
+        blend_mode: str = "laplacian_2band",
+        blend_band_radius: int = 32,
         blend_hf_sharpness: float = 4.0,
     ) -> io.NodeOutput:
         t0 = time.perf_counter()

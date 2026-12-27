@@ -1794,7 +1794,7 @@ class MaskPrepFast(io.ComfyNode):
                 ),
                 io.Int.Input(
                     "post_temporal_smooth",
-                    default=0,
+                    default=3,
                     min=0,
                     max=7,
                     optional=True,
@@ -1835,7 +1835,7 @@ class MaskPrepFast(io.ComfyNode):
         gate_grow: int = 0,
         gate_blur: int = 0,
         skip_mask_tensor: bool = False,
-        post_temporal_smooth: int = 0,
+        post_temporal_smooth: int = 3,
     ) -> io.NodeOutput:
         t0 = time.perf_counter()
         eff_skip_tensor = bool(skip_mask_tensor)

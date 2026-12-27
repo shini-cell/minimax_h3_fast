@@ -1038,7 +1038,7 @@ def test_maskprep_qa_anomaly_telemetry(monkeypatch: pytest.MonkeyPatch, caplog):
     full_spike = torch.zeros((5, 10, 10), dtype=torch.float32)
     full_spike[:, :2, :] = 1.0  # 0.20
     full_spike[2] = 1.0         # 1.00 -> full + jump
-    res_full = MaskPrepFast.execute(mask=full_spike, save_mask_path=False)
+    res_full = MaskPrepFast.execute(mask=full_spike, save_mask_path=False, post_temporal_smooth=0)
     st_full = res_full.ui["minimax_status"][0]
     assert st_full["tone"] == "warn"
     assert "full: f2 (1f)" in st_full["detail"]

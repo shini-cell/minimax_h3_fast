@@ -90,6 +90,7 @@ def test_inpaint_latent_exact_parity_with_mvex(t: int, spatial_method: str, temp
         grow_spatial=0,
         grow_temporal=0,
         grow_temp_mode="both",
+        binarize_threshold=0.0,
     )[0]
 
     assert out["samples"].is_nested
@@ -220,6 +221,7 @@ def test_inpaint_latent_non_commuting_grow_temporal_fuzz_vs_mvex():
                     grow_spatial=gs,
                     grow_temporal=grow_temporal,
                     grow_temp_mode=mode,
+                    binarize_threshold=0.0,
                 )[0]["noise_mask"][:, 0]
                 diff = float((got - ref_m).abs().max().item())
                 if diff > 0.0:

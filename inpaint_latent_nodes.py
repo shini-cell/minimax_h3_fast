@@ -361,7 +361,7 @@ def _reduce_mask_tensor_or_path(
     grow_temporal: int,
     grow_temp_mode: str,
     target_thw: tuple[int, int, int] | None = None,
-    binarize_threshold: float = 0.0,
+    binarize_threshold: float = 0.35,
 ) -> torch.Tensor | None:
     """Resolve mask_path (preferred) or mask tensor and reduce to latent noise_mask [T_lat, H_lat, W_lat]."""
     raw_path = str(mask_path).strip() if mask_path else ""
@@ -599,7 +599,7 @@ class MiniMaxH3InpaintLatentFast(io.ComfyNode):
                 ),
                 io.Float.Input(
                     "binarize_threshold",
-                    default=0.0,
+                    default=0.35,
                     min=0.0,
                     max=1.0,
                     step=0.05,
@@ -628,7 +628,7 @@ class MiniMaxH3InpaintLatentFast(io.ComfyNode):
         grow_spatial: int = 0,
         grow_temporal: int = 0,
         grow_temp_mode: str = "both",
-        binarize_threshold: float = 0.0,
+        binarize_threshold: float = 0.35,
     ) -> io.NodeOutput:
         if not enable:
             return io.NodeOutput(av_latent)
