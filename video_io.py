@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import hashlib
 import math
 import os
+import re
+import shutil
 import subprocess
 import tempfile
 import time
@@ -308,6 +311,50 @@ def _list_input_videos() -> list[str]:
     return [f for f in files if os.path.splitext(f)[1].lower() in _VIDEO_EXTENSIONS]
 
 
+def _needs_preview_alias(filename: str) -> bool:
+    """Return True if ComfyUI /view rejects or misparses filename."""
+    return (
+        ".." in filename
+        or filename.startswith(("blake3:", "/"))
+        or filename.endswith(("[input]", "[output]", "[temp]"))
+        or any(ord(c) < 0x20 or ord(c) == 0x7F for c in filename)
+    )
+
+
+def _preview_video_result(video_path: str, filename: str, subfolder: str) -> ui.SavedResult:
+    """Return a /view-safe SavedResult, aliasing problematic names into temp/ via hardlink (copy fallback)."""
+    if not _needs_preview_alias(filename):
+        return ui.SavedResult(filename, subfolder, io.FolderType.input)
+    try:
+        st = os.stat(video_path)
+        key = f"{os.path.abspath(video_path)}|{st.st_size}|{st.st_mtime_ns}"
+    except OSError:
+        return ui.SavedResult(filename, subfolder, io.FolderType.input)
+    ext = os.path.splitext(filename)[1].lower()
+    if not ext or not re.fullmatch(r"\.[a-z0-9]{1,8}", ext):
+        ext = ".mp4"
+    digest = hashlib.blake2b(key.encode("utf-8", errors="surrogateescape"), digest_size=8).hexdigest()
+    alias_name = f"minimax_preview_{digest}{ext}"
+    tmp_dir = folder_paths.get_temp_directory()
+    os.makedirs(tmp_dir, exist_ok=True)
+    alias_path = os.path.join(tmp_dir, alias_name)
+    if not os.path.isfile(alias_path):
+        try:
+            os.link(video_path, alias_path)
+        except OSError:
+            tmp_copy = f"{alias_path}.tmp.{os.getpid()}"
+            try:
+                shutil.copy2(video_path, tmp_copy)
+                os.replace(tmp_copy, alias_path)
+            except BaseException:
+                try:
+                    os.unlink(tmp_copy)
+                except OSError:
+                    pass
+                raise
+    return ui.SavedResult(alias_name, "", io.FolderType.temp)
+
+
 class LoadVideoFast(io.ComfyNode):
     """Fused FFmpeg video/mask loader with pre-allocated 17k+5 temporal padding."""
 
@@ -468,7 +515,7 @@ class LoadVideoFast(io.ComfyNode):
         pad_n = padded_frames - orig_frames
         pad_str = f" ({orig_frames}+{pad_n}p)" if pad_n > 0 else ""
         preview = preview_with_status(
-            ui.PreviewVideo([ui.SavedResult(filename, subfolder, io.FolderType.input)]),
+            ui.PreviewVideo([_preview_video_result(video_path, filename, subfolder)]),
             f"{width}\u00d7{height} \u2022 {padded_frames}f{pad_str} \u2022 {fps:g}fps{stream_tag}",
             "info",
         )

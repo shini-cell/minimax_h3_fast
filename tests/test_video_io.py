@@ -608,3 +608,55 @@ def test_load_video_fast_decode_images_false_parity(sample_mp4: Path, monkeypatc
         assert probe[idx] == ram[idx], f"mismatch at output slot {idx}"
     assert probe[6]["waveform"].shape == ram[6]["waveform"].shape
     assert "stream" in probe.ui.as_dict()["minimax_status"][0]["text"]
+
+
+def test_preview_video_result_aliases_unsafe_filenames(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    import folder_paths
+    from comfy_api.latest import io
+    from video_io import _needs_preview_alias, _preview_video_result
+
+    tmp_dir = tmp_path / "temp"
+    monkeypatch.setattr(folder_paths, "get_temp_directory", lambda: str(tmp_dir))
+
+    # Normal name stays direct in input/
+    clean = _preview_video_result(str(tmp_path / "yua.mp4"), "yua.mp4", "")
+    assert clean.filename == "yua.mp4"
+    assert clean.subfolder == ""
+    assert clean.type == io.FolderType.input
+
+    # Every server.py / folder_paths.annotated_filepath edge case triggers aliasing
+    for bad in (
+        "ILLIT - #체포하겠어 🚨 with #아이유 #..._1080p.mp4",
+        "foo..bar.mp4",
+        "blake3:deadbeef.mp4",
+        "clip[input]",
+        "clip[output]",
+        "clip[temp]",
+        "/abs.mp4",
+        "line\nbreak.mp4",
+    ):
+        assert _needs_preview_alias(bad), f"expected alias for {bad!r}"
+    assert not _needs_preview_alias("ILLIT - #체포하겠어 🚨 #You_re_Under_Arrest_1080p.mp4")
+
+    # End-to-end hardlink alias for ellipsis filename + reuse on repeat call
+    src = tmp_path / "ILLIT - #..._1080p.mp4"
+    src.write_bytes(b"fake-mp4-bytes")
+    r1 = _preview_video_result(str(src), src.name, "sub")
+    r2 = _preview_video_result(str(src), src.name, "sub")
+    assert r1.type == io.FolderType.temp
+    assert r1.subfolder == ""
+    assert r1.filename == r2.filename
+    assert ".." not in r1.filename
+    assert r1.filename.isascii()
+    assert r1.filename.endswith(".mp4")
+    alias = tmp_dir / r1.filename
+    assert alias.read_bytes() == b"fake-mp4-bytes"
+    assert len(list(tmp_dir.iterdir())) == 1
+
+    # Fallback to atomic copy when os.link fails (e.g. EXDEV cross-device)
+    alias.unlink()
+    monkeypatch.setattr(os, "link", lambda *a, **kw: (_ for _ in ()).throw(OSError("EXDEV")))
+    r3 = _preview_video_result(str(src), src.name, "")
+    assert r3.filename == r1.filename
+    assert alias.read_bytes() == b"fake-mp4-bytes"
+    assert len(list(tmp_dir.iterdir())) == 1
