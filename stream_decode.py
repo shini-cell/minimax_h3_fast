@@ -349,14 +349,69 @@ def _estimate_decode_frames(vae, latent: torch.Tensor, orig_frames: int) -> int:
     return max(1, batch * t * 4)
 
 
+def _gaussian_kernel_1d(radius: int, device: torch.device, dtype: torch.dtype) -> torch.Tensor:
+    r = max(1, int(radius))
+    sigma = max(0.8, 0.3 * ((2 * r + 1 - 1) * 0.5 - 1) + 0.8)
+    coords = torch.arange(-r, r + 1, device=device, dtype=torch.float32)
+    k = torch.exp(-0.5 * (coords / sigma) ** 2)
+    k = (k / k.sum()).to(dtype=dtype)
+    return k
+
+
+def _blur_rgb(x_bhwc: torch.Tensor, radius: int) -> torch.Tensor:
+    """Separable Gaussian blur on [B, H, W, C] float tensor using reflect padding."""
+    r = int(radius)
+    if r <= 0:
+        return x_bhwc
+    _, h, w, c = x_bhwc.shape
+    eff_r = min(r, max(0, min(h, w) - 1))
+    if eff_r <= 0:
+        return x_bhwc
+    k = _gaussian_kernel_1d(eff_r, x_bhwc.device, x_bhwc.dtype)
+    kh = k.view(1, 1, 1, -1).expand(c, 1, 1, -1)
+    kv = k.view(1, 1, -1, 1).expand(c, 1, -1, 1)
+    t = x_bhwc.movedim(-1, 1)
+    t = F.pad(t, (eff_r, eff_r, eff_r, eff_r), mode="reflect")
+    t = F.conv2d(t, kh, groups=c)
+    t = F.conv2d(t, kv, groups=c)
+    return t.movedim(1, -1)
+
+
+def blend_2band_laplacian(
+    src: torch.Tensor,
+    blk: torch.Tensor,
+    mask: torch.Tensor,
+    band_radius: int = 16,
+    hf_sharpness: float = 4.0,
+) -> torch.Tensor:
+    """2-band seam blend: wide feather on low-freq tone/lighting, tight transition on high-freq texture."""
+    m = mask.clamp(0.0, 1.0)
+    src_f = src.float()
+    blk_f = blk.float()
+    src_low = _blur_rgb(src_f, band_radius)
+    blk_low = _blur_rgb(blk_f, band_radius)
+    src_high = src_f - src_low
+    blk_high = blk_f - blk_low
+    m_low = m.unsqueeze(-1)
+    m_high = ((m - 0.5) * float(hf_sharpness) + 0.5).clamp(0.0, 1.0).unsqueeze(-1)
+    low = src_low + m_low * (blk_low - src_low)
+    high = src_high + m_high * (blk_high - src_high)
+    return (low + high).clamp(0.0, 1.0)
+
+
 def match_color_unmasked(
     block: torch.Tensor,
     src: torch.Tensor,
     mask: torch.Tensor,
     strength: float = 1.0,
     unmasked_thresh: float = 0.05,
+    *,
+    local_ring: bool = False,
+    ring_radius: int = 48,
+    ema_state: dict[str, torch.Tensor] | None = None,
+    ema_alpha: float = 0.25,
 ) -> torch.Tensor:
-    """Match generated block's per-channel mean/std to src using only unmasked pixels."""
+    """Match generated block's per-channel mean/std to src using unmasked (or seam-ring) pixels."""
     if strength <= 0.0:
         return block
     blk = block.float()
@@ -364,7 +419,22 @@ def match_color_unmasked(
     h, w = int(blk.shape[1]), int(blk.shape[2])
     min_px = max(16, int(0.01 * h * w))
 
-    unmasked = (mask < unmasked_thresh).unsqueeze(-1)
+    base_unmasked = mask < unmasked_thresh
+    if local_ring and ring_radius > 0:
+        # Downsample 4x for fast wide ring dilation around the mask seam.
+        ds = 4
+        dh, dw = max(1, h // ds), max(1, w // ds)
+        m_small = F.adaptive_max_pool2d((mask >= unmasked_thresh).float().unsqueeze(1), (dh, dw))
+        r_small = max(1, (int(ring_radius) + ds - 1) // ds)
+        dil_small = F.max_pool2d(m_small, kernel_size=2 * r_small + 1, stride=1, padding=r_small)
+        dil = F.interpolate(dil_small, size=(h, w), mode="nearest").squeeze(1) > 0.5
+        ring = dil & base_unmasked
+        ring_cnt = ring.sum(dim=(1, 2), keepdim=True)
+        use_ring = ring_cnt >= min_px
+        unmasked = torch.where(use_ring, ring, base_unmasked).unsqueeze(-1)
+    else:
+        unmasked = base_unmasked.unsqueeze(-1)
+
     n_unmasked = unmasked.sum(dim=(1, 2), keepdim=True)
     valid = n_unmasked >= min_px
 
@@ -375,12 +445,48 @@ def match_color_unmasked(
     src_std = ((((ref - src_mean) ** 2) * w_mask).sum(dim=(1, 2), keepdim=True) / denom).sqrt()
     blk_std = ((((blk - blk_mean) ** 2) * w_mask).sum(dim=(1, 2), keepdim=True) / denom).sqrt()
 
-    scale = torch.where(
+    raw_scale = torch.where(
         blk_std > 1e-4,
         (src_std / blk_std.clamp(min=1e-4)).clamp(0.5, 2.0),
         torch.ones_like(blk_std),
     )
-    matched = ((blk - blk_mean) * scale + src_mean).clamp(0.0, 1.0)
+    raw_bias = src_mean - blk_mean * raw_scale
+
+    if ema_state is not None:
+        a = max(0.01, min(1.0, float(ema_alpha)))
+        s_list = []
+        b_list = []
+        prev_s = ema_state.get("scale")
+        prev_b = ema_state.get("bias")
+        for i in range(int(blk.shape[0])):
+            vi = bool(valid[i].item())
+            si = raw_scale[i : i + 1]
+            bi = raw_bias[i : i + 1]
+            if prev_s is None or prev_b is None:
+                if vi:
+                    prev_s = si.clone()
+                    prev_b = bi.clone()
+                else:
+                    s_list.append(torch.ones_like(si))
+                    b_list.append(torch.zeros_like(bi))
+                    continue
+            elif vi:
+                prev_s = (1.0 - a) * prev_s + a * si
+                prev_b = (1.0 - a) * prev_b + a * bi
+            s_list.append(prev_s)
+            b_list.append(prev_b)
+        if prev_s is not None and prev_b is not None:
+            ema_state["scale"] = prev_s.detach()
+            ema_state["bias"] = prev_b.detach()
+        scale = torch.cat(s_list, dim=0)
+        bias = torch.cat(b_list, dim=0)
+        matched = (blk * scale + bias).clamp(0.0, 1.0)
+        has_state = prev_s is not None
+        if strength < 1.0:
+            matched = blk + float(strength) * (matched - blk)
+        return matched if has_state else blk
+
+    matched = (blk * raw_scale + raw_bias).clamp(0.0, 1.0)
     if strength < 1.0:
         matched = blk + float(strength) * (matched - blk)
     return torch.where(valid, matched, blk)
@@ -462,10 +568,18 @@ def stream_decode_composite_save(
     skip_first_frames: int = 0,
     anti_brick: bool = True,
     mask_path: str | None = None,
+    color_match_mode: str = "global",
+    blend_mode: str = "linear",
+    blend_band_radius: int = 16,
+    blend_hf_sharpness: float = 4.0,
 ) -> tuple[str, int]:
     """Stream VAE decode blocks, optionally composite over source_video/source_video_path, and encode/mux MP4."""
     if codec not in ("h265-10bit", "h264-8bit"):
         raise ValueError(f"Unsupported codec: {codec!r}")
+    if color_match_mode not in ("global", "local_ring"):
+        raise ValueError(f"Unsupported color_match_mode: {color_match_mode!r}")
+    if blend_mode not in ("linear", "laplacian_2band"):
+        raise ValueError(f"Unsupported blend_mode: {blend_mode!r}")
 
     latent = _unwrap_video_latent(samples)
     use_src_path = bool(source_video_path and str(source_video_path).strip())
@@ -521,6 +635,7 @@ def stream_decode_composite_save(
     broken_pipe = False
     sub_chunk = 4
     yuv_fmt: str | None = None
+    color_ema_state: dict[str, torch.Tensor] | None = {} if color_match_mode == "local_ring" else None
 
     t_total0 = time.perf_counter()
     t_dec = t_src = t_comp = t_enc = t_mux = 0.0
@@ -641,8 +756,24 @@ def stream_decode_composite_save(
                         m_clamped = m.clamp(0.0, 1.0)
                         blk_f = blk_sub.float()
                         if color_match and color_match_strength > 0.0:
-                            blk_f = match_color_unmasked(blk_f, src, m_clamped, strength=color_match_strength)
-                        blk_sub = src + m_clamped.unsqueeze(-1) * (blk_f - src)
+                            blk_f = match_color_unmasked(
+                                blk_f,
+                                src,
+                                m_clamped,
+                                strength=color_match_strength,
+                                local_ring=(color_match_mode == "local_ring"),
+                                ema_state=color_ema_state,
+                            )
+                        if blend_mode == "laplacian_2band":
+                            blk_sub = blend_2band_laplacian(
+                                src,
+                                blk_f,
+                                m_clamped,
+                                band_radius=blend_band_radius,
+                                hf_sharpness=blend_hf_sharpness,
+                            )
+                        else:
+                            blk_sub = src + m_clamped.unsqueeze(-1) * (blk_f - src)
                         t_comp += time.perf_counter() - t_c0
 
                     t_e0 = time.perf_counter()
@@ -875,6 +1006,41 @@ class MiniMaxH3StreamDecodeSave(io.ComfyNode):
                     advanced=True,
                     tooltip="Speed up video decoding with faster half-precision math. Turn off if you see color banding or flicker.",
                 ),
+                io.Combo.Input(
+                    "color_match_mode",
+                    options=["global", "local_ring"],
+                    default="global",
+                    optional=True,
+                    advanced=True,
+                    tooltip="global matches whole unmasked background; local_ring matches a smoothed ring right outside the mask seam.",
+                ),
+                io.Combo.Input(
+                    "blend_mode",
+                    options=["linear", "laplacian_2band"],
+                    default="linear",
+                    optional=True,
+                    advanced=True,
+                    tooltip="linear alpha cross-fade vs laplacian_2band (wide low-freq lighting blend, crisp high-freq texture seam).",
+                ),
+                io.Int.Input(
+                    "blend_band_radius",
+                    default=16,
+                    min=2,
+                    max=64,
+                    optional=True,
+                    advanced=True,
+                    tooltip="Gaussian split radius in pixels for laplacian_2band blending.",
+                ),
+                io.Float.Input(
+                    "blend_hf_sharpness",
+                    default=4.0,
+                    min=1.0,
+                    max=16.0,
+                    step=0.5,
+                    optional=True,
+                    advanced=True,
+                    tooltip="How tightly laplacian_2band switches high-frequency detail across the mask midpoint (higher = less ghosting).",
+                ),
             ],
             hidden=[io.Hidden.prompt, io.Hidden.extra_pnginfo],
             outputs=[io.String.Output(display_name="video_path", tooltip="Path to the saved MP4 video.")],
@@ -903,6 +1069,10 @@ class MiniMaxH3StreamDecodeSave(io.ComfyNode):
         skip_first_frames: int = 0,
         anti_brick: bool = True,
         mask_path: str | None = None,
+        color_match_mode: str = "global",
+        blend_mode: str = "linear",
+        blend_band_radius: int = 16,
+        blend_hf_sharpness: float = 4.0,
     ) -> io.NodeOutput:
         t0 = time.perf_counter()
         latent = _unwrap_video_latent(samples)
@@ -952,6 +1122,10 @@ class MiniMaxH3StreamDecodeSave(io.ComfyNode):
             skip_first_frames=skip_first_frames,
             anti_brick=anti_brick,
             mask_path=mask_path,
+            color_match_mode=color_match_mode,
+            blend_mode=blend_mode,
+            blend_band_radius=blend_band_radius,
+            blend_hf_sharpness=blend_hf_sharpness,
         )
         dur = format_duration_short(time.perf_counter() - t0)
         sz = format_bytes_short(file_size_safe(out_path))

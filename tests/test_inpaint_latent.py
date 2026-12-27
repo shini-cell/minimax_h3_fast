@@ -253,3 +253,21 @@ def test_inpaint_latent_batch_gt_1_preserves_5d():
     vm2, am2 = out2["noise_mask"].unbind()
     assert vm2.shape == (2, 1, 7, 4, 4)
     assert am2.shape == (2, 32, 2, 8)
+
+
+def test_inpaint_latent_binarize_threshold():
+    vae = _make_h3_vae()
+    mask = torch.zeros((22, 64, 64), dtype=torch.float32)
+    mask[:, :32, :32] = 0.25  # below 0.4
+    mask[:, 32:, 32:] = 0.65  # above 0.4
+    av = {"samples": torch.zeros((1, 24, 7, 4, 4))}
+    ref = {"samples": torch.ones((1, 24, 7, 4, 4))}
+
+    soft = MiniMaxH3InpaintLatentFast.execute(av_latent=av, ref_video_latent=ref, vae=vae, mask=mask, binarize_threshold=0.0)[0]["noise_mask"]
+    assert float(soft[:, 0, 0, 0].mean()) == pytest.approx(0.25)
+    assert float(soft[:, 0, 3, 3].mean()) == pytest.approx(0.65)
+
+    hard = MiniMaxH3InpaintLatentFast.execute(av_latent=av, ref_video_latent=ref, vae=vae, mask=mask, binarize_threshold=0.4)[0]["noise_mask"]
+    assert set(hard.unique().tolist()) == {0.0, 1.0}
+    assert float(hard[:, 0, 0, 0].mean()) == 0.0
+    assert float(hard[:, 0, 3, 3].mean()) == 1.0

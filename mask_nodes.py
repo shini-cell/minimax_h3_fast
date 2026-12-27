@@ -345,6 +345,80 @@ def _prep_mask_cpu(
                 raise
 
 
+class _TemporalMedianEmitter:
+    """Streaming temporal median filter over [M, H, W] chunks with edge-replicated boundaries."""
+
+    def __init__(self, radius: int, total_frames: int, emit_fn) -> None:
+        self._r = max(1, int(radius))
+        self._total = int(total_frames)
+        self._emit_fn = emit_fn
+        self._buf: list[torch.Tensor] = []
+        self._in_pos = 0
+        self._out_pos = 0
+
+    def _median(self, frames: list[torch.Tensor]) -> torch.Tensor:
+        if len(frames) == 3:
+            a, b, c = frames
+            return torch.maximum(torch.minimum(a, b), torch.minimum(torch.maximum(a, b), c))
+        return torch.median(torch.stack(frames, dim=0), dim=0).values
+
+    def _drain(self, flush: bool) -> None:
+        r = self._r
+        w = 2 * r + 1
+        out_frames: list[torch.Tensor] = []
+        while self._out_pos < self._total:
+            if len(self._buf) < w and not flush:
+                break
+            if not self._buf:
+                break
+            if flush and len(self._buf) < w:
+                # Pad right with the last real frame until window is full.
+                last = self._buf[-1]
+                win = self._buf + [last] * (w - len(self._buf))
+            else:
+                win = self._buf[:w]
+            out_frames.append(self._median(win))
+            self._buf.pop(0)
+            self._out_pos += 1
+        if out_frames:
+            batch = torch.stack(out_frames, dim=0)
+            start = self._out_pos - len(out_frames)
+            self._emit_fn(start, batch)
+
+    def push(self, chunk: torch.Tensor) -> None:
+        n = int(chunk.shape[0])
+        if n <= 0:
+            return
+        for i in range(n):
+            f = chunk[i]
+            if self._in_pos == 0:
+                for _ in range(self._r):
+                    self._buf.append(f)
+            self._buf.append(f)
+            self._in_pos += 1
+        self._drain(flush=False)
+
+    def flush(self) -> None:
+        if self._in_pos > 0:
+            self._drain(flush=True)
+
+
+def _apply_temporal_median(src: torch.Tensor, window: int) -> None:
+    """In-place sliding temporal median across frames [0:N] with edge-replicated boundaries."""
+    n = int(src.shape[0])
+    r = int(window) // 2
+    if r <= 0 or n <= 1:
+        return
+    # Rolling ring avoids allocating a full [N, H, W] copy.
+    def _write(s: int, batch: torch.Tensor) -> None:
+        src[s : s + batch.shape[0]].copy_(batch)
+
+    em = _TemporalMedianEmitter(r, n, _write)
+    for i in range(n):
+        em.push(src[i : i + 1].clone())
+    em.flush()
+
+
 def _prep_mask_cuda(
     src: torch.Tensor,
     out: torch.Tensor | None,
@@ -369,6 +443,7 @@ def _prep_mask_cuda(
     gate_blur: int = 0,
     post_subtract_grow: int = 0,
     post_subtract_blur: int = 0,
+    post_temporal_smooth: int = 0,
     rmk_file=None,
     cov_out: list[float] | None = None,
 ) -> float:
@@ -383,9 +458,29 @@ def _prep_mask_cuda(
     has_prot = bool(prot_inputs) and (subtract_before or subtract_after)
     has_gate = gate_ext is not None and int(gate_ext.shape[0]) > 0
     has_post = post_subtract_grow > 0 or post_subtract_blur > 0
+    ptmed_r = int(post_temporal_smooth) // 2 if post_temporal_smooth > 1 and copy_n > 1 else 0
     mask_sum_t = torch.zeros((), dtype=torch.int64, device=device)
     mask_px = 0
     last_u8_cpu: np.ndarray | None = None
+
+    def _emit_batch(s_idx: int, tf3: torch.Tensor) -> None:
+        nonlocal mask_sum_t, mask_px, last_u8_cpu
+        e_idx = s_idx + int(tf3.shape[0])
+        if cov_out is not None:
+            cov_out.extend((tf3 > 0.5).float().mean(dim=(1, 2)).tolist())
+        if out is not None:
+            out[s_idx:e_idx].copy_(tf3)
+        if rmk_file is not None:
+            if cov_out is None:
+                mask_sum_t += (tf3 > 0.5).sum()
+                mask_px += int(tf3.numel())
+            u8 = tf3.clamp(0.0, 1.0).mul_(255.0).round_().to(torch.uint8)
+            u8_cpu = u8.cpu().contiguous().numpy()
+            rmk_file.write(memoryview(u8_cpu))
+            if e_idx == copy_n and u8_cpu.shape[0] > 0:
+                last_u8_cpu = u8_cpu[-1].copy()
+
+    emitter = _TemporalMedianEmitter(ptmed_r, copy_n, _emit_batch) if ptmed_r > 0 else None
 
     with torch.no_grad():
         for s in range(0, copy_n, chunk):
@@ -487,21 +582,14 @@ def _prep_mask_cuda(
                 tf = _gpu_dilate_blur_4d(tf, post_subtract_grow, post_subtract_blur)
 
             tf3 = tf.squeeze(1)  # [M, out_h, out_w]
-            if cov_out is not None:
-                cov_out.extend((tf3 > 0.5).float().mean(dim=(1, 2)).tolist())
-            if out is not None:
-                out[s:e].copy_(tf3)
-            if rmk_file is not None:
-                if cov_out is None:
-                    mask_sum_t += (tf3 > 0.5).sum()
-                    mask_px += int(tf3.numel())
-                u8 = tf3.clamp(0.0, 1.0).mul_(255.0).round_().to(torch.uint8)
-                u8_cpu = u8.cpu().contiguous().numpy()
-                rmk_file.write(memoryview(u8_cpu))
-                if e == copy_n and u8_cpu.shape[0] > 0:
-                    last_u8_cpu = u8_cpu[-1].copy()
+            if emitter is not None:
+                emitter.push(tf3)
+            else:
+                _emit_batch(s, tf3)
             if pbar is not None:
                 pbar.update_absolute(e, total=copy_n)
+        if emitter is not None:
+            emitter.flush()
 
     if rmk_file is not None and last_u8_cpu is not None and hasattr(rmk_file, "_last_u8"):
         rmk_file._last_u8 = last_u8_cpu
@@ -705,6 +793,7 @@ def prep_mask_single_channel(
     gate_mask: torch.Tensor | None = None,
     gate_grow: int = 0,
     gate_blur: int = 0,
+    post_temporal_smooth: int = 0,
     *,
     _rmk_out_path: str | None = None,
     _pct_out: list[float] | None = None,
@@ -738,6 +827,7 @@ def prep_mask_single_channel(
         and temporal_max <= 1
         and post_subtract_grow <= 0
         and post_subtract_blur <= 0
+        and post_temporal_smooth <= 1
         and extra_mask is None
         and gate_mask is None
         and not need_prot
@@ -850,6 +940,7 @@ def prep_mask_single_channel(
                 gate_blur=gate_blur,
                 post_subtract_grow=post_subtract_grow,
                 post_subtract_blur=post_subtract_blur,
+                post_temporal_smooth=post_temporal_smooth,
                 rmk_file=rmk_proxy,
                 cov_out=cuda_cov,
             )
@@ -915,6 +1006,18 @@ def prep_mask_single_channel(
             try:
                 with open(tmp_cpu, "wb") as fc:
                     fc.write(_RAW_MASK_HEADER.pack(_RAW_MASK_MAGIC, out_n, out_h, out_w))
+                    ptmed_cpu_r = int(post_temporal_smooth) // 2 if post_temporal_smooth > 1 and copy_n > 1 else 0
+
+                    def _emit_cpu_chunk(s_idx: int, c_batch: torch.Tensor) -> None:
+                        nonlocal last_u8_cpu
+                        if _cov_out is not None:
+                            _cov_out.extend((c_batch > 0.5).float().mean(dim=(1, 2)).tolist())
+                        u8_arr = c_batch.clamp(0.0, 1.0).mul_(255.0).round_().to(torch.uint8).contiguous().numpy()
+                        fc.write(memoryview(u8_arr))
+                        if s_idx + int(c_batch.shape[0]) == copy_n and u8_arr.shape[0] > 0:
+                            last_u8_cpu = u8_arr[-1].copy()
+
+                    cpu_emitter = _TemporalMedianEmitter(ptmed_cpu_r, copy_n, _emit_cpu_chunk) if ptmed_cpu_r > 0 else None
                     for s in range(0, copy_n, 16):
                         check_interrupted()
                         e = min(s + 16, copy_n)
@@ -980,13 +1083,13 @@ def prep_mask_single_channel(
                                 c_out.masked_fill_(p_up, 0.0)
                         if post_subtract_grow > 0 or post_subtract_blur > 0:
                             _post_dilate_blur_frames(c_out, clen, post_subtract_grow, post_subtract_blur)
-                        if _cov_out is not None:
-                            _cov_out.extend((c_out > 0.5).float().mean(dim=(1, 2)).tolist())
-                        u8_arr = c_out.clamp_(0.0, 1.0).mul_(255.0).round_().to(torch.uint8).contiguous().numpy()
-                        fc.write(memoryview(u8_arr))
-                        if e == copy_n and u8_arr.shape[0] > 0:
-                            last_u8_cpu = u8_arr[-1].copy()
+                        if cpu_emitter is not None:
+                            cpu_emitter.push(c_out)
+                        else:
+                            _emit_cpu_chunk(s, c_out)
                         pbar.update_absolute(e, total=copy_n)
+                    if cpu_emitter is not None:
+                        cpu_emitter.flush()
                     if out_n > copy_n and last_u8_cpu is not None:
                         mv_last = memoryview(last_u8_cpu)
                         for _ in range(out_n - copy_n):
@@ -1061,6 +1164,9 @@ def prep_mask_single_channel(
 
             if post_subtract_grow > 0 or post_subtract_blur > 0:
                 _post_dilate_blur_frames(out, copy_n, post_subtract_grow, post_subtract_blur)
+
+            if post_temporal_smooth > 1 and copy_n > 1:
+                _apply_temporal_median(out[:copy_n], post_temporal_smooth)
 
             if _cov_out is not None:
                 for s in range(0, copy_n, 16):
@@ -1686,6 +1792,14 @@ class MaskPrepFast(io.ComfyNode):
                     advanced=True,
                     tooltip="When save_mask_path is on, write .rmk directly and return a 1x1x1 stub mask to save 0.5-1.8 GiB RAM (wire mask_path to downstream nodes).",
                 ),
+                io.Int.Input(
+                    "post_temporal_smooth",
+                    default=0,
+                    min=0,
+                    max=7,
+                    optional=True,
+                    tooltip="Temporal median window applied after protect subtraction and post_subtract_grow/blur to stop 1-frame edge jitter and specks (0 = off, 3 = prev/cur/next).",
+                ),
             ],
             hidden=[io.Hidden.unique_id],
             outputs=[
@@ -1721,6 +1835,7 @@ class MaskPrepFast(io.ComfyNode):
         gate_grow: int = 0,
         gate_blur: int = 0,
         skip_mask_tensor: bool = False,
+        post_temporal_smooth: int = 0,
     ) -> io.NodeOutput:
         t0 = time.perf_counter()
         eff_skip_tensor = bool(skip_mask_tensor)
@@ -1758,6 +1873,7 @@ class MaskPrepFast(io.ComfyNode):
             gate_mask=gate_mask,
             gate_grow=gate_grow,
             gate_blur=gate_blur,
+            post_temporal_smooth=post_temporal_smooth,
             _rmk_out_path=mask_path or None,
             _pct_out=pct_out,
             _cov_out=cov_out,

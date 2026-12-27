@@ -361,6 +361,7 @@ def _reduce_mask_tensor_or_path(
     grow_temporal: int,
     grow_temp_mode: str,
     target_thw: tuple[int, int, int] | None = None,
+    binarize_threshold: float = 0.0,
 ) -> torch.Tensor | None:
     """Resolve mask_path (preferred) or mask tensor and reduce to latent noise_mask [T_lat, H_lat, W_lat]."""
     raw_path = str(mask_path).strip() if mask_path else ""
@@ -473,6 +474,8 @@ def _reduce_mask_tensor_or_path(
             else:
                 pad = reduced[-1:].expand(target_t - reduced.shape[0], -1, -1)
                 reduced = torch.cat([reduced, pad], dim=0)
+    if binarize_threshold > 0.0:
+        reduced = (reduced >= float(binarize_threshold)).to(reduced.dtype)
     return reduced
 
 
@@ -594,6 +597,16 @@ class MiniMaxH3InpaintLatentFast(io.ComfyNode):
                     advanced=True,
                     tooltip="Direction of grow_temporal ('chunks' grows by whole VAE encoder chunks).",
                 ),
+                io.Float.Input(
+                    "binarize_threshold",
+                    default=0.0,
+                    min=0.0,
+                    max=1.0,
+                    step=0.05,
+                    optional=True,
+                    advanced=True,
+                    tooltip="Snap latent noise_mask to 0/1 at this threshold to stop partial-noise mushy halos (0 = off, try 0.3-0.5).",
+                ),
             ],
             outputs=[
                 io.Latent.Output(display_name="latent", tooltip="Inpaint-masked AV (or plain video) latent for sampling."),
@@ -615,6 +628,7 @@ class MiniMaxH3InpaintLatentFast(io.ComfyNode):
         grow_spatial: int = 0,
         grow_temporal: int = 0,
         grow_temp_mode: str = "both",
+        binarize_threshold: float = 0.0,
     ) -> io.NodeOutput:
         if not enable:
             return io.NodeOutput(av_latent)
@@ -636,6 +650,7 @@ class MiniMaxH3InpaintLatentFast(io.ComfyNode):
             grow_temporal=grow_temporal,
             grow_temp_mode=grow_temp_mode,
             target_thw=target_thw,
+            binarize_threshold=binarize_threshold,
         )
         if reduced is None:
             return io.NodeOutput(av_latent)

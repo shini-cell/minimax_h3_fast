@@ -982,3 +982,85 @@ def test_stream_decode_encodes_audio_at_most_once(tmp_path: Path, monkeypatch: p
     )
     assert out_mp4.is_file()
     assert calls["n"] == 1
+
+
+def test_local_ring_color_match_and_ema_smoothing():
+    from stream_decode import match_color_unmasked
+
+    # Far background is dark blue (0.05); ring right around the mask is bright warm skin (0.8, 0.6, 0.5).
+    src = torch.full((2, 64, 64, 3), 0.05, dtype=torch.float32)
+    src[:, 16:48, 16:48, 0] = 0.80
+    src[:, 16:48, 16:48, 1] = 0.60
+    src[:, 16:48, 16:48, 2] = 0.50
+    # Add tiny local variation so std > 1e-4
+    noise = torch.linspace(-0.02, 0.02, 32).view(1, 1, 32, 1)
+    src[:, 16:48, 16:48, :] += noise
+
+    # Generated block is shifted -0.20 in luminance inside & around the mask.
+    gen = (src - 0.20).clamp(0.0, 1.0)
+    mask = torch.zeros((2, 64, 64), dtype=torch.float32)
+    mask[:, 24:40, 24:40] = 1.0
+
+    # Global mixes dark background (0.05) + warm skin; local_ring uses ONLY the warm ring!
+    glob = match_color_unmasked(gen, src, mask, strength=1.0, local_ring=False)
+    ema: dict[str, torch.Tensor] = {}
+    loc = match_color_unmasked(gen, src, mask, strength=1.0, local_ring=True, ring_radius=8, ema_state=ema)
+    assert "scale" in ema and "bias" in ema
+    err_glob = float((glob[:, 24:40, 24:40] - src[:, 24:40, 24:40]).abs().mean())
+    err_loc = float((loc[:, 24:40, 24:40] - src[:, 24:40, 24:40]).abs().mean())
+    assert err_loc < 0.02
+    assert err_loc < err_glob
+
+
+def test_blend_2band_laplacian_identity_and_tight_hf():
+    from stream_decode import blend_2band_laplacian
+
+    src = torch.zeros((1, 64, 64, 3), dtype=torch.float32)
+    src[:, :, 32:, :] = 1.0  # sharp high-freq edge in src
+    blk = torch.full((1, 64, 64, 3), 0.3, dtype=torch.float32)
+
+    m_zero = torch.zeros((1, 64, 64), dtype=torch.float32)
+    m_one = torch.ones((1, 64, 64), dtype=torch.float32)
+    assert torch.allclose(blend_2band_laplacian(src, blk, m_zero, band_radius=8), src, atol=1e-5)
+    assert torch.allclose(blend_2band_laplacian(src, blk, m_one, band_radius=8), blk, atol=1e-5)
+
+    # At m=0.7 (past midpoint), hf_sharpness=4.0 forces m_high=1.0 so blk's HF replaces src's HF cleanly.
+    m_mid = torch.full((1, 64, 64), 0.7, dtype=torch.float32)
+    out_2b = blend_2band_laplacian(src, blk, m_mid, band_radius=8, hf_sharpness=4.0)
+    # In the ramp midpoint (0.7), high-freq jump from src should be eliminated inside out_2b.
+    jump_src = float((src[0, 32, 32, 0] - src[0, 32, 31, 0]).abs())
+    jump_2b = float((out_2b[0, 32, 32, 0] - out_2b[0, 32, 31, 0]).abs())
+    assert jump_2b < 0.05 * jump_src
+
+
+def test_stream_decode_validates_new_modes_and_runs_end_to_end(tmp_path: Path):
+    vae, _ = _make_fake_sol_vae((0.7, 0.5, 0.4), block_frames=(4,))
+    z_vid = torch.zeros((1, 24, 2, 4, 4), dtype=torch.float32)
+    src = torch.full((4, 64, 64, 3), 0.5, dtype=torch.float32)
+    mask = torch.zeros((4, 64, 64), dtype=torch.float32)
+    mask[:, 16:48, 16:48] = 1.0
+
+    with pytest.raises(ValueError, match="color_match_mode"):
+        stream_decode_composite_save(vae, {"samples": z_vid}, str(tmp_path / "b1.mp4"), 24.0, color_match_mode="bad")
+    with pytest.raises(ValueError, match="blend_mode"):
+        stream_decode_composite_save(vae, {"samples": z_vid}, str(tmp_path / "b2.mp4"), 24.0, blend_mode="bad")
+
+    out_mp4 = tmp_path / "upgraded.mp4"
+    _, written = stream_decode_composite_save(
+        vae=vae,
+        samples={"samples": z_vid},
+        out_path=str(out_mp4),
+        fps=24.0,
+        codec="h264-8bit",
+        orig_frames=4,
+        source_video=src,
+        mask=mask,
+        color_match=True,
+        color_match_mode="local_ring",
+        blend_mode="laplacian_2band",
+        blend_band_radius=8,
+        blend_hf_sharpness=4.0,
+        save_metadata=False,
+        anti_brick=False,
+    )
+    assert written == 4 and out_mp4.is_file()

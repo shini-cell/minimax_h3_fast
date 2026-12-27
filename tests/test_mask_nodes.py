@@ -1134,3 +1134,57 @@ def test_maskprep_exact_half_and_tail_pad_pct_qa_parity(tmp_path: Path, monkeypa
     )
     assert len(cov_pad) == 6
     assert pct_pad == [sum(cov_pad) / len(cov_pad) * 100.0]
+
+
+def test_post_temporal_smooth_kills_blip_and_dropout_cpu_and_cuda(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    import comfy.model_management as mm
+    import mask_nodes
+
+    # 5 frames: f2 has a 1-frame speck blip AND a 1-frame dropout hole.
+    m = torch.zeros((5, 32, 32), dtype=torch.float32)
+    m[:, 8:16, 8:16] = 1.0  # persistent square
+    m[2, 8:16, 8:16] = 0.0  # 1-frame dropout
+    m[2, 24:28, 24:28] = 1.0  # 1-frame speck blip
+
+    orig_dev = mm.get_torch_device
+    # CPU non-streaming
+    monkeypatch.setattr(mm, "get_torch_device", lambda: torch.device("cpu"))
+    out_cpu = mask_nodes.prep_mask_single_channel(m, post_temporal_smooth=3)
+    assert float(out_cpu[2, 8:16, 8:16].mean()) == 1.0
+    assert float(out_cpu[2, 24:28, 24:28].mean()) == 0.0
+    assert torch.equal(out_cpu[0], out_cpu[1])
+
+    # CPU streaming (.rmk)
+    rmk_cpu = tmp_path / "ptmed_cpu.rmk"
+    cov_cpu: list[float] = []
+    stub = mask_nodes.prep_mask_single_channel(
+        m, target_frames=6, post_temporal_smooth=3,
+        _rmk_out_path=str(rmk_cpu), skip_out_tensor=True, _cov_out=cov_cpu,
+    )
+    assert stub.shape == (1, 1, 1)
+    assert len(cov_cpu) == 6
+    reader = mask_nodes.RawMaskReader(str(rmk_cpu))
+    try:
+        arr = reader.read_chunk(6)
+    finally:
+        reader.close()
+    assert float(arr[2, 8:16, 8:16].mean()) == 1.0
+    assert float(arr[2, 24:28, 24:28].mean()) == 0.0
+    assert torch.equal(arr[5], arr[4])  # tail-padded from filtered last frame
+
+    # Window=5 kills 2-frame blip? (5 frames: [0,0,1,1,0] -> median at t=2 is 0!)
+    m5 = torch.zeros((5, 16, 16), dtype=torch.float32)
+    m5[2:4, 4:8, 4:8] = 1.0
+    out_w5 = mask_nodes.prep_mask_single_channel(m5, post_temporal_smooth=5)
+    assert float(out_w5[2, 4:8, 4:8].mean()) == 0.0
+
+    # CUDA streaming parity if available
+    monkeypatch.setattr(mm, "get_torch_device", orig_dev)
+    if torch.cuda.is_available():
+        rmk_cu = tmp_path / "ptmed_cu.rmk"
+        out_cu = mask_nodes.prep_mask_single_channel(m, post_temporal_smooth=3, _rmk_out_path=str(rmk_cu))
+        assert torch.allclose(out_cu, out_cpu, atol=1e-5)
+
+    # Confirm post_temporal_smooth sits at end of schema inputs (no positional shift)
+    schema = mask_nodes.MaskPrepFast.define_schema()
+    assert schema.inputs[-1].id == "post_temporal_smooth"
