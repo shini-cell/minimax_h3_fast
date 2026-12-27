@@ -1673,9 +1673,12 @@ def test_fast_ref_inpaint_fill_grey_streamed_and_cache_isolated(tmp_path: Path):
             ref_video_0_path=str(vp), ref_video_0_fps=24.0, ref_video_0_orig_frames=22,
             inpaint_mask_path=str(rmk), inpaint_fill_grey=True,
         )
-        # Cache missed because grey_fill signature changed, VAE received exact neutral grey (0.0 in [-1, 1])!
+        # <Video 1> ref_blocks hits unmasked cache; only inpaint_latent encodes with neutral grey (0.0 in [-1, 1])!
         assert len(vae.first_stage_model.means) == 2
         assert max(vae.first_stage_model.means) == pytest.approx(0.0, abs=1e-6)
+        raw_ref = out_raw[0][0][1]["minimax_refs"][0]["latent"]
+        grey_ref = out_grey[0][0][1]["minimax_refs"][0]["latent"]
+        assert torch.equal(raw_ref, grey_ref)
         assert not torch.equal(out_raw[2]["samples"], out_grey[2]["samples"])
         # Qwen3-VL still received the real red video (R >> G).
         assert float(seen_qwen[0][..., 0].mean()) > 0.8 and float(seen_qwen[0][..., 1].mean()) < 0.2

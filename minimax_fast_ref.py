@@ -1784,14 +1784,14 @@ class MiniMaxH3ReferenceToVideoFast(io.ComfyNode):
                     force_input=True,
                     optional=True,
                     advanced=True,
-                    tooltip="Optional .rmk mask path from Prep Mask (Fast) used only when inpaint_fill_grey is on (Qwen3-VL still sees the real unmasked video).",
+                    tooltip="Optional .rmk mask path from Prep Mask (Fast) used only when inpaint_fill_grey is on (fills inpaint_latent only; <Video 1> ref and Qwen3-VL stay unmasked).",
                 ),
                 io.Boolean.Input(
                     "inpaint_fill_grey",
                     default=False,
                     optional=True,
                     advanced=True,
-                    tooltip="Fill masked pixels with neutral mid-grey (0.5) before Video VAE encode to stop old garment color/pattern bleed (Qwen3-VL still sees real src).",
+                    tooltip="Fill masked pixels with neutral mid-grey (0.5) on inpaint_latent only to reduce border bleed. Keeps <Video 1> ref and Qwen3-VL unmasked so ref2va keeps motion and garment grounding.",
                 ),
             ],
             outputs=[
@@ -2037,11 +2037,17 @@ class MiniMaxH3ReferenceToVideoFast(io.ComfyNode):
         ref_blocks = []
         first_video_latent = None
         seen_first_video = False
+        raw_fill_path = str(inpaint_mask_path).strip() if (inpaint_fill_grey and inpaint_mask_path) else ""
+        fill_mask_sig = _mask_file_sig(raw_fill_path) if raw_fill_path else None
+        active_fill_mask_path: str | None = raw_fill_path if fill_mask_sig is not None else None
+        if raw_fill_path and fill_mask_sig is None:
+            logger.warning("[MiniMaxH3ReferenceToVideoFast] inpaint_mask_path missing (%s); encoding without grey fill.", raw_fill_path)
+
         extra_inpaint_job = 0
         for item in pending_vae:
             if item[0] in ("video", "video_stream"):
                 _, _, _, _, _, cw, ch = item
-                extra_inpaint_job = int(encode_inpaint_latent and (cw, ch) != (width, height))
+                extra_inpaint_job = int(encode_inpaint_latent and ((cw, ch) != (width, height) or active_fill_mask_path is not None))
                 break
         total_vae_jobs = max(1, len(pending_vae) + extra_inpaint_job)
         vae_job_idx = 0
@@ -2072,12 +2078,6 @@ class MiniMaxH3ReferenceToVideoFast(io.ComfyNode):
                 fp_memo[did] = fp
             return fp
 
-        raw_fill_path = str(inpaint_mask_path).strip() if (inpaint_fill_grey and inpaint_mask_path) else ""
-        fill_mask_sig = _mask_file_sig(raw_fill_path) if raw_fill_path else None
-        active_fill_mask_path: str | None = raw_fill_path if fill_mask_sig is not None else None
-        if raw_fill_path and fill_mask_sig is None:
-            logger.warning("[MiniMaxH3ReferenceToVideoFast] inpaint_mask_path missing (%s); encoding without grey fill.", raw_fill_path)
-
         if vae is not None:
             pre_seen_first_video = False
             for idx, item in enumerate(pending_vae):
@@ -2096,16 +2096,10 @@ class MiniMaxH3ReferenceToVideoFast(io.ComfyNode):
                 elif kind in ("video", "video_stream"):
                     _, data, lh, lw, audio, cw, ch = item
                     rmode = "stream_bicubic" if kind == "video_stream" else resize_mode
-                    use_fill_sig = fill_mask_sig if not pre_seen_first_video else None
                     if isinstance(data, dict):
-                        fp = hashlib.blake2b(repr((source_keys.get(id(data)), data["n"], data["vh"], data["vw"], use_fill_sig)).encode(), digest_size=16).hexdigest()
+                        fp = hashlib.blake2b(repr((source_keys.get(id(data)), data["n"], data["vh"], data["vw"])).encode(), digest_size=16).hexdigest()
                     else:
-                        base_fp = _memo_fp(data)
-                        fp = (
-                            hashlib.blake2b(repr((base_fp, use_fill_sig)).encode(), digest_size=16).hexdigest()
-                            if use_fill_sig is not None
-                            else base_fp
-                        )
+                        fp = _memo_fp(data)
                     key = _vae_cache_key("video", data, cw, ch, vae, vae_tiling, vae_fp16_accum, fingerprint=fp, resize_mode=rmode)
                     hit = _vae_cache_get(key, vae)
                     cached_results[(idx, "main")] = (key, hit)
@@ -2117,8 +2111,13 @@ class MiniMaxH3ReferenceToVideoFast(io.ComfyNode):
                         missing_items.append(("video", data, ch // 16, cw // 16))
                     if not pre_seen_first_video:
                         pre_seen_first_video = True
-                        if (cw, ch) != (width, height) and encode_inpaint_latent:
-                            ikey = _vae_cache_key("video", data, width, height, vae, vae_tiling, vae_fp16_accum, fingerprint=fp, resize_mode=rmode)
+                        if encode_inpaint_latent and ((cw, ch) != (width, height) or fill_mask_sig is not None):
+                            ifp = (
+                                hashlib.blake2b(repr((fp, fill_mask_sig)).encode(), digest_size=16).hexdigest()
+                                if fill_mask_sig is not None
+                                else fp
+                            )
+                            ikey = _vae_cache_key("video", data, width, height, vae, vae_tiling, vae_fp16_accum, fingerprint=ifp, resize_mode=rmode)
                             ihit = _vae_cache_get(ikey, vae)
                             cached_results[(idx, "inpaint")] = (ikey, ihit)
                             cache_total += 1
@@ -2159,19 +2158,18 @@ class MiniMaxH3ReferenceToVideoFast(io.ComfyNode):
                     _, data, lh, lw, audio, cw, ch = item
                     job_end = _next_vae_range()
                     key, hit = cached_results[(idx, "main")]
-                    vid_fill_path = active_fill_mask_path if not seen_first_video else None
                     if hit is not None:
                         z = hit
                     elif kind == "video_stream":
-                        z = _encode_video_streamed_chunked(vae, data, cw, ch, stats=stats, fill_mask_path=vid_fill_path)
+                        z = _encode_video_streamed_chunked(vae, data, cw, ch, stats=stats)
                         _vae_cache_put(key, vae, z)
                     else:
-                        z = _encode_video_resized_chunked(vae, data, cw, ch, stats=stats, resize_mode=resize_mode, fill_mask_path=vid_fill_path)
+                        z = _encode_video_resized_chunked(vae, data, cw, ch, stats=stats, resize_mode=resize_mode)
                         _vae_cache_put(key, vae, z)
                     _progress_tick(stats, job_end)
                     if not seen_first_video:
                         seen_first_video = True
-                        if (cw, ch) == (width, height):
+                        if (cw, ch) == (width, height) and active_fill_mask_path is None:
                             first_video_latent = z
                         elif encode_inpaint_latent:
                             job_end = _next_vae_range()
@@ -2179,10 +2177,10 @@ class MiniMaxH3ReferenceToVideoFast(io.ComfyNode):
                             if ihit is not None:
                                 first_video_latent = ihit
                             elif kind == "video_stream":
-                                first_video_latent = _encode_video_streamed_chunked(vae, data, width, height, stats=stats, fill_mask_path=vid_fill_path)
+                                first_video_latent = _encode_video_streamed_chunked(vae, data, width, height, stats=stats, fill_mask_path=active_fill_mask_path)
                                 _vae_cache_put(ikey, vae, first_video_latent)
                             else:
-                                first_video_latent = _encode_video_resized_chunked(vae, data, width, height, stats=stats, resize_mode=resize_mode, fill_mask_path=vid_fill_path)
+                                first_video_latent = _encode_video_resized_chunked(vae, data, width, height, stats=stats, resize_mode=resize_mode, fill_mask_path=active_fill_mask_path)
                                 _vae_cache_put(ikey, vae, first_video_latent)
                             _progress_tick(stats, job_end)
                     audio_latent, ref_audio_t = (None, 0)
