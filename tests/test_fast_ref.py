@@ -805,6 +805,7 @@ def test_fast_ref_v3_visibility_and_tooltips():
         "vae_tiling", "vae_fp16_accum", "vae_tile_batch",
         "resize_mode", "encode_inpaint_latent",
         "ref_video_0_fps", "ref_video_0_skip_first_frames", "ref_video_0_orig_frames",
+        "inpaint_mask_path", "inpaint_fill_grey",
     }
     assert {k for k, v in inputs.items() if getattr(v, "advanced", False)} == advanced
     assert "Option A" not in (inputs["encode_inpaint_latent"].tooltip or "")
@@ -1599,3 +1600,84 @@ def test_vit_batch_dedup_and_ref_image_source_key(monkeypatch: pytest.MonkeyPatc
         assert getattr(img_item["data"], "_minimax_source_key", None) == (("img_file", 123), "img", 64, 64, "gpu_bicubic")
     finally:
         minimax_fast_ref._clear_qwen_vit_cache()
+
+
+def test_fast_ref_inpaint_fill_grey_streamed_and_cache_isolated(tmp_path: Path):
+    import subprocess
+    from _ffmpeg import find_ffmpeg, make_probe_image
+    from mask_nodes import write_raw_mask_u8
+
+    vp = tmp_path / "src_red.mp4"
+    subprocess.run([
+        find_ffmpeg(), "-v", "error", "-y",
+        "-f", "lavfi", "-i", "color=c=red:s=64x64:d=1.0:r=24",
+        "-frames:v", "22", "-c:v", "libx264", "-pix_fmt", "yuv420p", str(vp),
+    ], check=True)
+    # Full mask == 1.0 -> every pixel filled to mid-grey (0.5 in [0,1] -> 0.0 in [-1,1]).
+    rmk = tmp_path / "full.rmk"
+    write_raw_mask_u8(torch.ones((22, 64, 64), dtype=torch.float32), str(rmk))
+
+    seen_qwen = []
+    class _Clip:
+        def tokenize(self, text, minimax_ref_items=None):
+            seen_qwen.extend([it["data"].clone() for it in (minimax_ref_items or []) if it["type"] == "video"])
+            return {"text": text}
+        def load_model(self, tokens=None):
+            return None
+        def encode_from_tokens_scheduled(self, tokens):
+            return [[torch.zeros((1, 4, 8)), {"minimax_h3_text_source": {"clip": self}}]]
+
+    class _FSM:
+        clip_length = 17
+        token_drop = 3
+        latents_mean = torch.zeros((24,))
+        latents_std = torch.ones((24,))
+        def __init__(self):
+            self.means = []
+        def _normalize_pixels(self, x):
+            return x
+        def _adaptive_encode(self, x):
+            self.means.append(float(x.abs().mean().item()))
+            return torch.full((x.shape[0], 48, 5, x.shape[3] // 16, x.shape[4] // 16), float(x.mean().item()))
+
+    class _VAE:
+        def __init__(self):
+            self.first_stage_model = _FSM()
+            self.device = torch.device("cpu")
+            self.output_device = torch.device("cpu")
+            self.vae_dtype = torch.float32
+            self.disable_offload = False
+            self.patcher = SimpleNamespace()
+        def process_input(self, x):
+            return x * 2.0 - 1.0
+        def vae_output_dtype(self):
+            return torch.float32
+
+    minimax_fast_ref._clear_vae_latent_cache()
+    try:
+        vae = _VAE()
+        out_raw = MiniMaxH3ReferenceToVideoFast.execute(
+            clip=_Clip(), prompt="t", width=64, height=64, length=22, vae=vae,
+            ref_videos={"ref_video_0": make_probe_image()},
+            ref_video_0_path=str(vp), ref_video_0_fps=24.0, ref_video_0_orig_frames=22,
+            inpaint_mask_path=str(rmk), inpaint_fill_grey=False,
+        )
+        raw_abs = max(vae.first_stage_model.means)
+        assert raw_abs > 0.5  # red video in [-1, 1]
+
+        vae.first_stage_model.means.clear()
+        seen_qwen.clear()
+        out_grey = MiniMaxH3ReferenceToVideoFast.execute(
+            clip=_Clip(), prompt="t", width=64, height=64, length=22, vae=vae,
+            ref_videos={"ref_video_0": make_probe_image()},
+            ref_video_0_path=str(vp), ref_video_0_fps=24.0, ref_video_0_orig_frames=22,
+            inpaint_mask_path=str(rmk), inpaint_fill_grey=True,
+        )
+        # Cache missed because grey_fill signature changed, VAE received exact neutral grey (0.0 in [-1, 1])!
+        assert len(vae.first_stage_model.means) == 2
+        assert max(vae.first_stage_model.means) == pytest.approx(0.0, abs=1e-6)
+        assert not torch.equal(out_raw[2]["samples"], out_grey[2]["samples"])
+        # Qwen3-VL still received the real red video (R >> G).
+        assert float(seen_qwen[0][..., 0].mean()) > 0.8 and float(seen_qwen[0][..., 1].mean()) < 0.2
+    finally:
+        minimax_fast_ref._clear_vae_latent_cache()

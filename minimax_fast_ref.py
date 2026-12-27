@@ -1422,16 +1422,74 @@ def _decode_qwen_video_subset(
     return out
 
 
-def _encode_video_streamed_chunked(vae, spec: dict, cw: int, ch: int, stats=None) -> torch.Tensor:
+def _read_grey_fill_mask(mask_reader, count: int, h: int, w: int, device: torch.device | None = None) -> torch.Tensor:
+    """Read `count` mask frames from RawMaskReader and return bool [count, h, w] (> 0.5)."""
+    m = mask_reader.read_chunk(count)
+    if device is not None:
+        m = m.to(device=device)
+    if (int(m.shape[1]), int(m.shape[2])) != (h, w):
+        m = F.interpolate(m.unsqueeze(1), size=(h, w), mode="bilinear", align_corners=False).squeeze(1)
+    return m > 0.5
+
+
+def _mask_file_sig(path: str) -> tuple[str, int, int] | None:
+    try:
+        st = os.stat(path)
+    except OSError:
+        return None
+    return (os.path.abspath(path), int(st.st_size), int(st.st_mtime_ns))
+
+
+def _open_mask_reader(mask_path: str | None):
+    if not mask_path:
+        return None
+    if __package__:
+        from .mask_nodes import RawMaskReader
+    else:
+        from mask_nodes import RawMaskReader
+    return RawMaskReader(str(mask_path))
+
+
+def _encode_video_streamed_chunked(
+    vae,
+    spec: dict,
+    cw: int,
+    ch: int,
+    stats=None,
+    fill_mask_path: str | None = None,
+) -> torch.Tensor:
     """Stream 17-frame chunks from ffmpeg directly at (cw, ch) into MiniMaxH3VideoVAE."""
     fsm = getattr(vae, "first_stage_model", None)
     cap_n = min(int(spec["orig_n"]), int(spec["n"])) if int(spec["orig_n"]) > 0 else int(spec["n"])
-    if (
-        fsm is None
-        or not hasattr(fsm, "_adaptive_encode")
-        or not hasattr(fsm, "_normalize_pixels")
-        or not hasattr(fsm, "clip_length")
-    ):
+    mask_reader = _open_mask_reader(fill_mask_path)
+    try:
+        if (
+            fsm is None
+            or not hasattr(fsm, "_adaptive_encode")
+            or not hasattr(fsm, "_normalize_pixels")
+            or not hasattr(fsm, "clip_length")
+        ):
+            with FfmpegFrameReader(
+                spec["path"],
+                cw,
+                ch,
+                fps=spec["fps"],
+                skip_first_frames=spec["skip"],
+                frame_load_cap=cap_n,
+                scale_flags="bicubic",
+            ) as reader:
+                frames = reader.read_chunk(int(spec["n"]))
+            if mask_reader is not None:
+                m_bin = _read_grey_fill_mask(mask_reader, int(frames.shape[0]), int(frames.shape[1]), int(frames.shape[2]))
+                frames = frames.clone()
+                frames.masked_fill_(m_bin.unsqueeze(-1), 0.5)
+            return vae.encode(frames)
+
+        clip_len = int(fsm.clip_length)
+        total_n = int(spec["n"])
+        n_chunks = max(1, math.ceil(total_n / clip_len))
+        outer_range = stats.get("vae_job_range") if isinstance(stats, dict) else None
+        z_list = []
         with FfmpegFrameReader(
             spec["path"],
             cw,
@@ -1441,37 +1499,26 @@ def _encode_video_streamed_chunked(vae, spec: dict, cw: int, ch: int, stats=None
             frame_load_cap=cap_n,
             scale_flags="bicubic",
         ) as reader:
-            frames = reader.read_chunk(int(spec["n"]))
-        return vae.encode(frames)
-
-    clip_len = int(fsm.clip_length)
-    total_n = int(spec["n"])
-    n_chunks = max(1, math.ceil(total_n / clip_len))
-    outer_range = stats.get("vae_job_range") if isinstance(stats, dict) else None
-    z_list = []
-    with FfmpegFrameReader(
-        spec["path"],
-        cw,
-        ch,
-        fps=spec["fps"],
-        skip_first_frames=spec["skip"],
-        frame_load_cap=cap_n,
-        scale_flags="bicubic",
-    ) as reader:
-        for i in range(n_chunks):
-            _check_interrupted()
-            if outer_range is not None and isinstance(stats, dict):
-                j0, j1 = outer_range
-                stats["vae_range"] = (j0 + (j1 - j0) * i / n_chunks, j0 + (j1 - j0) * (i + 1) / n_chunks)
-            rem = min(clip_len, total_n - i * clip_len)
-            chunk_hwc = reader.read_chunk(rem)
-            clip_x = chunk_hwc.movedim(-1, 1).movedim(1, 0).unsqueeze(0)
-            clip_x = vae.process_input(clip_x).to(device=vae.device, dtype=vae.vae_dtype)
-            if clip_x.shape[2] < clip_len:
-                pad_frames = clip_x[:, :, -1:].repeat(1, 1, clip_len - clip_x.shape[2], 1, 1)
-                clip_x = torch.cat([clip_x, pad_frames], dim=2)
-            z_list.append(fsm._adaptive_encode(fsm._normalize_pixels(clip_x)))
-            del chunk_hwc, clip_x
+            for i in range(n_chunks):
+                _check_interrupted()
+                if outer_range is not None and isinstance(stats, dict):
+                    j0, j1 = outer_range
+                    stats["vae_range"] = (j0 + (j1 - j0) * i / n_chunks, j0 + (j1 - j0) * (i + 1) / n_chunks)
+                rem = min(clip_len, total_n - i * clip_len)
+                chunk_hwc = reader.read_chunk(rem)
+                if mask_reader is not None:
+                    m_bin = _read_grey_fill_mask(mask_reader, int(chunk_hwc.shape[0]), int(chunk_hwc.shape[1]), int(chunk_hwc.shape[2]))
+                    chunk_hwc = chunk_hwc.masked_fill(m_bin.unsqueeze(-1), 0.5)
+                clip_x = chunk_hwc.movedim(-1, 1).movedim(1, 0).unsqueeze(0)
+                clip_x = vae.process_input(clip_x).to(device=vae.device, dtype=vae.vae_dtype)
+                if clip_x.shape[2] < clip_len:
+                    pad_frames = clip_x[:, :, -1:].repeat(1, 1, clip_len - clip_x.shape[2], 1, 1)
+                    clip_x = torch.cat([clip_x, pad_frames], dim=2)
+                z_list.append(fsm._adaptive_encode(fsm._normalize_pixels(clip_x)))
+                del chunk_hwc, clip_x
+    finally:
+        if mask_reader is not None:
+            mask_reader.close()
 
     moments = torch.cat(z_list, dim=2)
     del z_list
@@ -1484,17 +1531,33 @@ def _encode_video_streamed_chunked(vae, spec: dict, cw: int, ch: int, stats=None
     return z.to(vae.output_device).to(dtype=vae.vae_output_dtype())
 
 
-def _encode_video_resized_chunked(vae, video_frames, cw, ch, stats=None, resize_mode="gpu_bicubic"):
+def _encode_video_resized_chunked(
+    vae,
+    video_frames,
+    cw,
+    ch,
+    stats=None,
+    resize_mode="gpu_bicubic",
+    fill_mask_path: str | None = None,
+):
     """Encode video_frames at target (cw, ch), resizing per 17-frame chunk inside encode_temporal
     to avoid pre-allocating a full resized video tensor.
     """
     is_native = video_frames.shape[2] == cw and video_frames.shape[1] == ch
     fsm = getattr(vae, "first_stage_model", None)
     if fsm is None or not hasattr(fsm, "encode_temporal"):
-        if is_native:
-            return vae.encode(video_frames)
-        return vae.encode(_resize_fast(video_frames, cw, ch, mode=resize_mode, chunk_size=17))
-    if is_native and not (isinstance(stats, dict) and stats.get("vae_job_range") is not None):
+        frames = video_frames if is_native else _resize_fast(video_frames, cw, ch, mode=resize_mode, chunk_size=17)
+        if fill_mask_path:
+            mr = _open_mask_reader(fill_mask_path)
+            try:
+                assert mr is not None
+                m_bin = _read_grey_fill_mask(mr, int(frames.shape[0]), int(frames.shape[1]), int(frames.shape[2]))
+                frames = frames.clone()
+                frames.masked_fill_(m_bin.unsqueeze(-1), 0.5)
+            finally:
+                mr.close()
+        return vae.encode(frames)
+    if is_native and not fill_mask_path and not (isinstance(stats, dict) and stats.get("vae_job_range") is not None):
         return vae.encode(video_frames)
 
     saved_encode_temporal = _save_instance_attr(fsm, "encode_temporal")
@@ -1505,38 +1568,50 @@ def _encode_video_resized_chunked(vae, video_frames, cw, ch, stats=None, resize_
         z_list = []
         n_chunks = max(1, math.ceil(x.shape[2] / self.clip_length))
         outer_range = stats.get("vae_job_range") if isinstance(stats, dict) else None
-        for i in range(n_chunks):
-            _check_interrupted()
-            if outer_range is not None:
-                j0, j1 = outer_range
-                stats["vae_range"] = (j0 + (j1 - j0) * i / n_chunks, j0 + (j1 - j0) * (i + 1) / n_chunks)
-            clip_x = x[:, :, i * self.clip_length:(i + 1) * self.clip_length, :, :].to(device)
-            if clip_x.shape[2] < self.clip_length:
-                pad_frames = clip_x[:, :, -1:].repeat(1, 1, self.clip_length - clip_x.shape[2], 1, 1)
-                clip_x = torch.cat([clip_x, pad_frames], dim=2)
-            b, c, t, h, w = clip_x.shape
-            if h != ch or w != cw:
-                if resize_mode == "cpu_lanczos":
-                    # vae.process_input already mapped [0, 1] -> [-1, 1], while _resize (PIL Lanczos) expects [0, 1].
-                    hwc = clip_x.permute(0, 2, 3, 4, 1).reshape(b * t, h, w, c).float().add(1.0).mul_(0.5).cpu()
-                    resized = (
-                        _resize(hwc, cw, ch, "disabled")
-                        .mul_(2.0)
-                        .sub_(1.0)
-                        .clamp_(-1.0, 1.0)
-                        .to(device=clip_x.device, dtype=clip_x.dtype)
-                    )
-                    clip_x = resized.reshape(b, t, ch, cw, c).permute(0, 4, 1, 2, 3)
-                else:
-                    resized = F.interpolate(
-                        clip_x.permute(0, 2, 1, 3, 4).reshape(b * t, c, h, w).float(),
-                        size=(ch, cw),
-                        mode="bicubic",
-                        align_corners=False,
-                        antialias=True,
-                    ).clamp_(-1.0, 1.0).to(dtype=clip_x.dtype)
-                    clip_x = resized.reshape(b, t, c, ch, cw).permute(0, 2, 1, 3, 4)
-            z_list.append(self._adaptive_encode(self._normalize_pixels(clip_x)))
+        mr = _open_mask_reader(fill_mask_path)
+        try:
+            for i in range(n_chunks):
+                _check_interrupted()
+                if outer_range is not None:
+                    j0, j1 = outer_range
+                    stats["vae_range"] = (j0 + (j1 - j0) * i / n_chunks, j0 + (j1 - j0) * (i + 1) / n_chunks)
+                clip_x = x[:, :, i * self.clip_length:(i + 1) * self.clip_length, :, :].to(device)
+                real_t = int(clip_x.shape[2])
+                if real_t < self.clip_length:
+                    pad_frames = clip_x[:, :, -1:].repeat(1, 1, self.clip_length - real_t, 1, 1)
+                    clip_x = torch.cat([clip_x, pad_frames], dim=2)
+                b, c, t, h, w = clip_x.shape
+                if h != ch or w != cw:
+                    if resize_mode == "cpu_lanczos":
+                        # vae.process_input already mapped [0, 1] -> [-1, 1], while _resize (PIL Lanczos) expects [0, 1].
+                        hwc = clip_x.permute(0, 2, 3, 4, 1).reshape(b * t, h, w, c).float().add(1.0).mul_(0.5).cpu()
+                        resized = (
+                            _resize(hwc, cw, ch, "disabled")
+                            .mul_(2.0)
+                            .sub_(1.0)
+                            .clamp_(-1.0, 1.0)
+                            .to(device=clip_x.device, dtype=clip_x.dtype)
+                        )
+                        clip_x = resized.reshape(b, t, ch, cw, c).permute(0, 4, 1, 2, 3)
+                    else:
+                        resized = F.interpolate(
+                            clip_x.permute(0, 2, 1, 3, 4).reshape(b * t, c, h, w).float(),
+                            size=(ch, cw),
+                            mode="bicubic",
+                            align_corners=False,
+                            antialias=True,
+                        ).clamp_(-1.0, 1.0).to(dtype=clip_x.dtype)
+                        clip_x = resized.reshape(b, t, c, ch, cw).permute(0, 2, 1, 3, 4)
+                if mr is not None:
+                    m_bin = _read_grey_fill_mask(mr, real_t, ch, cw, device=clip_x.device)
+                    if real_t < self.clip_length:
+                        m_bin = torch.cat([m_bin, m_bin[-1:].repeat(self.clip_length - real_t, 1, 1)], dim=0)
+                    # process_input already mapped [0, 1] -> [-1, 1], so 0.0 is neutral mid-grey.
+                    clip_x = clip_x.masked_fill(m_bin.unsqueeze(0).unsqueeze(0), 0.0)
+                z_list.append(self._adaptive_encode(self._normalize_pixels(clip_x)))
+        finally:
+            if mr is not None:
+                mr.close()
 
         z = torch.cat(z_list, dim=2)
         if self.token_drop > 0:
@@ -1704,6 +1779,20 @@ class MiniMaxH3ReferenceToVideoFast(io.ComfyNode):
                     advanced=True,
                     tooltip="Match Load Video (Fast) orig_frames when disk-streaming ref_video_0 so padded tail frames repeat identically.",
                 ),
+                io.String.Input(
+                    "inpaint_mask_path",
+                    force_input=True,
+                    optional=True,
+                    advanced=True,
+                    tooltip="Optional .rmk mask path from Prep Mask (Fast) used only when inpaint_fill_grey is on (Qwen3-VL still sees the real unmasked video).",
+                ),
+                io.Boolean.Input(
+                    "inpaint_fill_grey",
+                    default=False,
+                    optional=True,
+                    advanced=True,
+                    tooltip="Fill masked pixels with neutral mid-grey (0.5) before Video VAE encode to stop old garment color/pattern bleed (Qwen3-VL still sees real src).",
+                ),
             ],
             outputs=[
                 io.Conditioning.Output(display_name="positive"),
@@ -1741,6 +1830,8 @@ class MiniMaxH3ReferenceToVideoFast(io.ComfyNode):
         ref_video_0_fps=0.0,
         ref_video_0_skip_first_frames=0,
         ref_video_0_orig_frames=0,
+        inpaint_mask_path=None,
+        inpaint_fill_grey=False,
     ) -> io.NodeOutput:
         t0 = time.perf_counter()
         latent, frame_count = _empty_av_latent(width, height, length)
@@ -1981,6 +2072,12 @@ class MiniMaxH3ReferenceToVideoFast(io.ComfyNode):
                 fp_memo[did] = fp
             return fp
 
+        raw_fill_path = str(inpaint_mask_path).strip() if (inpaint_fill_grey and inpaint_mask_path) else ""
+        fill_mask_sig = _mask_file_sig(raw_fill_path) if raw_fill_path else None
+        active_fill_mask_path: str | None = raw_fill_path if fill_mask_sig is not None else None
+        if raw_fill_path and fill_mask_sig is None:
+            logger.warning("[MiniMaxH3ReferenceToVideoFast] inpaint_mask_path missing (%s); encoding without grey fill.", raw_fill_path)
+
         if vae is not None:
             pre_seen_first_video = False
             for idx, item in enumerate(pending_vae):
@@ -1999,10 +2096,16 @@ class MiniMaxH3ReferenceToVideoFast(io.ComfyNode):
                 elif kind in ("video", "video_stream"):
                     _, data, lh, lw, audio, cw, ch = item
                     rmode = "stream_bicubic" if kind == "video_stream" else resize_mode
+                    use_fill_sig = fill_mask_sig if not pre_seen_first_video else None
                     if isinstance(data, dict):
-                        fp = hashlib.blake2b(repr((source_keys.get(id(data)), data["n"], data["vh"], data["vw"])).encode(), digest_size=16).hexdigest()
+                        fp = hashlib.blake2b(repr((source_keys.get(id(data)), data["n"], data["vh"], data["vw"], use_fill_sig)).encode(), digest_size=16).hexdigest()
                     else:
-                        fp = _memo_fp(data)
+                        base_fp = _memo_fp(data)
+                        fp = (
+                            hashlib.blake2b(repr((base_fp, use_fill_sig)).encode(), digest_size=16).hexdigest()
+                            if use_fill_sig is not None
+                            else base_fp
+                        )
                     key = _vae_cache_key("video", data, cw, ch, vae, vae_tiling, vae_fp16_accum, fingerprint=fp, resize_mode=rmode)
                     hit = _vae_cache_get(key, vae)
                     cached_results[(idx, "main")] = (key, hit)
@@ -2056,13 +2159,14 @@ class MiniMaxH3ReferenceToVideoFast(io.ComfyNode):
                     _, data, lh, lw, audio, cw, ch = item
                     job_end = _next_vae_range()
                     key, hit = cached_results[(idx, "main")]
+                    vid_fill_path = active_fill_mask_path if not seen_first_video else None
                     if hit is not None:
                         z = hit
                     elif kind == "video_stream":
-                        z = _encode_video_streamed_chunked(vae, data, cw, ch, stats=stats)
+                        z = _encode_video_streamed_chunked(vae, data, cw, ch, stats=stats, fill_mask_path=vid_fill_path)
                         _vae_cache_put(key, vae, z)
                     else:
-                        z = _encode_video_resized_chunked(vae, data, cw, ch, stats=stats, resize_mode=resize_mode)
+                        z = _encode_video_resized_chunked(vae, data, cw, ch, stats=stats, resize_mode=resize_mode, fill_mask_path=vid_fill_path)
                         _vae_cache_put(key, vae, z)
                     _progress_tick(stats, job_end)
                     if not seen_first_video:
@@ -2075,10 +2179,10 @@ class MiniMaxH3ReferenceToVideoFast(io.ComfyNode):
                             if ihit is not None:
                                 first_video_latent = ihit
                             elif kind == "video_stream":
-                                first_video_latent = _encode_video_streamed_chunked(vae, data, width, height, stats=stats)
+                                first_video_latent = _encode_video_streamed_chunked(vae, data, width, height, stats=stats, fill_mask_path=vid_fill_path)
                                 _vae_cache_put(ikey, vae, first_video_latent)
                             else:
-                                first_video_latent = _encode_video_resized_chunked(vae, data, width, height, stats=stats, resize_mode=resize_mode)
+                                first_video_latent = _encode_video_resized_chunked(vae, data, width, height, stats=stats, resize_mode=resize_mode, fill_mask_path=vid_fill_path)
                                 _vae_cache_put(ikey, vae, first_video_latent)
                             _progress_tick(stats, job_end)
                     audio_latent, ref_audio_t = (None, 0)
