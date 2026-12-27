@@ -934,3 +934,15 @@ def test_fg_gate_lock_pbar_total_and_no_slice_aliasing(monkeypatch):
     assert held_packed[0].data_ptr() != 0
     held_packed[0].zero_()
     assert float(out_s.mean()) == 1.0
+
+
+def test_detect_shot_cuts_catches_matching_studio_bg_cuts():
+    # Studio shots sharing bright white wall (~55-65%) with distinct subject palettes
+    # (hist_corr ~0.56-0.70, l1 ~0.18-0.25): old thresholds (0.55/0.22) missed yua.mp4 cuts.
+    frames = np.full((48, 64, 64, 3), 230, dtype=np.uint8)
+    frames[:18, 8:56, 6:34] = (25, 35, 70)        # shot 1: dark navy subject
+    frames[18:35, 8:56, 24:58] = (70, 150, 200)   # shot 2: sky-blue subject (distinct bin from 230 wall)
+    frames[35:, 8:56, 6:28] = (180, 60, 50)       # shot 3: two distinct subjects
+    frames[35:, 8:56, 36:58] = (60, 140, 70)
+    spans = foreground_gate_nodes._detect_shot_cuts(frames)
+    assert spans == [(0, 18), (18, 35), (35, 48)], f"Expected 3 shots, got {spans}"
