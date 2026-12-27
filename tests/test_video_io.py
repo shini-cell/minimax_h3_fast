@@ -660,3 +660,14 @@ def test_preview_video_result_aliases_unsafe_filenames(tmp_path: Path, monkeypat
     assert r3.filename == r1.filename
     assert alias.read_bytes() == b"fake-mp4-bytes"
     assert len(list(tmp_dir.iterdir())) == 1
+
+    # Concurrent os.link race (FileExistsError) must not fall through to shutil.copy2
+    import shutil
+
+    alias.unlink()
+    monkeypatch.setattr(os, "link", lambda *a, **kw: (_ for _ in ()).throw(FileExistsError("exists")))
+    copy_called = []
+    monkeypatch.setattr(shutil, "copy2", lambda *a, **kw: copy_called.append(True))
+    r4 = _preview_video_result(str(src), src.name, "")
+    assert r4.filename == r1.filename
+    assert copy_called == []

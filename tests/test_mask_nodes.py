@@ -731,8 +731,7 @@ def test_maskprep_keeps_cached_rmk_alive_while_output_tensor_held(tmp_path: Path
 
     monkeypatch.setattr(folder_paths, "get_temp_directory", lambda: str(tmp_path))
     monkeypatch.setattr(mask_nodes, "_MASK_FILE_STATE", {})
-    if hasattr(mask_nodes, "_LIVE_RMK_FILES"):
-        monkeypatch.setattr(mask_nodes, "_LIVE_RMK_FILES", {})
+    monkeypatch.setattr(mask_nodes, "_LIVE_RMK_FILES", {})
     monkeypatch.setattr(MaskPrepFast, "hidden", SimpleNamespace(unique_id="9916"))
 
     msk = torch.ones((2, 8, 8), dtype=torch.float32)

@@ -341,8 +341,10 @@ def _preview_video_result(video_path: str, filename: str, subfolder: str) -> ui.
     if not os.path.isfile(alias_path):
         try:
             os.link(video_path, alias_path)
+        except FileExistsError:
+            pass
         except OSError:
-            tmp_copy = f"{alias_path}.tmp.{os.getpid()}"
+            tmp_copy = f"{alias_path}.tmp.{os.getpid()}.{time.time_ns()}"
             try:
                 shutil.copy2(video_path, tmp_copy)
                 os.replace(tmp_copy, alias_path)
