@@ -8,7 +8,9 @@ import os
 import re
 import subprocess
 import tempfile
+import threading
 import time
+import weakref
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
 import comfy.model_management
@@ -1354,6 +1356,27 @@ import time
 _RAW_MASK_MAGIC = b"RMK1"
 _RAW_MASK_HEADER = struct.Struct("<4sIII")
 _MASK_FILE_STATE: dict[str, tuple[str, int]] = {}
+_LIVE_RMK_LOCK = threading.Lock()
+_LIVE_RMK_FILES: dict[str, dict[str, int]] = {}
+# Bound live .rmk files kept for RAMPressureCache entries per node (~5-6 1.5 MP 350f masks).
+_MAX_LIVE_RMK_BYTES = 4 * 1024 * 1024 * 1024
+
+
+def _unlink_rmk_quietly(path: str) -> None:
+    try:
+        os.unlink(path)
+    except OSError:
+        pass
+
+
+def _release_rmk(node_key: str, path: str) -> None:
+    with _LIVE_RMK_LOCK:
+        live = _LIVE_RMK_FILES.get(node_key)
+        if live is not None:
+            live.pop(path, None)
+            if not live:
+                _LIVE_RMK_FILES.pop(node_key, None)
+    _unlink_rmk_quietly(path)
 
 
 def _is_valid_rmk_file(path: str) -> bool:
@@ -1742,14 +1765,33 @@ class MaskPrepFast(io.ComfyNode):
         )
         if save_mask_path and node_key is not None:
             prev = _MASK_FILE_STATE.get(node_key)
-            prev_path = prev[0] if prev is not None else ""
             gen = prev[1] if prev is not None else 1
             _MASK_FILE_STATE[node_key] = (mask_path, gen)
-            if prev_path and prev_path != mask_path and os.path.isfile(prev_path):
-                try:
-                    os.unlink(prev_path)
-                except OSError:
-                    pass
+            size_bytes = file_size_safe(mask_path)
+            evict_paths: list[str] = []
+            with _LIVE_RMK_LOCK:
+                live = _LIVE_RMK_FILES.setdefault(node_key, {})
+                live[mask_path] = size_bytes
+                total = sum(live.values())
+                # Keep newest entry even if a single .rmk exceeds _MAX_LIVE_RMK_BYTES.
+                while len(live) > 1 and total > _MAX_LIVE_RMK_BYTES:
+                    old_path, old_sz = next(iter(live.items()))
+                    live.pop(old_path, None)
+                    total -= old_sz
+                    evict_paths.append(old_path)
+            for old_path in evict_paths:
+                logger.warning(
+                    "[MaskPrepFast] Evicting older cached .rmk (%s) to stay under %.1f GiB per-node cap.",
+                    old_path,
+                    _MAX_LIVE_RMK_BYTES / (1024 ** 3),
+                )
+                _unlink_rmk_quietly(old_path)
+            # Detach view from input tensor so finalizing tracks this node's cache entry, not upstream mask.
+            if out_mask is mask:
+                out_mask = out_mask[:]
+            # Keep .rmk alive while ComfyUI's cache holds out_mask; unlink on eviction/exit.
+            # ponytail: cap only bounds disk under --cache-ram with 1x1x1 stubs; upgrade to LRU-aware cache invalidation if >4 GiB revert depth is needed.
+            weakref.finalize(out_mask, _release_rmk, node_key, mask_path)
         if cov_out:
             pct = sum(cov_out) / len(cov_out) * 100.0
         elif pct_out:

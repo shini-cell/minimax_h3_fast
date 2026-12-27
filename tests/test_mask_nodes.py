@@ -722,6 +722,66 @@ def test_maskprep_rmk_fingerprint_regenerates_when_deleted(tmp_path: Path, monke
     assert "_default" not in mask_nodes._MASK_FILE_STATE
 
 
+def test_maskprep_keeps_cached_rmk_alive_while_output_tensor_held(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """Simulate ComfyUI RAMPressureCache holding outputs for inputs A while running inputs B."""
+    import gc
+    from types import SimpleNamespace
+    import folder_paths
+    import mask_nodes
+
+    monkeypatch.setattr(folder_paths, "get_temp_directory", lambda: str(tmp_path))
+    monkeypatch.setattr(mask_nodes, "_MASK_FILE_STATE", {})
+    if hasattr(mask_nodes, "_LIVE_RMK_FILES"):
+        monkeypatch.setattr(mask_nodes, "_LIVE_RMK_FILES", {})
+    monkeypatch.setattr(MaskPrepFast, "hidden", SimpleNamespace(unique_id="9916"))
+
+    msk = torch.ones((2, 8, 8), dtype=torch.float32)
+
+    # Cache holds (out_a, path_a) for inputs A
+    out_a, path_a = MaskPrepFast.execute(mask=msk, grow=0, save_mask_path=True, skip_mask_tensor=True)
+    assert os.path.isfile(path_a)
+
+    # User tweaks widget to inputs B; cache holds (out_b, path_b) alongside A
+    out_b, path_b = MaskPrepFast.execute(mask=msk, grow=2, save_mask_path=True, skip_mask_tensor=True)
+    assert os.path.isfile(path_b)
+    # Reverting to A hits cached path_a — it must still exist while out_a is alive
+    assert os.path.isfile(path_a)
+
+    # When cache evicts A (out_a drops), path_a is unlinked automatically
+    del out_a
+    gc.collect()
+    assert not os.path.exists(path_a)
+    assert os.path.isfile(path_b)
+
+    del out_b
+    gc.collect()
+    assert not os.path.exists(path_b)
+
+
+def test_maskprep_rmk_byte_cap_evicts_oldest_still_held(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """Cap live .rmk bytes per node so repeated tweaks with tiny stubs cannot fill disk."""
+    from types import SimpleNamespace
+    import folder_paths
+    import mask_nodes
+
+    monkeypatch.setattr(folder_paths, "get_temp_directory", lambda: str(tmp_path))
+    monkeypatch.setattr(mask_nodes, "_MASK_FILE_STATE", {})
+    monkeypatch.setattr(mask_nodes, "_LIVE_RMK_FILES", {})
+    # Each 2x8x8 RMK1 file is 16 + 128 = 144 bytes; cap at 300 bytes -> keep at most 2.
+    monkeypatch.setattr(mask_nodes, "_MAX_LIVE_RMK_BYTES", 300)
+    monkeypatch.setattr(MaskPrepFast, "hidden", SimpleNamespace(unique_id="9916"))
+
+    msk = torch.ones((2, 8, 8), dtype=torch.float32)
+    held = [
+        MaskPrepFast.execute(mask=msk, grow=g, save_mask_path=True, skip_mask_tensor=True)
+        for g in (0, 1, 2)
+    ]
+    assert not os.path.exists(held[0][1])
+    assert os.path.isfile(held[1][1])
+    assert os.path.isfile(held[2][1])
+    del held
+
+
 def test_mask_preview_defaults_and_visibility():
     schema = MaskVideoPreviewFast.define_schema()
     inputs = {i.id: i for i in schema.inputs}
