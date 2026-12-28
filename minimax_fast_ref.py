@@ -1422,14 +1422,30 @@ def _decode_qwen_video_subset(
     return out
 
 
-def _read_grey_fill_mask(mask_reader, count: int, h: int, w: int, device: torch.device | None = None) -> torch.Tensor:
+def _read_grey_fill_mask(
+    mask_reader,
+    count: int,
+    h: int,
+    w: int,
+    device: torch.device | None = None,
+    erode_px: int = 0,
+) -> torch.Tensor:
     """Read `count` mask frames from RawMaskReader and return bool [count, h, w] (> 0.5)."""
     m = mask_reader.read_chunk(count)
     if device is not None:
         m = m.to(device=device)
     if (int(m.shape[1]), int(m.shape[2])) != (h, w):
         m = F.interpolate(m.unsqueeze(1), size=(h, w), mode="bilinear", align_corners=False).squeeze(1)
-    return m > 0.5
+    m_bin = m > 0.5
+    r = max(0, int(erode_px))
+    if r > 0 and h > 0 and w > 0:
+        # Separable 1D min-pool via negated max_pool2d with replicate borders
+        # (O(r) on CPU & GPU; preserves subjects touching frame edges).
+        x = (-m_bin.float()).unsqueeze(1)
+        x = F.max_pool2d(F.pad(x, (r, r, 0, 0), mode="replicate"), kernel_size=(1, 2 * r + 1), stride=1)
+        x = F.max_pool2d(F.pad(x, (0, 0, r, r), mode="replicate"), kernel_size=(2 * r + 1, 1), stride=1)
+        m_bin = (-x.squeeze(1)) > 0.5
+    return m_bin
 
 
 def _mask_file_sig(path: str) -> tuple[str, int, int] | None:
@@ -1457,6 +1473,7 @@ def _encode_video_streamed_chunked(
     ch: int,
     stats=None,
     fill_mask_path: str | None = None,
+    fill_mask_erode: int = 0,
 ) -> torch.Tensor:
     """Stream 17-frame chunks from ffmpeg directly at (cw, ch) into MiniMaxH3VideoVAE."""
     fsm = getattr(vae, "first_stage_model", None)
@@ -1480,7 +1497,10 @@ def _encode_video_streamed_chunked(
             ) as reader:
                 frames = reader.read_chunk(int(spec["n"]))
             if mask_reader is not None:
-                m_bin = _read_grey_fill_mask(mask_reader, int(frames.shape[0]), int(frames.shape[1]), int(frames.shape[2]))
+                m_bin = _read_grey_fill_mask(
+                    mask_reader, int(frames.shape[0]), int(frames.shape[1]), int(frames.shape[2]),
+                    erode_px=fill_mask_erode,
+                )
                 frames = frames.clone()
                 frames.masked_fill_(m_bin.unsqueeze(-1), 0.5)
             return vae.encode(frames)
@@ -1507,7 +1527,10 @@ def _encode_video_streamed_chunked(
                 rem = min(clip_len, total_n - i * clip_len)
                 chunk_hwc = reader.read_chunk(rem)
                 if mask_reader is not None:
-                    m_bin = _read_grey_fill_mask(mask_reader, int(chunk_hwc.shape[0]), int(chunk_hwc.shape[1]), int(chunk_hwc.shape[2]))
+                    m_bin = _read_grey_fill_mask(
+                        mask_reader, int(chunk_hwc.shape[0]), int(chunk_hwc.shape[1]), int(chunk_hwc.shape[2]),
+                        erode_px=fill_mask_erode,
+                    )
                     chunk_hwc = chunk_hwc.masked_fill(m_bin.unsqueeze(-1), 0.5)
                 clip_x = chunk_hwc.movedim(-1, 1).movedim(1, 0).unsqueeze(0)
                 clip_x = vae.process_input(clip_x).to(device=vae.device, dtype=vae.vae_dtype)
@@ -1539,6 +1562,7 @@ def _encode_video_resized_chunked(
     stats=None,
     resize_mode="gpu_bicubic",
     fill_mask_path: str | None = None,
+    fill_mask_erode: int = 0,
 ):
     """Encode video_frames at target (cw, ch), resizing per 17-frame chunk inside encode_temporal
     to avoid pre-allocating a full resized video tensor.
@@ -1551,7 +1575,10 @@ def _encode_video_resized_chunked(
             mr = _open_mask_reader(fill_mask_path)
             try:
                 assert mr is not None
-                m_bin = _read_grey_fill_mask(mr, int(frames.shape[0]), int(frames.shape[1]), int(frames.shape[2]))
+                m_bin = _read_grey_fill_mask(
+                    mr, int(frames.shape[0]), int(frames.shape[1]), int(frames.shape[2]),
+                    erode_px=fill_mask_erode,
+                )
                 frames = frames.clone()
                 frames.masked_fill_(m_bin.unsqueeze(-1), 0.5)
             finally:
@@ -1603,7 +1630,9 @@ def _encode_video_resized_chunked(
                         ).clamp_(-1.0, 1.0).to(dtype=clip_x.dtype)
                         clip_x = resized.reshape(b, t, c, ch, cw).permute(0, 2, 1, 3, 4)
                 if mr is not None:
-                    m_bin = _read_grey_fill_mask(mr, real_t, ch, cw, device=clip_x.device)
+                    m_bin = _read_grey_fill_mask(
+                        mr, real_t, ch, cw, device=clip_x.device, erode_px=fill_mask_erode,
+                    )
                     if real_t < self.clip_length:
                         m_bin = torch.cat([m_bin, m_bin[-1:].repeat(self.clip_length - real_t, 1, 1)], dim=0)
                     # process_input already mapped [0, 1] -> [-1, 1], so 0.0 is neutral mid-grey.
@@ -1793,6 +1822,15 @@ class MiniMaxH3ReferenceToVideoFast(io.ComfyNode):
                     advanced=True,
                     tooltip="Fill masked pixels with neutral mid-grey (0.5) on inpaint_latent only to reduce border bleed. Keeps <Video 1> ref and Qwen3-VL unmasked so ref2va keeps motion and garment grounding.",
                 ),
+                io.Int.Input(
+                    "inpaint_fill_grey_erode",
+                    default=24,
+                    min=0,
+                    max=128,
+                    optional=True,
+                    advanced=True,
+                    tooltip="Pixels to erode the grey-fill mask inward before painting 0.5 grey (keeps real background border intact for soft spatial inpaint masks; 0 = legacy full grey).",
+                ),
             ],
             outputs=[
                 io.Conditioning.Output(display_name="positive"),
@@ -1832,6 +1870,7 @@ class MiniMaxH3ReferenceToVideoFast(io.ComfyNode):
         ref_video_0_orig_frames=0,
         inpaint_mask_path=None,
         inpaint_fill_grey=False,
+        inpaint_fill_grey_erode: int = 24,
     ) -> io.NodeOutput:
         t0 = time.perf_counter()
         latent, frame_count = _empty_av_latent(width, height, length)
@@ -2038,7 +2077,9 @@ class MiniMaxH3ReferenceToVideoFast(io.ComfyNode):
         first_video_latent = None
         seen_first_video = False
         raw_fill_path = str(inpaint_mask_path).strip() if (inpaint_fill_grey and inpaint_mask_path) else ""
-        fill_mask_sig = _mask_file_sig(raw_fill_path) if raw_fill_path else None
+        erode_val = max(0, int(inpaint_fill_grey_erode))
+        raw_sig = _mask_file_sig(raw_fill_path) if raw_fill_path else None
+        fill_mask_sig = (*raw_sig, erode_val) if raw_sig is not None else None
         active_fill_mask_path: str | None = raw_fill_path if fill_mask_sig is not None else None
         if raw_fill_path and fill_mask_sig is None:
             logger.warning("[MiniMaxH3ReferenceToVideoFast] inpaint_mask_path missing (%s); encoding without grey fill.", raw_fill_path)
@@ -2177,10 +2218,16 @@ class MiniMaxH3ReferenceToVideoFast(io.ComfyNode):
                             if ihit is not None:
                                 first_video_latent = ihit
                             elif kind == "video_stream":
-                                first_video_latent = _encode_video_streamed_chunked(vae, data, width, height, stats=stats, fill_mask_path=active_fill_mask_path)
+                                first_video_latent = _encode_video_streamed_chunked(
+                                    vae, data, width, height, stats=stats,
+                                    fill_mask_path=active_fill_mask_path, fill_mask_erode=erode_val,
+                                )
                                 _vae_cache_put(ikey, vae, first_video_latent)
                             else:
-                                first_video_latent = _encode_video_resized_chunked(vae, data, width, height, stats=stats, resize_mode=resize_mode, fill_mask_path=active_fill_mask_path)
+                                first_video_latent = _encode_video_resized_chunked(
+                                    vae, data, width, height, stats=stats, resize_mode=resize_mode,
+                                    fill_mask_path=active_fill_mask_path, fill_mask_erode=erode_val,
+                                )
                                 _vae_cache_put(ikey, vae, first_video_latent)
                             _progress_tick(stats, job_end)
                     audio_latent, ref_audio_t = (None, 0)

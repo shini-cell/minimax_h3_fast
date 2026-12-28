@@ -1064,3 +1064,272 @@ def test_stream_decode_validates_new_modes_and_runs_end_to_end(tmp_path: Path):
         anti_brick=False,
     )
     assert written == 4 and out_mp4.is_file()
+
+
+def test_flow_composite_color_and_box_blur_tiny():
+    from _flow_composite import (
+        blend_linear_light,
+        box_blur_sep,
+        fast_guided_mask,
+        linear_to_srgb,
+        scaled_guided_radius,
+        srgb_to_linear,
+    )
+
+    x = torch.linspace(0.0, 1.0, 256, dtype=torch.float32).view(1, 1, 16, 16).expand(1, 3, 16, 16)
+    rt = linear_to_srgb(srgb_to_linear(x))
+    assert torch.allclose(rt, x, atol=1e-5)
+
+    src = torch.full((1, 3, 16, 16), 0.2, dtype=torch.float32)
+    gen = torch.full((1, 3, 16, 16), 0.8, dtype=torch.float32)
+    assert torch.allclose(blend_linear_light(src, gen, torch.zeros((1, 1, 16, 16))), src, atol=1e-5)
+    assert torch.allclose(blend_linear_light(src, gen, torch.ones((1, 1, 16, 16))), gen, atol=1e-5)
+
+    # Tiny tensors never crash reflect padding
+    for sz in (1, 2, 3, 5):
+        t = torch.rand((1, 3, sz, sz), dtype=torch.float32)
+        out = box_blur_sep(t, radius=10)
+        assert out.shape == t.shape and torch.isfinite(out).all()
+        assert torch.equal(box_blur_sep(t, radius=0), t)
+
+    # Fast guided mask on tiny tensor & normal tensor stays in [0, 1]
+    assert scaled_guided_radius(928, 1664) == 16
+    assert scaled_guided_radius(64, 64) == 4
+    assert scaled_guided_radius(4000, 4000) == 32
+    gm_tiny = fast_guided_mask(torch.rand(1, 3, 4, 4), torch.rand(1, 1, 4, 4), radius=8)
+    assert gm_tiny.shape == (1, 1, 4, 4) and torch.isfinite(gm_tiny).all()
+    gm = fast_guided_mask(torch.rand(2, 3, 64, 64), torch.rand(2, 1, 64, 64), radius=16)
+    assert gm.shape == (2, 1, 64, 64) and gm.min() >= 0.0 and gm.max() <= 1.0
+
+
+def test_pull_push_boundary_offset_dual_zone_and_all_masked():
+    from _flow_composite import pull_push_boundary_offset
+
+    # Dual-zone background: top half warm wall (0.8, 0.7, 0.6), bottom half cool floor (0.3, 0.3, 0.35)
+    src = torch.zeros((2, 3, 128, 128), dtype=torch.float32)
+    src[:, :, :64, :] = torch.tensor([0.8, 0.7, 0.6]).view(1, 3, 1, 1)
+    src[:, :, 64:, :] = torch.tensor([0.3, 0.3, 0.35]).view(1, 3, 1, 1)
+
+    # Generated frame has +0.15 drift on top half and -0.15 drift on bottom half
+    gen = src.clone()
+    gen[:, :, :64, :] = (gen[:, :, :64, :] + 0.15).clamp(0.0, 1.0)
+    gen[:, :, 64:, :] = (gen[:, :, 64:, :] - 0.15).clamp(0.0, 1.0)
+
+    m = torch.zeros((2, 1, 128, 128), dtype=torch.float32)
+    m[:, :, 16:48, 40:88] = 1.0   # mask in wall zone
+    m[:, :, 80:112, 40:88] = 1.0  # mask in floor zone
+
+    out = pull_push_boundary_offset(src, gen, m, levels=6, ring_thresh=0.05, strength=1.0)
+    assert torch.isfinite(out).all()
+    top_err_before = float((gen[:, :, 24:40, 56:72] - src[:, :, 24:40, 56:72]).abs().mean())
+    top_err_after = float((out[:, :, 24:40, 56:72] - src[:, :, 24:40, 56:72]).abs().mean())
+    bot_err_before = float((gen[:, :, 88:104, 56:72] - src[:, :, 88:104, 56:72]).abs().mean())
+    bot_err_after = float((out[:, :, 88:104, 56:72] - src[:, :, 88:104, 56:72]).abs().mean())
+    assert top_err_after < top_err_before * 0.25
+    assert bot_err_after < bot_err_before * 0.25
+
+    # Strength 0.0 is a no-op
+    assert torch.equal(pull_push_boundary_offset(src, gen, m, strength=0.0), gen)
+
+    # Frame 0 = 100% masked, Frame 1 = unmasked; Frame 0 must return gen with zero NaN
+    m_mix = torch.zeros((2, 1, 64, 64), dtype=torch.float32)
+    m_mix[0] = 1.0
+    s_mix = torch.full((2, 3, 64, 64), 0.7, dtype=torch.float32)
+    g_mix = torch.full((2, 3, 64, 64), 0.3, dtype=torch.float32)
+    out_mix = pull_push_boundary_offset(s_mix, g_mix, m_mix)
+    assert torch.isfinite(out_mix).all()
+    assert torch.allclose(out_mix[0], g_mix[0], atol=1e-6)
+    assert torch.allclose(out_mix[1], s_mix[1], atol=1e-4)
+
+
+def test_gpu_farneback_batch_synthetic_shift_and_flat_safe():
+    from _flow_composite import gpu_farneback_batch
+
+    # Textured 2D Gaussian blob shifted +2px in X from img0 -> img1
+    ys = torch.arange(64, dtype=torch.float32)
+    xs = torch.arange(64, dtype=torch.float32)
+    yy, xx = torch.meshgrid(ys, xs, indexing="ij")
+    img0 = 200.0 * torch.exp(-((xx - 30.0) ** 2 + (yy - 32.0) ** 2) / (2.0 * 7.0 ** 2))
+    img1 = 200.0 * torch.exp(-((xx - 32.0) ** 2 + (yy - 32.0) ** 2) / (2.0 * 7.0 ** 2))
+    fl = gpu_farneback_batch(img0.view(1, 1, 64, 64), img1.view(1, 1, 64, 64))
+    assert fl.shape == (1, 2, 64, 64) and torch.isfinite(fl).all()
+    dx = float(fl[0, 0, 26:38, 26:38].mean())
+    dy = float(fl[0, 1, 26:38, 26:38].mean())
+    assert 1.0 < dx < 3.0 and abs(dy) < 0.5
+
+    # Flat constant frames produce finite zero flow
+    flat = torch.full((2, 1, 32, 32), 128.0, dtype=torch.float32)
+    fl_flat = gpu_farneback_batch(flat, flat)
+    assert torch.isfinite(fl_flat).all() and float(fl_flat.abs().max()) < 1e-3
+
+
+@pytest.mark.parametrize("n_frames", [1, 2, 4, 5, 12])
+def test_streaming_flow_window_exact_frame_counts(n_frames: int):
+    from _flow_composite import StreamingFlowWindow
+
+    win = StreamingFlowWindow(radius=2, ds=4)
+    gen = torch.rand((n_frames, 64, 64, 3), dtype=torch.float32)
+    src = torch.rand((n_frames, 64, 64, 3), dtype=torch.float32)
+    m = torch.rand((n_frames, 64, 64), dtype=torch.float32)
+
+    out_gen, out_src, out_m = [], [], []
+    for i in range(0, n_frames, 4):
+        res = win.push(gen[i : i + 4], src[i : i + 4], m[i : i + 4])
+        if res is not None:
+            out_gen.append(res[0])
+            out_src.append(res[1])
+            out_m.append(res[2])
+    tail = win.flush()
+    if tail is not None:
+        out_gen.append(tail[0])
+        out_src.append(tail[1])
+        out_m.append(tail[2])
+
+    g_all = torch.cat(out_gen, dim=0)
+    s_all = torch.cat(out_src, dim=0)
+    m_all = torch.cat(out_m, dim=0)
+    assert g_all.shape == (n_frames, 64, 64, 3)
+    assert s_all.shape == (n_frames, 64, 64, 3)
+    assert m_all.shape == (n_frames, 64, 64)
+    assert torch.allclose(s_all, src, atol=1e-6)
+    assert torch.isfinite(g_all).all() and torch.isfinite(m_all).all()
+    assert win.flush() is None
+
+
+def test_streaming_flow_window_cut_isolation_and_ylow_black_and_pulse():
+    from _flow_composite import StreamingFlowWindow
+
+    # 1. Hard-cut isolation: shot A (0..3) dark src / mask=0; shot B (4..7) bright src / mask=1
+    win = StreamingFlowWindow(radius=2, ds=4, cut_thresh=0.10)
+    src = torch.zeros((8, 64, 64, 3), dtype=torch.float32)
+    src[:4] = 0.05
+    src[4:] = 0.90
+    m = torch.zeros((8, 64, 64), dtype=torch.float32)
+    m[4:] = 1.0
+    gen = src.clone()
+
+    parts_m = []
+    for i in range(0, 8, 4):
+        res = win.push(gen[i : i + 4], src[i : i + 4], m[i : i + 4])
+        if res is not None:
+            parts_m.append(res[2])
+    tail = win.flush()
+    if tail is not None:
+        parts_m.append(tail[2])
+    m_out = torch.cat(parts_m, dim=0)
+    assert float(m_out[:4].max()) < 1e-4
+    assert float(m_out[4:].min()) > 1.0 - 1e-4
+
+    # 2. Pure black stays 0.0, near-black 0.01 not lifted, exposure pulse on frame 2 is damped
+    win2 = StreamingFlowWindow(radius=2, ds=4)
+    src2 = torch.full((5, 64, 64, 3), 0.5, dtype=torch.float32)
+    m2 = torch.ones((5, 64, 64), dtype=torch.float32)
+    gen_blk = torch.zeros((5, 64, 64, 3), dtype=torch.float32)
+    gen_blk[2] = 0.01  # below black ramp start
+    res_blk = win2.push(gen_blk, src2, m2)
+    tail_blk = win2.flush()
+    gb = torch.cat([x[0] for x in (res_blk, tail_blk) if x is not None], dim=0)
+    assert float(gb[0].abs().max()) == 0.0
+    assert torch.allclose(gb[2], gen_blk[2], atol=1e-6)
+
+    win3 = StreamingFlowWindow(radius=2, ds=4)
+    gen_pulse = torch.full((5, 64, 64, 3), 0.50, dtype=torch.float32)
+    gen_pulse[2] = 0.54  # +0.04 single-frame exposure flicker within occ_sigma_ylow=0.06
+    res_p = win3.push(gen_pulse, src2, m2)
+    tail_p = win3.flush()
+    gp = torch.cat([x[0] for x in (res_p, tail_p) if x is not None], dim=0)
+    assert float(gp[2].mean()) < float(gen_pulse[2].mean()) - 0.02
+    assert float(gp[2].mean()) >= 0.50
+
+
+def test_stream_decode_flow_guided_and_pull_push_integration(tmp_path: Path):
+    schema = MiniMaxH3StreamDecodeSave.define_schema()
+    inputs = {inp.id: inp for inp in schema.inputs}
+    assert "pull_push" in inputs["color_match_mode"].options
+    assert "flow_guided_linear_light" in inputs["blend_mode"].options
+
+    # Multi-block decode (17 + 5 = 22f), trimmed to orig_frames=19
+    vae, _ = _make_fake_sol_vae((0.8, 0.2, 0.2), block_frames=(17, 5))
+    z_vid = torch.zeros((1, 24, 7, 4, 4), dtype=torch.float32)
+    src = torch.full((22, 64, 64, 3), 0.2, dtype=torch.float32)
+    mask = torch.zeros((22, 64, 64), dtype=torch.float32)
+    mask[:, :, :32] = 1.0
+
+    out_fg = tmp_path / "flow_guided_pp.mp4"
+    _, written_fg = stream_decode_composite_save(
+        vae=vae,
+        samples={"samples": z_vid},
+        out_path=str(out_fg),
+        fps=24.0,
+        codec="h264-8bit",
+        orig_frames=19,
+        source_video=src,
+        mask=mask,
+        color_match=True,
+        color_match_mode="pull_push",
+        blend_mode="flow_guided_linear_light",
+        save_metadata=False,
+        anti_brick=False,
+    )
+    assert written_fg == 19
+    assert probe_video(str(out_fg))["nb_frames"] == 19
+
+    # 1-frame edge case with flow_guided_linear_light + pull_push
+    vae_1f, _ = _make_fake_sol_vae((0.7, 0.3, 0.3), block_frames=(1,))
+    out_1f = tmp_path / "flow_1f.mp4"
+    _, written_1f = stream_decode_composite_save(
+        vae=vae_1f,
+        samples={"samples": torch.zeros((1, 24, 1, 4, 4), dtype=torch.float32)},
+        out_path=str(out_1f),
+        fps=24.0,
+        codec="h264-8bit",
+        orig_frames=1,
+        source_video=src[:1],
+        mask=mask[:1],
+        color_match=True,
+        color_match_mode="pull_push",
+        blend_mode="flow_guided_linear_light",
+        save_metadata=False,
+        anti_brick=False,
+    )
+    assert written_1f == 1
+    assert probe_video(str(out_1f))["nb_frames"] == 1
+
+    # do_composite=False fallback (mask=None) with flow_guided_linear_light
+    out_nc = tmp_path / "flow_nocomp.mp4"
+    _, written_nc = stream_decode_composite_save(
+        vae=vae,
+        samples={"samples": z_vid},
+        out_path=str(out_nc),
+        fps=24.0,
+        codec="h264-8bit",
+        orig_frames=6,
+        source_video=src,
+        mask=None,
+        color_match_mode="pull_push",
+        blend_mode="flow_guided_linear_light",
+        save_metadata=False,
+        anti_brick=False,
+    )
+    assert written_nc == 6
+    assert probe_video(str(out_nc))["nb_frames"] == 6
+
+    # blend_mode="linear" + color_match_mode="pull_push"
+    out_lin = tmp_path / "linear_pp.mp4"
+    _, written_lin = stream_decode_composite_save(
+        vae=vae,
+        samples={"samples": z_vid},
+        out_path=str(out_lin),
+        fps=24.0,
+        codec="h264-8bit",
+        orig_frames=6,
+        source_video=src,
+        mask=mask,
+        color_match=True,
+        color_match_mode="pull_push",
+        blend_mode="linear",
+        save_metadata=False,
+        anti_brick=False,
+    )
+    assert written_lin == 6
+    assert probe_video(str(out_lin))["nb_frames"] == 6

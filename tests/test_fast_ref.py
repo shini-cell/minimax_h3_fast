@@ -805,7 +805,7 @@ def test_fast_ref_v3_visibility_and_tooltips():
         "vae_tiling", "vae_fp16_accum", "vae_tile_batch",
         "resize_mode", "encode_inpaint_latent",
         "ref_video_0_fps", "ref_video_0_skip_first_frames", "ref_video_0_orig_frames",
-        "inpaint_mask_path", "inpaint_fill_grey",
+        "inpaint_mask_path", "inpaint_fill_grey", "inpaint_fill_grey_erode",
     }
     assert {k for k, v in inputs.items() if getattr(v, "advanced", False)} == advanced
     assert "Option A" not in (inputs["encode_inpaint_latent"].tooltip or "")
@@ -1682,5 +1682,108 @@ def test_fast_ref_inpaint_fill_grey_streamed_and_cache_isolated(tmp_path: Path):
         assert not torch.equal(out_raw[2]["samples"], out_grey[2]["samples"])
         # Qwen3-VL still received the real red video (R >> G).
         assert float(seen_qwen[0][..., 0].mean()) > 0.8 and float(seen_qwen[0][..., 1].mean()) < 0.2
+    finally:
+        minimax_fast_ref._clear_vae_latent_cache()
+
+
+def test_read_grey_fill_mask_erode_and_border_preserve(tmp_path: Path):
+    from mask_nodes import RawMaskReader, write_raw_mask_u8
+
+    # 80x80 mask: white block touching bottom edge (rows 30..79, cols 15..64)
+    m = torch.zeros((2, 80, 80), dtype=torch.float32)
+    m[:, 30:80, 15:65] = 1.0
+    rmk = tmp_path / "edge.rmk"
+    write_raw_mask_u8(m, str(rmk))
+
+    mr0 = RawMaskReader(str(rmk))
+    try:
+        out0 = minimax_fast_ref._read_grey_fill_mask(mr0, 2, 80, 80, erode_px=0)
+    finally:
+        mr0.close()
+    assert torch.equal(out0, m > 0.5)
+
+    r = 10
+    mr1 = RawMaskReader(str(rmk))
+    try:
+        out1 = minimax_fast_ref._read_grey_fill_mask(mr1, 2, 80, 80, erode_px=r)
+    finally:
+        mr1.close()
+    # Interior shrinks inward by r px on non-border sides; bottom edge stays filled (replicate pad).
+    expected = torch.zeros((2, 80, 80), dtype=torch.bool)
+    expected[:, 30 + r : 80, 15 + r : 65 - r] = True
+    assert torch.equal(out1, expected)
+
+
+def test_fast_ref_inpaint_fill_grey_erode_invalidates_cache(tmp_path: Path):
+    import subprocess
+    from _ffmpeg import find_ffmpeg, make_probe_image
+    from mask_nodes import write_raw_mask_u8
+
+    vp = tmp_path / "src_red_e.mp4"
+    subprocess.run([
+        find_ffmpeg(), "-v", "error", "-y",
+        "-f", "lavfi", "-i", "color=c=red:s=64x64:d=1.0:r=24",
+        "-frames:v", "22", "-c:v", "libx264", "-pix_fmt", "yuv420p", str(vp),
+    ], check=True)
+    m = torch.zeros((22, 64, 64), dtype=torch.float32)
+    m[:, 16:48, 16:48] = 1.0
+    rmk = tmp_path / "box.rmk"
+    write_raw_mask_u8(m, str(rmk))
+
+    class _Clip:
+        def tokenize(self, text, minimax_ref_items=None):
+            return {"text": text}
+        def load_model(self, tokens=None):
+            return None
+        def encode_from_tokens_scheduled(self, tokens):
+            return [[torch.zeros((1, 4, 8)), {"minimax_h3_text_source": {"clip": self}}]]
+
+    class _FSM:
+        clip_length = 17
+        token_drop = 3
+        latents_mean = torch.zeros((24,))
+        latents_std = torch.ones((24,))
+        def __init__(self):
+            self.calls = 0
+        def _normalize_pixels(self, x):
+            return x
+        def _adaptive_encode(self, x):
+            self.calls += 1
+            return torch.full((x.shape[0], 48, 5, x.shape[3] // 16, x.shape[4] // 16), float(x.mean().item()))
+
+    class _VAE:
+        def __init__(self):
+            self.first_stage_model = _FSM()
+            self.device = torch.device("cpu")
+            self.output_device = torch.device("cpu")
+            self.vae_dtype = torch.float32
+            self.disable_offload = False
+            self.patcher = SimpleNamespace()
+        def process_input(self, x):
+            return x * 2.0 - 1.0
+        def vae_output_dtype(self):
+            return torch.float32
+
+    minimax_fast_ref._clear_vae_latent_cache()
+    try:
+        vae = _VAE()
+        out0 = MiniMaxH3ReferenceToVideoFast.execute(
+            clip=_Clip(), prompt="t", width=64, height=64, length=22, vae=vae,
+            ref_videos={"ref_video_0": make_probe_image()},
+            ref_video_0_path=str(vp), ref_video_0_fps=24.0, ref_video_0_orig_frames=22,
+            inpaint_mask_path=str(rmk), inpaint_fill_grey=True, inpaint_fill_grey_erode=0,
+        )
+        calls_after_e0 = vae.first_stage_model.calls  # main (2 chunks) + inpaint (2 chunks) = 4
+        assert calls_after_e0 == 4
+
+        # Changing erode invalidates only inpaint latent (2 new chunks); main hits cache.
+        out8 = MiniMaxH3ReferenceToVideoFast.execute(
+            clip=_Clip(), prompt="t", width=64, height=64, length=22, vae=vae,
+            ref_videos={"ref_video_0": make_probe_image()},
+            ref_video_0_path=str(vp), ref_video_0_fps=24.0, ref_video_0_orig_frames=22,
+            inpaint_mask_path=str(rmk), inpaint_fill_grey=True, inpaint_fill_grey_erode=8,
+        )
+        assert vae.first_stage_model.calls == calls_after_e0 + 2
+        assert not torch.equal(out0[2]["samples"], out8[2]["samples"])
     finally:
         minimax_fast_ref._clear_vae_latent_cache()

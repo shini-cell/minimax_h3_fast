@@ -138,6 +138,13 @@ if __package__:
         write_metadata_png,
     )
     from ._mask_cache import file_size_safe, format_bytes_short, format_duration_short, preview_with_status
+    from ._flow_composite import (
+        StreamingFlowWindow,
+        blend_linear_light,
+        fast_guided_mask,
+        pull_push_boundary_offset,
+        scaled_guided_radius,
+    )
 else:
     from _ffmpeg import (
         FfmpegFrameReader,
@@ -158,6 +165,13 @@ else:
         write_metadata_png,
     )
     from _mask_cache import file_size_safe, format_bytes_short, format_duration_short, preview_with_status
+    from _flow_composite import (
+        StreamingFlowWindow,
+        blend_linear_light,
+        fast_guided_mask,
+        pull_push_boundary_offset,
+        scaled_guided_radius,
+    )
 
 
 @contextlib.contextmanager
@@ -576,9 +590,9 @@ def stream_decode_composite_save(
     """Stream VAE decode blocks, optionally composite over source_video/source_video_path, and encode/mux MP4."""
     if codec not in ("h265-10bit", "h264-8bit"):
         raise ValueError(f"Unsupported codec: {codec!r}")
-    if color_match_mode not in ("global", "local_ring"):
+    if color_match_mode not in ("global", "local_ring", "pull_push"):
         raise ValueError(f"Unsupported color_match_mode: {color_match_mode!r}")
-    if blend_mode not in ("linear", "laplacian_2band"):
+    if blend_mode not in ("linear", "laplacian_2band", "flow_guided_linear_light"):
         raise ValueError(f"Unsupported blend_mode: {blend_mode!r}")
 
     latent = _unwrap_video_latent(samples)
@@ -630,16 +644,101 @@ def stream_decode_composite_save(
     prefetch: _PrefetchSrcMask | None = None
     pipe_writer: _PipeWriter | None = None
     stderr_file = tempfile.TemporaryFile()
+    decoded = 0
     written = 0
     first_frame_u8: np.ndarray | None = None
     broken_pipe = False
     sub_chunk = 4
     yuv_fmt: str | None = None
     color_ema_state: dict[str, torch.Tensor] | None = {} if color_match_mode == "local_ring" else None
+    do_composite = (use_mask_path or mask is not None) and (use_src_path or source_video is not None)
+    use_flow = do_composite and blend_mode == "flow_guided_linear_light"
+    flow_window: StreamingFlowWindow | None = None
 
     t_total0 = time.perf_counter()
     t_dec = t_src = t_comp = t_enc = t_mux = 0.0
     out_w = out_h = 0
+
+    def _write_frames(out_blk: torch.Tensor) -> bool:
+        nonlocal first_frame_u8, written, t_enc
+        t_e0 = time.perf_counter()
+        clamped = out_blk.clamp(0.0, 1.0)
+        if save_metadata and first_frame_u8 is None:
+            first_frame_u8 = (clamped[0] * 255.0).round().to(torch.uint8).cpu().numpy()
+
+        if yuv_fmt is not None:
+            arr = rgb_to_yuv_bytes(clamped, yuv_fmt)
+        elif codec == "h265-10bit":
+            arr = clamped.mul_(65535.0).round_().to(torch.uint16).cpu().numpy().astype("<u2", copy=False)
+        else:
+            arr = clamped.mul_(255.0).round_().to(torch.uint8).cpu().numpy()
+        if not arr.flags.c_contiguous:
+            arr = np.ascontiguousarray(arr)
+
+        assert pipe_writer is not None
+        ok = pipe_writer.write(arr)
+        t_enc += time.perf_counter() - t_e0
+        if ok:
+            written += int(out_blk.shape[0])
+        return ok
+
+    def _composite_and_write(gen_hwc: torch.Tensor, src_hwc: torch.Tensor, m_hw: torch.Tensor) -> bool:
+        nonlocal t_comp
+        t_c0 = time.perf_counter()
+        gen_f = gen_hwc.float()
+        src_f = src_hwc.float()
+        m_c = m_hw.float().clamp(0.0, 1.0)
+        if blend_mode == "flow_guided_linear_light":
+            gh, gw = int(gen_f.shape[1]), int(gen_f.shape[2])
+            gen_nchw = gen_f.movedim(-1, 1)
+            src_nchw = src_f.movedim(-1, 1)
+            m_g = fast_guided_mask(src_nchw, m_c.unsqueeze(1), radius=scaled_guided_radius(gh, gw))
+            if color_match and color_match_strength > 0.0:
+                if color_match_mode == "pull_push":
+                    gen_nchw = pull_push_boundary_offset(
+                        src_nchw, gen_nchw, m_g, strength=color_match_strength
+                    )
+                else:
+                    gen_nchw = match_color_unmasked(
+                        gen_nchw.movedim(1, -1),
+                        src_f,
+                        m_g.squeeze(1),
+                        strength=color_match_strength,
+                        local_ring=(color_match_mode == "local_ring"),
+                        ema_state=color_ema_state,
+                    ).movedim(-1, 1)
+            out_hwc = blend_linear_light(src_nchw, gen_nchw, m_g).movedim(1, -1)
+        else:
+            if color_match and color_match_strength > 0.0:
+                if color_match_mode == "pull_push":
+                    gen_f = pull_push_boundary_offset(
+                        src_f.movedim(-1, 1),
+                        gen_f.movedim(-1, 1),
+                        m_c.unsqueeze(1),
+                        strength=color_match_strength,
+                    ).movedim(1, -1)
+                else:
+                    gen_f = match_color_unmasked(
+                        gen_f,
+                        src_f,
+                        m_c,
+                        strength=color_match_strength,
+                        local_ring=(color_match_mode == "local_ring"),
+                        ema_state=color_ema_state,
+                    )
+            if blend_mode == "laplacian_2band":
+                out_hwc = blend_2band_laplacian(
+                    src_f,
+                    gen_f,
+                    m_c,
+                    band_radius=blend_band_radius,
+                    hf_sharpness=blend_hf_sharpness,
+                )
+            else:
+                out_hwc = src_f + m_c.unsqueeze(-1) * (gen_f - src_f)
+        t_comp += time.perf_counter() - t_c0
+        return _write_frames(out_hwc)
+
     try:
         with torch.no_grad():
             block_iter = iter_vae_decode_blocks(vae, latent, decode_fp16_accum=decode_fp16_accum)
@@ -651,16 +750,15 @@ def stream_decode_composite_save(
                     break
                 t_dec += time.perf_counter() - t0
                 check_interrupted()
-                if orig_frames > 0 and written >= orig_frames:
+                if orig_frames > 0 and decoded >= orig_frames:
                     break
-                if orig_frames > 0 and written + block.shape[0] > orig_frames:
-                    block = block[: orig_frames - written]
+                if orig_frames > 0 and decoded + block.shape[0] > orig_frames:
+                    block = block[: orig_frames - decoded]
                 if block.shape[0] == 0:
                     continue
 
                 n_blk, h, w = int(block.shape[0]), int(block.shape[1]), int(block.shape[2])
                 out_w, out_h = w, h
-                do_composite = (use_mask_path or mask is not None) and (use_src_path or source_video is not None)
 
                 if do_composite and use_mask_path and mask_reader is None:
                     if __package__:
@@ -708,7 +806,7 @@ def stream_decode_composite_save(
                     check_interrupted()
                     e = min(s + sub_chunk, n_blk)
                     cnt = e - s
-                    f0, f1 = written + s, written + e
+                    f0, f1 = decoded + s, decoded + e
                     blk_sub = block[s:e]
                     if anti_brick:
                         t_c0 = time.perf_counter()
@@ -747,59 +845,42 @@ def stream_decode_composite_save(
                                 m = _slice_pad_frames(mask, f0, f1, cnt).to(device=blk_sub.device, dtype=torch.float32)
                         t_src += time.perf_counter() - t_s0
 
-                        t_c0 = time.perf_counter()
                         if (int(m.shape[1]), int(m.shape[2])) != (h, w):
                             m = F.interpolate(
                                 m.unsqueeze(1), size=(h, w), mode="bilinear", align_corners=False
                             ).squeeze(1)
 
                         m_clamped = m.clamp(0.0, 1.0)
-                        blk_f = blk_sub.float()
-                        if color_match and color_match_strength > 0.0:
-                            blk_f = match_color_unmasked(
-                                blk_f,
-                                src,
-                                m_clamped,
-                                strength=color_match_strength,
-                                local_ring=(color_match_mode == "local_ring"),
-                                ema_state=color_ema_state,
-                            )
-                        if blend_mode == "laplacian_2band":
-                            blk_sub = blend_2band_laplacian(
-                                src,
-                                blk_f,
-                                m_clamped,
-                                band_radius=blend_band_radius,
-                                hf_sharpness=blend_hf_sharpness,
-                            )
-                        else:
-                            blk_sub = src + m_clamped.unsqueeze(-1) * (blk_f - src)
-                        t_comp += time.perf_counter() - t_c0
-
-                    t_e0 = time.perf_counter()
-                    clamped = blk_sub.clamp(0.0, 1.0)
-                    if save_metadata and first_frame_u8 is None:
-                        first_frame_u8 = (clamped[0] * 255.0).round().to(torch.uint8).cpu().numpy()
-
-                    if yuv_fmt is not None:
-                        arr = rgb_to_yuv_bytes(clamped, yuv_fmt)
-                    elif codec == "h265-10bit":
-                        arr = clamped.mul_(65535.0).round_().to(torch.uint16).cpu().numpy().astype("<u2", copy=False)
-                    else:
-                        arr = clamped.mul_(255.0).round_().to(torch.uint8).cpu().numpy()
-                    if not arr.flags.c_contiguous:
-                        arr = np.ascontiguousarray(arr)
-
-                    assert pipe_writer is not None
-                    if not pipe_writer.write(arr):
+                        if use_flow:
+                            if flow_window is None:
+                                flow_window = StreamingFlowWindow()
+                            t_c0 = time.perf_counter()
+                            ready = flow_window.push(blk_sub.float(), src, m_clamped)
+                            t_comp += time.perf_counter() - t_c0
+                            if ready is not None and not _composite_and_write(*ready):
+                                broken_pipe = True
+                                break
+                        elif not _composite_and_write(blk_sub, src, m_clamped):
+                            broken_pipe = True
+                            break
+                    elif not _write_frames(blk_sub):
                         broken_pipe = True
                         break
-                    t_enc += time.perf_counter() - t_e0
 
                 if broken_pipe:
                     break
-                written += n_blk
+                decoded += n_blk
                 pbar.update_absolute(written, total=max(est_frames, written))
+
+            if not broken_pipe and flow_window is not None:
+                t_c0 = time.perf_counter()
+                tail = flow_window.flush()
+                t_comp += time.perf_counter() - t_c0
+                if tail is not None:
+                    if not _composite_and_write(*tail):
+                        broken_pipe = True
+                    else:
+                        pbar.update_absolute(written, total=max(est_frames, written))
 
         if proc is None or (written == 0 and not broken_pipe):
             raise RuntimeError("No frames decoded from latent")
@@ -1008,19 +1089,19 @@ class MiniMaxH3StreamDecodeSave(io.ComfyNode):
                 ),
                 io.Combo.Input(
                     "color_match_mode",
-                    options=["global", "local_ring"],
+                    options=["global", "local_ring", "pull_push"],
                     default="local_ring",
                     optional=True,
                     advanced=True,
-                    tooltip="global matches whole unmasked background; local_ring matches a smoothed ring right outside the mask seam.",
+                    tooltip="global matches whole unmasked background; local_ring matches a ring outside the seam; pull_push interpolates a smooth 2D boundary offset from unmasked pixels.",
                 ),
                 io.Combo.Input(
                     "blend_mode",
-                    options=["linear", "laplacian_2band"],
+                    options=["linear", "laplacian_2band", "flow_guided_linear_light"],
                     default="laplacian_2band",
                     optional=True,
                     advanced=True,
-                    tooltip="linear alpha cross-fade vs laplacian_2band (wide low-freq lighting blend, crisp high-freq texture seam).",
+                    tooltip="linear cross-fade, laplacian_2band (wide tone + crisp texture), or flow_guided_linear_light (streaming 5-frame GPU flow mask + multiplicative Y_low deflicker + guided linear-light blend).",
                 ),
                 io.Int.Input(
                     "blend_band_radius",
