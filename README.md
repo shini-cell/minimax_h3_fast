@@ -133,7 +133,7 @@ Frontend extensions under `web/js/` (loaded via `WEB_DIRECTORY = "./web"`):
   - **Hide / Show preview:** Right-click menu toggles and persists `node.properties.hidePreview`, hiding async-created DOM previews and shrinking node height.
   - **Resizable previews:** Caps preview `computeLayoutSize` min-height to `60 px` with `object-fit: contain` so you can drag-resize nodes freely.
   - **Default preview volume:** Initializes `<video>` preview volume to `15%` (`0.15`) once per element without overriding manual slider adjustments.
-  - **Layout placeholders:** Right-click **Show / Hide layout placeholder** (or **Show all / Clear all layout placeholders**) overlays a non-serialized `768×1344` (`1536×1344` for `VideoCompareFilesFast`) box for arranging workflows before running.
+  - **Layout placeholders:** Right-click **Show / Hide layout placeholder** (or **Show all / Clear all layout placeholders**) overlays a non-serialized aspect-fitted `768×1344` (`1536×1344` for `VideoCompareFilesFast`, or loaded media dimensions when present) box using CSS container queries (`object-fit: contain` parity with letterbox/pillarbox margins) for arranging workflows before running (`v4.9.1`).
 
 ## Installation
 
