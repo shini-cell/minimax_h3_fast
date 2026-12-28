@@ -377,7 +377,7 @@ class LoadVideoFast(io.ComfyNode):
                 ),
                 io.Float.Input(
                     "megapixels",
-                    default=0.98,
+                    default=1.5,
                     min=0.05,
                     max=16.0,
                     step=0.02,
@@ -454,7 +454,7 @@ class LoadVideoFast(io.ComfyNode):
     def execute(
         cls,
         video: str,
-        megapixels: float = 0.98,
+        megapixels: float = 1.5,
         force_rate: float = 24.0,
         frame_load_cap: int = 0,
         skip_first_frames: int = 0,

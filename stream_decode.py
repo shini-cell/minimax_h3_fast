@@ -995,7 +995,7 @@ class MiniMaxH3StreamDecodeSave(io.ComfyNode):
                 ),
                 io.Int.Input(
                     "crf",
-                    default=20,
+                    default=18,
                     min=0,
                     max=51,
                     advanced=True,
@@ -1094,7 +1094,7 @@ class MiniMaxH3StreamDecodeSave(io.ComfyNode):
                 io.Combo.Input(
                     "color_match_mode",
                     options=["global", "local_ring", "pull_push"],
-                    default="local_ring",
+                    default="pull_push",
                     optional=True,
                     advanced=True,
                     tooltip="global matches whole unmasked background; local_ring matches a ring outside the seam; pull_push interpolates a smooth 2D boundary offset from unmasked pixels.",
@@ -1102,7 +1102,7 @@ class MiniMaxH3StreamDecodeSave(io.ComfyNode):
                 io.Combo.Input(
                     "blend_mode",
                     options=["linear", "laplacian_2band", "flow_guided_linear_light"],
-                    default="laplacian_2band",
+                    default="flow_guided_linear_light",
                     optional=True,
                     advanced=True,
                     tooltip="linear cross-fade, laplacian_2band (wide tone + crisp texture), or flow_guided_linear_light (streaming 5-frame GPU flow mask + multiplicative Y_low deflicker + guided linear-light blend).",
@@ -1139,7 +1139,7 @@ class MiniMaxH3StreamDecodeSave(io.ComfyNode):
         fps: float = 24.0,
         filename_prefix: str = "minimax-%date:MMdd%",
         codec: str = "h265-10bit",
-        crf: int = 20,
+        crf: int = 18,
         save_metadata: bool = True,
         save_output: bool = True,
         orig_frames: int = 0,
@@ -1154,8 +1154,8 @@ class MiniMaxH3StreamDecodeSave(io.ComfyNode):
         skip_first_frames: int = 0,
         anti_brick: bool = True,
         mask_path: str | None = None,
-        color_match_mode: str = "local_ring",
-        blend_mode: str = "laplacian_2band",
+        color_match_mode: str = "pull_push",
+        blend_mode: str = "flow_guided_linear_light",
         blend_band_radius: int = 32,
         blend_hf_sharpness: float = 4.0,
     ) -> io.NodeOutput:

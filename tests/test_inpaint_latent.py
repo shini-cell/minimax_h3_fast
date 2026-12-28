@@ -145,6 +145,7 @@ def test_inpaint_latent_grow_and_rmk_streaming_parity(tmp_path: Path):
             grow_spatial=gs,
             grow_temporal=gt,
             grow_temp_mode=mode,
+            spatial_method="max", token_snap=True, binarize_threshold=0.35,
         )[0]
         out_ten = MiniMaxH3InpaintLatentFast.execute(
             av_latent=av_latent,
@@ -154,6 +155,7 @@ def test_inpaint_latent_grow_and_rmk_streaming_parity(tmp_path: Path):
             grow_spatial=gs,
             grow_temporal=gt,
             grow_temp_mode=mode,
+            spatial_method="max", token_snap=True, binarize_threshold=0.35,
         )[0]
         vm_rmk = out_rmk["noise_mask"].unbind()[0][:, 0]
         vm_ten = out_ten["noise_mask"].unbind()[0][:, 0]
@@ -265,11 +267,11 @@ def test_inpaint_latent_binarize_threshold():
     av = {"samples": torch.zeros((1, 24, 7, 4, 4))}
     ref = {"samples": torch.ones((1, 24, 7, 4, 4))}
 
-    soft = MiniMaxH3InpaintLatentFast.execute(av_latent=av, ref_video_latent=ref, vae=vae, mask=mask, binarize_threshold=0.0)[0]["noise_mask"]
+    soft = MiniMaxH3InpaintLatentFast.execute(av_latent=av, ref_video_latent=ref, vae=vae, mask=mask, spatial_method="max", token_snap=True, binarize_threshold=0.0)[0]["noise_mask"]
     assert float(soft[:, 0, 0, 0].mean()) == pytest.approx(0.25)
     assert float(soft[:, 0, 3, 3].mean()) == pytest.approx(0.65)
 
-    hard = MiniMaxH3InpaintLatentFast.execute(av_latent=av, ref_video_latent=ref, vae=vae, mask=mask, binarize_threshold=0.4)[0]["noise_mask"]
+    hard = MiniMaxH3InpaintLatentFast.execute(av_latent=av, ref_video_latent=ref, vae=vae, mask=mask, spatial_method="max", token_snap=True, binarize_threshold=0.4)[0]["noise_mask"]
     assert set(hard.unique().tolist()) == {0.0, 1.0}
     assert float(hard[:, 0, 0, 0].mean()) == 0.0
     assert float(hard[:, 0, 3, 3].mean()) == 1.0

@@ -557,7 +557,7 @@ class MiniMaxH3InpaintLatentFast(io.ComfyNode):
                 io.Combo.Input(
                     "spatial_method",
                     options=["max", "min", "mean", "nearest"],
-                    default="max",
+                    default="mean",
                     advanced=True,
                     tooltip="How each spatial pixel block reduces to one latent pixel.",
                 ),
@@ -570,7 +570,7 @@ class MiniMaxH3InpaintLatentFast(io.ComfyNode):
                 ),
                 io.Boolean.Input(
                     "token_snap",
-                    default=True,
+                    default=False,
                     advanced=True,
                     tooltip="Unify each 2x2 latent patch token to match MiniMax H3 DiT patchify.",
                 ),
@@ -599,7 +599,7 @@ class MiniMaxH3InpaintLatentFast(io.ComfyNode):
                 ),
                 io.Float.Input(
                     "binarize_threshold",
-                    default=0.35,
+                    default=0.0,
                     min=0.0,
                     max=1.0,
                     step=0.05,
@@ -622,13 +622,13 @@ class MiniMaxH3InpaintLatentFast(io.ComfyNode):
         mask: torch.Tensor | None = None,
         mask_path: str | None = None,
         enable: bool = True,
-        spatial_method: str = "max",
+        spatial_method: str = "mean",
         temporal_method: str = "max",
-        token_snap: bool = True,
+        token_snap: bool = False,
         grow_spatial: int = 0,
         grow_temporal: int = 0,
         grow_temp_mode: str = "both",
-        binarize_threshold: float = 0.35,
+        binarize_threshold: float = 0.0,
     ) -> io.NodeOutput:
         if not enable:
             return io.NodeOutput(av_latent)

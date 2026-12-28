@@ -302,6 +302,7 @@ def test_prep_mask_extra_mask_union_and_resize():
         mask=base,
         grow=0,
         blur=0,
+        post_subtract_grow=0, post_subtract_blur=0, subtract_after=True,
         threshold=0.5,
         extra_mask=extra,
         temporal_max=0,
@@ -648,8 +649,11 @@ def test_maskprep_defaults_visibility_and_tooltips():
     schema = MaskPrepFast.define_schema()
     inputs = {i.id: i for i in schema.inputs}
 
-    for name in ("grow", "blur", "temporal_max", "post_subtract_grow", "post_subtract_blur", "gate_grow", "gate_blur"):
-        assert inputs[name].default == 0, f"{name} default should be 0"
+    expected = {"grow": 42, "blur": 21, "temporal_max": 5, "post_subtract_grow": 16, "post_subtract_blur": 16, "gate_grow": 12, "gate_blur": 24}
+    for name in expected:
+        assert inputs[name].default == expected[name], f"{name} default should be {expected[name]}"
+    assert inputs["subtract_after"].default is False
+    assert inputs["skip_mask_tensor"].default is False
     assert inputs["save_mask_path"].default is True
     assert io.Hidden.unique_id in (schema.hidden or [])
 
@@ -744,7 +748,7 @@ def test_maskprep_keeps_cached_rmk_alive_while_output_tensor_held(tmp_path: Path
     # User tweaks widget to inputs B; cache holds (out_b, path_b) alongside A
     out_b, path_b = MaskPrepFast.execute(mask=msk, grow=2, save_mask_path=True, skip_mask_tensor=True)
     assert os.path.isfile(path_b)
-    # Reverting to A hits cached path_a — it must still exist while out_a is alive
+    # Reverting to A hits cached path_a â€” it must still exist while out_a is alive
     assert os.path.isfile(path_a)
 
     # When cache evicts A (out_a drops), path_a is unlinked automatically
@@ -993,7 +997,7 @@ def test_maskprep_qa_anomaly_telemetry(monkeypatch: pytest.MonkeyPatch, caplog):
     clean = torch.zeros((6, 32, 32), dtype=torch.float32)
     clean[:, 8:24, 8:24] = 1.0  # 25% coverage every frame
     with caplog.at_level(logging.WARNING, logger=mask_nodes.logger.name):
-        res_clean = MaskPrepFast.execute(mask=clean, save_mask_path=False)
+        res_clean = MaskPrepFast.execute(mask=clean, save_mask_path=False, grow=0, blur=0, post_subtract_grow=0, post_subtract_blur=0, temporal_max=0, subtract_after=True,)
     st_clean = res_clean.ui["minimax_status"][0]
     assert st_clean["tone"] == "info"
     assert "masked" in st_clean["text"]
@@ -1004,7 +1008,7 @@ def test_maskprep_qa_anomaly_telemetry(monkeypatch: pytest.MonkeyPatch, caplog):
     bad = clean.clone()
     bad[2:5] = 0.0  # f2-4 empty + jump f2 (-25%), f5 (+25%)
     with caplog.at_level(logging.WARNING, logger=mask_nodes.logger.name):
-        res_bad = MaskPrepFast.execute(mask=bad, save_mask_path=False)
+        res_bad = MaskPrepFast.execute(mask=bad, save_mask_path=False, grow=0, blur=0, post_subtract_grow=0, post_subtract_blur=0, temporal_max=0, subtract_after=True)
     st_bad = res_bad.ui["minimax_status"][0]
     assert st_bad["tone"] == "warn"
     assert "QA alerts" in st_bad["text"]
@@ -1028,7 +1032,7 @@ def test_maskprep_qa_anomaly_telemetry(monkeypatch: pytest.MonkeyPatch, caplog):
     ramp[0, :2, :] = 1.0  # 0.20
     ramp[1, :1, :] = 1.0  # 0.10
     ramp[2:] = 0.0        # empty f2-5, max step 0.10 < 0.25
-    res_empty = MaskPrepFast.execute(mask=ramp, grow=0, blur=0, invert=False, save_mask_path=False)
+    res_empty = MaskPrepFast.execute(mask=ramp, invert=False, save_mask_path=False, grow=0, blur=0, post_subtract_grow=0, post_subtract_blur=0, temporal_max=0, subtract_after=True)
     st_empty = res_empty.ui["minimax_status"][0]
     assert st_empty["tone"] == "warn"
     assert st_empty["text"] == "5% \u2022 empty f2-5"
@@ -1039,16 +1043,16 @@ def test_maskprep_qa_anomaly_telemetry(monkeypatch: pytest.MonkeyPatch, caplog):
     full_spike = torch.zeros((5, 10, 10), dtype=torch.float32)
     full_spike[:, :2, :] = 1.0  # 0.20
     full_spike[2] = 1.0         # 1.00 -> full + jump
-    res_full = MaskPrepFast.execute(mask=full_spike, save_mask_path=False, post_temporal_smooth=0)
+    res_full = MaskPrepFast.execute(mask=full_spike, save_mask_path=False, grow=0, blur=0, post_subtract_grow=0, post_subtract_blur=0, temporal_max=0, subtract_after=True, post_temporal_smooth=0)
     st_full = res_full.ui["minimax_status"][0]
     assert st_full["tone"] == "warn"
     assert "full: f2 (1f)" in st_full["detail"]
 
     # Existing EMPTY 0% and FULL 100% pill text preserved
-    res_all_empty = MaskPrepFast.execute(mask=torch.zeros((4, 8, 8)), save_mask_path=False)
+    res_all_empty = MaskPrepFast.execute(mask=torch.zeros((4, 8, 8)), save_mask_path=False, grow=0, blur=0, post_subtract_grow=0, post_subtract_blur=0, temporal_max=0, subtract_after=True)
     assert res_all_empty.ui["minimax_status"][0]["text"].startswith("EMPTY 0%")
     assert res_all_empty.ui["minimax_status"][0]["tone"] == "warn"
-    res_all_full = MaskPrepFast.execute(mask=torch.ones((4, 8, 8)), save_mask_path=False)
+    res_all_full = MaskPrepFast.execute(mask=torch.ones((4, 8, 8)), save_mask_path=False, grow=0, blur=0, post_subtract_grow=0, post_subtract_blur=0, temporal_max=0, subtract_after=True)
     assert res_all_full.ui["minimax_status"][0]["text"].startswith("FULL 100%")
     assert res_all_full.ui["minimax_status"][0]["tone"] == "warn"
 

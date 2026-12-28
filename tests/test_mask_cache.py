@@ -406,7 +406,7 @@ def test_mask_prep_and_preview_status_ui():
 
     half = torch.zeros((2, 8, 8))
     half[:, :4, :] = 1.0
-    half_out = mask_nodes.MaskPrepFast.execute(mask=half, save_mask_path=False)
+    half_out = mask_nodes.MaskPrepFast.execute(mask=half, save_mask_path=False, grow=0, blur=0, post_subtract_grow=0, post_subtract_blur=0, temporal_max=0, subtract_after=True)
     assert half_out.ui["minimax_status"][0]["tone"] == "info"
     assert "50% masked" in half_out.ui["minimax_status"][0]["text"]
 
