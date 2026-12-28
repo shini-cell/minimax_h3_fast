@@ -990,6 +990,7 @@ class MiniMaxH3StreamDecodeSave(io.ComfyNode):
                     "codec",
                     options=["h265-10bit", "h264-8bit"],
                     default="h265-10bit",
+                    advanced=True,
                     tooltip="Video format. h265-10bit keeps smoother gradients; h264-8bit plays everywhere.",
                 ),
                 io.Int.Input(
@@ -997,6 +998,7 @@ class MiniMaxH3StreamDecodeSave(io.ComfyNode):
                     default=20,
                     min=0,
                     max=51,
+                    advanced=True,
                     tooltip="Video quality (lower = sharper, larger file; 18-20 is high quality).",
                 ),
                 io.Boolean.Input(

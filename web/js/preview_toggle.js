@@ -444,10 +444,17 @@ function buildPlaceholderElement(pw, ph, overlay) {
             ? "position:absolute;inset:0;z-index:10;"
             : "width:100%;height:100%;") +
         "box-sizing:border-box;display:flex;align-items:center;justify-content:center;" +
-        "background:repeating-linear-gradient(45deg,rgba(30,30,36,0.92),rgba(30,30,36,0.92) 10px,rgba(38,38,47,0.92) 10px,rgba(38,38,47,0.92) 20px);" +
-        "border:1px dashed #666;border-radius:6px;color:#bbb;font:12px/1.4 monospace;text-align:center;" +
+        "container-type:size;background:rgba(14,14,18,0.68);" +
+        "border:1px dotted rgba(255,255,255,0.14);border-radius:6px;" +
         "overflow:hidden;pointer-events:none;user-select:none;";
-    el.innerHTML = `<div><div>Layout Placeholder</div><div style="opacity:0.75">${pw}×${ph}</div></div>`;
+    const frameStyle =
+        `box-sizing:border-box;display:flex;align-items:center;justify-content:center;` +
+        `aspect-ratio:${pw}/${ph};` +
+        `width:min(100cqw,calc(100cqh * ${pw} / ${ph}));` +
+        `height:min(100cqh,calc(100cqw * ${ph} / ${pw}));` +
+        `background:repeating-linear-gradient(45deg,rgba(36,36,44,0.94),rgba(36,36,44,0.94) 10px,rgba(48,48,60,0.94) 10px,rgba(48,48,60,0.94) 20px);` +
+        `border:1px dashed #888;border-radius:4px;color:#ccc;font:12px/1.4 monospace;text-align:center;overflow:hidden;`;
+    el.innerHTML = `<div style="${frameStyle}"><div><div>Layout Placeholder</div><div style="opacity:0.75">${pw}×${ph}</div></div></div>`;
     return el;
 }
 
@@ -482,11 +489,18 @@ function removePlaceholder(node, resize = true) {
 function addPlaceholder(node) {
     if (hasPlaceholder(node)) return;
     const isCompare = node.comfyClass === "VideoCompareFilesFast" || node.type === "VideoCompareFilesFast";
-    const pw = isCompare ? 1536 : 768;
-    const ph = 1344;
+    let pw = isCompare ? 1536 : 768;
+    let ph = 1344;
 
     const existing = node.widgets?.find((w) => isPreviewWidget(w) && w.element && !w.hidden);
     if (existing) {
+        const media = existing.element.querySelector?.("video, img");
+        const mw = media?.videoWidth || media?.naturalWidth || 0;
+        const mh = media?.videoHeight || media?.naturalHeight || 0;
+        if (mw > 0 && mh > 0) {
+            pw = mw;
+            ph = mh;
+        }
         if (!existing.element.style.position) {
             existing.element.style.position = "relative";
         }

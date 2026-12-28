@@ -343,6 +343,9 @@ const statusExt = registered["minimax_h3_fast.status_ui"];
     assert.equal(node._minimaxOverlayEl, undefined);
     opts[1].callback();
     assert.ok(node._minimaxOverlayEl?.isConnected);
+    assert.ok(node._minimaxOverlayEl.style.cssText.includes("container-type:size"));
+    assert.ok(node._minimaxOverlayEl.innerHTML.includes("aspect-ratio:768/1344"));
+    assert.ok(node._minimaxOverlayEl.innerHTML.includes("width:min(100cqw,calc(100cqh * 768 / 1344))"));
 }
 
 // #5 & #8: advanced_canvas shrinks PREVIEW_NODES back & stays above minimax_status_bar

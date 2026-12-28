@@ -805,7 +805,7 @@ def test_fast_ref_v3_visibility_and_tooltips():
         "vae_tiling", "vae_fp16_accum", "vae_tile_batch",
         "resize_mode", "encode_inpaint_latent",
         "ref_video_0_fps", "ref_video_0_skip_first_frames", "ref_video_0_orig_frames",
-        "inpaint_mask_path", "inpaint_fill_grey", "inpaint_fill_grey_erode",
+        "inpaint_mask_path",
     }
     assert {k for k, v in inputs.items() if getattr(v, "advanced", False)} == advanced
     assert "Option A" not in (inputs["encode_inpaint_latent"].tooltip or "")

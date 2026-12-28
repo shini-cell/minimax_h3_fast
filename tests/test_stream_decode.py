@@ -749,7 +749,7 @@ def test_stream_decode_v3_defaults_and_visibility():
     assert inputs["decode_fp16_accum"].default is True
 
     visible = {
-        "samples", "vae", "fps", "filename_prefix", "codec", "crf", "save_output",
+        "samples", "vae", "fps", "filename_prefix", "save_output",
         "source_video", "mask", "audio", "source_video_path", "mask_path",
     }
     assert {k for k, v in inputs.items() if not getattr(v, "advanced", False)} == visible

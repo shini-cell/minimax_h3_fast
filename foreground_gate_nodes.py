@@ -717,6 +717,7 @@ class ForegroundGateFast(io.ComfyNode):
                 io.String.Input(
                     "yolo_model",
                     default="yolo11l-seg.pt",
+                    advanced=True,
                     tooltip="YOLO segmentation checkpoint in models/ultralytics/ used to find the main person on frame 0.",
                 ),
                 io.Int.Input(
@@ -725,6 +726,7 @@ class ForegroundGateFast(io.ComfyNode):
                     min=320,
                     max=1280,
                     step=32,
+                    advanced=True,
                     tooltip="Image size used by YOLO when detecting the main person on frame 0.",
                 ),
                 io.Float.Input(

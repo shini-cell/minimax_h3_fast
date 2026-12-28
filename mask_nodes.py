@@ -1687,6 +1687,7 @@ class MaskPrepFast(io.ComfyNode):
                     min=0,
                     max=128,
                     optional=True,
+                    advanced=True,
                     tooltip="Expand the foreground person gate_mask in pixels before applying it (0 = off).",
                 ),
                 io.Int.Input(
@@ -1695,6 +1696,7 @@ class MaskPrepFast(io.ComfyNode):
                     min=0,
                     max=128,
                     optional=True,
+                    advanced=True,
                     tooltip="Soften the foreground person gate_mask edge in pixels before applying it (0 = sharp).",
                 ),
                 io.Mask.Input(
@@ -1798,6 +1800,7 @@ class MaskPrepFast(io.ComfyNode):
                     min=0,
                     max=7,
                     optional=True,
+                    advanced=True,
                     tooltip="Temporal median window applied after protect subtraction and post_subtract_grow/blur to stop 1-frame edge jitter and specks (0 = off, 3 = prev/cur/next).",
                 ),
             ],

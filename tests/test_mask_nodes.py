@@ -655,12 +655,13 @@ def test_maskprep_defaults_visibility_and_tooltips():
 
     visible_widgets = {
         "grow", "blur", "temporal_max", "subtract_before", "subtract_after",
-        "post_subtract_grow", "post_subtract_blur", "gate_grow", "gate_blur",
+        "post_subtract_grow", "post_subtract_blur",
     }
     for name in visible_widgets:
         assert not getattr(inputs[name], "advanced", False), f"{name} must stay visible"
 
     advanced_widgets = {
+        "gate_grow", "gate_blur", "post_temporal_smooth",
         "threshold", "invert", "target_width", "target_height", "target_frames",
         "extra_overrides_skin", "save_mask_path", "skip_mask_tensor",
     }

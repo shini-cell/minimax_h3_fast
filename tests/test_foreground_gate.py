@@ -217,7 +217,7 @@ def test_fg_gate_v3_visibility_and_tooltips():
     schema = ForegroundGateFast.define_schema()
     inputs = {i.id: i for i in schema.inputs}
 
-    visible = {"model", "image", "source_video_path", "yolo_model", "yolo_imgsz", "yolo_conf", "target_mode"}
+    visible = {"model", "image", "source_video_path", "yolo_conf", "target_mode"}
     assert {k for k, v in inputs.items() if not getattr(v, "advanced", False)} == visible
     assert all(getattr(inputs[k], "advanced", False) is True for k in inputs if k not in visible)
     assert inputs["skip_fill_holes"].default is True

@@ -1819,7 +1819,6 @@ class MiniMaxH3ReferenceToVideoFast(io.ComfyNode):
                     "inpaint_fill_grey",
                     default=False,
                     optional=True,
-                    advanced=True,
                     tooltip="Fill masked pixels with neutral mid-grey (0.5) on inpaint_latent only to reduce border bleed. Keeps <Video 1> ref and Qwen3-VL unmasked so ref2va keeps motion and garment grounding.",
                 ),
                 io.Int.Input(
@@ -1828,7 +1827,6 @@ class MiniMaxH3ReferenceToVideoFast(io.ComfyNode):
                     min=0,
                     max=128,
                     optional=True,
-                    advanced=True,
                     tooltip="Pixels to erode the grey-fill mask inward before painting 0.5 grey (keeps real background border intact for soft spatial inpaint masks; 0 = legacy full grey).",
                 ),
             ],
