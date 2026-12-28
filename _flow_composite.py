@@ -125,9 +125,15 @@ def pull_push_boundary_offset(
         ds_d.append(F.avg_pool2d(ds_d[-1], kernel_size=2, stride=2, ceil_mode=True))
         ds_w.append(F.avg_pool2d(ds_w[-1], kernel_size=2, stride=2, ceil_mode=True))
 
-    top_w = ds_w[-1]
-    has_bg = top_w.amax(dim=(-2, -1), keepdim=True) > 1e-5
-    delta = torch.where(has_bg, ds_d[-1] / top_w.clamp(min=1e-5), torch.zeros_like(ds_d[-1]))
+    top_d, top_w = ds_d[-1], ds_w[-1]
+    w_sum = top_w.sum(dim=(-2, -1), keepdim=True)
+    has_bg = w_sum > 1e-5
+    glob = top_d.sum(dim=(-2, -1), keepdim=True) / w_sum.clamp(min=1e-5)
+    delta = torch.where(
+        top_w > 1e-5,
+        top_d / top_w.clamp(min=1e-5),
+        torch.where(has_bg, glob, torch.zeros_like(top_d)),
+    )
     for k in range(len(ds_d) - 2, -1, -1):
         wk = ds_w[k]
         up = F.interpolate(delta, size=ds_d[k].shape[-2:], mode="bilinear", align_corners=False)
@@ -301,7 +307,6 @@ class StreamingFlowWindow:
 
         self._gen: list[torch.Tensor] = []
         self._src: list[torch.Tensor] = []
-        self._m: list[torch.Tensor] = []
         self._gs: list[torch.Tensor] = []
         self._gg: list[torch.Tensor] = []
         self._ms: list[torch.Tensor] = []
@@ -347,7 +352,6 @@ class StreamingFlowWindow:
             self._last_gs = gs_t
             self._gen.append(gen_f[t])
             self._src.append(src_f[t])
-            self._m.append(m_f[t])
             self._gs.append(gs_t)
             self._gg.append(gg_b[t : t + 1])
             self._ms.append(ms_b[t : t + 1])
@@ -364,7 +368,6 @@ class StreamingFlowWindow:
         if keep_from > 0:
             self._gen = self._gen[keep_from:]
             self._src = self._src[keep_from:]
-            self._m = self._m[keep_from:]
             self._gs = self._gs[keep_from:]
             self._gg = self._gg[keep_from:]
             self._ms = self._ms[keep_from:]
@@ -376,17 +379,17 @@ class StreamingFlowWindow:
     def flush(self) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None:
         """Emit remaining buffered frames and reset internal state."""
         if self._emitted >= len(self._gen):
-            self._clear()
+            self.clear()
             return None
         centers = list(range(self._emitted, len(self._gen)))
         out = self._process_centers(centers)
-        self._clear()
+        self.clear()
         return out
 
-    def _clear(self) -> None:
+    def clear(self) -> None:
+        """Release all buffered tensors and reset window state."""
         self._gen.clear()
         self._src.clear()
-        self._m.clear()
         self._gs.clear()
         self._gg.clear()
         self._ms.clear()

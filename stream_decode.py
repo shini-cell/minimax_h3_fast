@@ -932,6 +932,8 @@ def stream_decode_composite_save(
                 pass
         raise
     finally:
+        if flow_window is not None:
+            flow_window.clear()
         if proc is not None and proc.poll() is None:
             proc.kill()
         if pipe_writer is not None:

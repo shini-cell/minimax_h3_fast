@@ -1141,6 +1141,15 @@ def test_pull_push_boundary_offset_dual_zone_and_all_masked():
     assert torch.allclose(out_mix[0], g_mix[0], atol=1e-6)
     assert torch.allclose(out_mix[1], s_mix[1], atol=1e-4)
 
+    # Large close-up mask where interior top-level pyramid cells have top_w == 0 must not dip to 0.0
+    s_big = torch.full((1, 3, 256, 256), 0.7, dtype=torch.float32)
+    g_big = torch.full((1, 3, 256, 256), 0.4, dtype=torch.float32)  # constant +0.3 offset everywhere
+    m_big = torch.ones((1, 1, 256, 256), dtype=torch.float32)
+    m_big[:, :, :8, :] = 0.0
+    m_big[:, :, -8:, :] = 0.0
+    out_big = pull_push_boundary_offset(s_big, g_big, m_big, levels=4)
+    assert torch.allclose(out_big[:, :, 96:160, 96:160], s_big[:, :, 96:160, 96:160], atol=1e-4)
+
 
 def test_gpu_farneback_batch_synthetic_shift_and_flat_safe():
     from _flow_composite import gpu_farneback_batch
@@ -1194,6 +1203,12 @@ def test_streaming_flow_window_exact_frame_counts(n_frames: int):
     assert torch.allclose(s_all, src, atol=1e-6)
     assert torch.isfinite(g_all).all() and torch.isfinite(m_all).all()
     assert win.flush() is None
+
+    # Streaming in 4-frame chunks matches single full-clip push + flush
+    win_batch = StreamingFlowWindow(radius=2, ds=4)
+    b_res = [x for x in (win_batch.push(gen, src, m), win_batch.flush()) if x is not None]
+    assert torch.allclose(g_all, torch.cat([x[0] for x in b_res], dim=0), atol=1e-5)
+    assert torch.allclose(m_all, torch.cat([x[2] for x in b_res], dim=0), atol=1e-5)
 
 
 def test_streaming_flow_window_cut_isolation_and_ylow_black_and_pulse():
