@@ -860,6 +860,8 @@ def test_fast_ref_disk_streaming_qwen_subset_and_vae(tmp_path: Path, monkeypatch
             self.patcher = SimpleNamespace()
         def process_input(self, x):
             return x * 2.0 - 1.0
+        def encode(self, frames):
+            return frames.mean().view(1, 1, 1, 1, 1)
         def vae_output_dtype(self):
             return torch.float32
 
@@ -1650,6 +1652,8 @@ def test_fast_ref_inpaint_fill_grey_streamed_and_cache_isolated(tmp_path: Path):
             self.patcher = SimpleNamespace()
         def process_input(self, x):
             return x * 2.0 - 1.0
+        def encode(self, frames):
+            return frames.mean().view(1, 1, 1, 1, 1)
         def vae_output_dtype(self):
             return torch.float32
 
@@ -1761,6 +1765,8 @@ def test_fast_ref_inpaint_fill_grey_erode_invalidates_cache(tmp_path: Path):
             self.patcher = SimpleNamespace()
         def process_input(self, x):
             return x * 2.0 - 1.0
+        def encode(self, frames):
+            return frames.mean().view(1, 1, 1, 1, 1)
         def vae_output_dtype(self):
             return torch.float32
 
@@ -1785,5 +1791,15 @@ def test_fast_ref_inpaint_fill_grey_erode_invalidates_cache(tmp_path: Path):
         )
         assert vae.first_stage_model.calls == calls_after_e0 + 2
         assert not torch.equal(out0[2]["samples"], out8[2]["samples"])
+
+        # Also verify _encode_video_resized_chunked (in-memory tensor path) respects fill_mask_erode
+        frames_mem = torch.ones((22, 64, 64, 3), dtype=torch.float32)
+        z_mem_e0 = minimax_fast_ref._encode_video_resized_chunked(
+            vae, frames_mem, 64, 64, fill_mask_path=str(rmk), fill_mask_erode=0
+        )
+        z_mem_e8 = minimax_fast_ref._encode_video_resized_chunked(
+            vae, frames_mem, 64, 64, fill_mask_path=str(rmk), fill_mask_erode=8
+        )
+        assert not torch.equal(z_mem_e0, z_mem_e8)
     finally:
         minimax_fast_ref._clear_vae_latent_cache()

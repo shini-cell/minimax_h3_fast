@@ -440,30 +440,34 @@ class StreamingFlowWindow:
 
         if loc_c:
             grid = _make_base_grid(sh, sw, dev, torch.float32)
-            lc_t = torch.tensor(loc_c, device=dev, dtype=torch.long)
-            pw_t = torch.tensor(pair_w, device=dev, dtype=torch.float32).view(-1, 1, 1, 1)
+            for p0 in range(0, len(loc_c), 64):
+                p1 = min(len(loc_c), p0 + 64)
+                lc_t = torch.tensor(loc_c[p0:p1], device=dev, dtype=torch.long)
+                bc_s = buf_c[p0:p1]
+                bn_s = buf_nb[p0:p1]
+                pw_t = torch.tensor(pair_w[p0:p1], device=dev, dtype=torch.float32).view(-1, 1, 1, 1)
 
-            s0, s1 = gs_all[buf_c], gs_all[buf_nb]
-            fl_s = gpu_farneback_batch(s0, s1)
-            warped_m = _warp_px(ms_all[buf_nb], fl_s, grid)
-            w_m = pw_t.expand_as(warped_m)
-            if self.occ_sigma_mask > 0.0:
-                warped_si = _warp_px(s1, fl_s, grid)
-                phot_s = (warped_si - s0).abs() / 255.0
-                w_m = w_m * torch.exp(-((phot_s / self.occ_sigma_mask) ** 2))
-            acc_m.index_add_(0, lc_t, w_m * warped_m)
-            wt_m.index_add_(0, lc_t, w_m)
+                s0, s1 = gs_all[bc_s], gs_all[bn_s]
+                fl_s = gpu_farneback_batch(s0, s1)
+                warped_m = _warp_px(ms_all[bn_s], fl_s, grid)
+                w_m = pw_t.expand_as(warped_m)
+                if self.occ_sigma_mask > 0.0:
+                    warped_si = _warp_px(s1, fl_s, grid)
+                    phot_s = (warped_si - s0).abs() / 255.0
+                    w_m = w_m * torch.exp(-((phot_s / self.occ_sigma_mask) ** 2))
+                acc_m.index_add_(0, lc_t, w_m * warped_m)
+                wt_m.index_add_(0, lc_t, w_m)
 
-            g0, g1 = gg_all[buf_c], gg_all[buf_nb]
-            fl_g = gpu_farneback_batch(g0, g1)
-            warped_y = _warp_px(gg_low_all[buf_nb], fl_g, grid)
-            w_y = (pw_t ** 0.5).expand_as(warped_y)
-            if self.occ_sigma_ylow > 0.0:
-                warped_gi = _warp_px(g1, fl_g, grid)
-                phot_g = (warped_gi - g0).abs() / 255.0
-                w_y = w_y * torch.exp(-((phot_g / self.occ_sigma_ylow) ** 2))
-            acc_y.index_add_(0, lc_t, w_y * warped_y)
-            wt_y.index_add_(0, lc_t, w_y)
+                g0, g1 = gg_all[bc_s], gg_all[bn_s]
+                fl_g = gpu_farneback_batch(g0, g1)
+                warped_y = _warp_px(gg_low_all[bn_s], fl_g, grid)
+                w_y = (pw_t ** 0.5).expand_as(warped_y)
+                if self.occ_sigma_ylow > 0.0:
+                    warped_gi = _warp_px(g1, fl_g, grid)
+                    phot_g = (warped_gi - g0).abs() / 255.0
+                    w_y = w_y * torch.exp(-((phot_g / self.occ_sigma_ylow) ** 2))
+                acc_y.index_add_(0, lc_t, w_y * warped_y)
+                wt_y.index_add_(0, lc_t, w_y)
 
         m_stab_s = acc_m / wt_m.clamp(min=1e-6)
         y_smooth = acc_y / wt_y.clamp(min=1e-6)

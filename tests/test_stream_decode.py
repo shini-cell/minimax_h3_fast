@@ -1348,3 +1348,24 @@ def test_stream_decode_flow_guided_and_pull_push_integration(tmp_path: Path):
     )
     assert written_lin == 6
     assert probe_video(str(out_lin))["nb_frames"] == 6
+
+    # blend_mode="flow_guided_linear_light" paired with local_ring and global
+    for cm in ("local_ring", "global"):
+        out_cm = tmp_path / f"flow_{cm}.mp4"
+        _, written_cm = stream_decode_composite_save(
+            vae=vae,
+            samples={"samples": z_vid},
+            out_path=str(out_cm),
+            fps=24.0,
+            codec="h264-8bit",
+            orig_frames=6,
+            source_video=src,
+            mask=mask,
+            color_match=True,
+            color_match_mode=cm,
+            blend_mode="flow_guided_linear_light",
+            save_metadata=False,
+            anti_brick=False,
+        )
+        assert written_cm == 6
+        assert probe_video(str(out_cm))["nb_frames"] == 6
