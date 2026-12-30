@@ -1265,3 +1265,31 @@ def test_mask_prep_fingerprint_gc_rmk_race_no_leak(tmp_path: Path, monkeypatch: 
     leftover = sorted(p.name for p in tmp_path.glob("*.rmk"))
     assert leftover == [], f"Orphaned .rmk files leaked on disk: {leftover}"
 
+
+def test_pending_rmk_unlinks_bounded_retries_and_force_drain(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    import mask_nodes
+
+    locked = str(tmp_path / "locked.rmk")
+    monkeypatch.setattr(mask_nodes, "_PENDING_RMK_UNLINKS", {})
+    monkeypatch.setattr(mask_nodes, "_LIVE_RMK_FILES", {})
+    attempts = {"n": 0}
+    allow_unlink = {"ok": False}
+
+    def _fake_try(p: str) -> bool:
+        attempts["n"] += 1
+        return allow_unlink["ok"]
+
+    monkeypatch.setattr(mask_nodes, "_try_unlink_rmk", _fake_try)
+    mask_nodes._unlink_rmk_quietly(locked)
+    for _ in range(20):
+        mask_nodes._drain_pending_rmk_unlinks()
+    # Initial fail + retries up to _MAX_PENDING_RMK_RETRIES, then stopped burning syscalls
+    assert attempts["n"] == mask_nodes._MAX_PENDING_RMK_RETRIES
+    assert locked in mask_nodes._PENDING_RMK_UNLINKS
+
+    # force=True (atexit) retries once more and cleans up when unlocked
+    allow_unlink["ok"] = True
+    mask_nodes._drain_pending_rmk_unlinks(force=True)
+    assert attempts["n"] == mask_nodes._MAX_PENDING_RMK_RETRIES + 1
+    assert locked not in mask_nodes._PENDING_RMK_UNLINKS
+

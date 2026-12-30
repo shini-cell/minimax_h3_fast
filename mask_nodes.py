@@ -1464,7 +1464,9 @@ _RAW_MASK_HEADER = struct.Struct("<4sIII")
 _MASK_FILE_STATE: dict[str, tuple[str, int]] = {}
 _LIVE_RMK_LOCK = threading.Lock()
 _LIVE_RMK_FILES: dict[str, dict[str, int]] = {}
-_PENDING_RMK_UNLINKS: set[str] = set()
+_PENDING_RMK_UNLINKS: dict[str, int] = {}
+_MAX_PENDING_RMK_RETRIES = 8
+_MAX_PENDING_RMK_ENTRIES = 128
 _RMK_SEQ = itertools.count()
 # Bound live .rmk files kept for RAMPressureCache entries per node (~5-6 1.5 MP 350f masks).
 _MAX_LIVE_RMK_BYTES = 4 * 1024 * 1024 * 1024
@@ -1480,30 +1482,48 @@ def _try_unlink_rmk(path: str) -> bool:
         return False
 
 
-def _drain_pending_rmk_unlinks() -> None:
+def _drain_pending_rmk_unlinks(force: bool = False) -> None:
     with _LIVE_RMK_LOCK:
         if not _PENDING_RMK_UNLINKS:
             return
         candidates = [
-            p for p in _PENDING_RMK_UNLINKS if not any(p in live for live in _LIVE_RMK_FILES.values())
+            p
+            for p, tries in _PENDING_RMK_UNLINKS.items()
+            if (force or tries < _MAX_PENDING_RMK_RETRIES)
+            and not any(p in live for live in _LIVE_RMK_FILES.values())
         ]
     if not candidates:
         return
-    done = {p for p in candidates if _try_unlink_rmk(p)}
-    if done:
+    done: set[str] = set()
+    failed: list[str] = []
+    for p in candidates:
+        if _try_unlink_rmk(p):
+            done.add(p)
+        else:
+            failed.append(p)
+    if done or failed:
         with _LIVE_RMK_LOCK:
-            _PENDING_RMK_UNLINKS.difference_update(done)
+            for p in done:
+                _PENDING_RMK_UNLINKS.pop(p, None)
+            for p in failed:
+                if p in _PENDING_RMK_UNLINKS:
+                    _PENDING_RMK_UNLINKS[p] += 1
 
 
 def _unlink_rmk_quietly(path: str) -> None:
     if not _try_unlink_rmk(path):
         with _LIVE_RMK_LOCK:
             if not any(path in live for live in _LIVE_RMK_FILES.values()):
-                _PENDING_RMK_UNLINKS.add(path)
+                _PENDING_RMK_UNLINKS.setdefault(path, 1)
+                while len(_PENDING_RMK_UNLINKS) > _MAX_PENDING_RMK_ENTRIES:
+                    oldest = next(iter(_PENDING_RMK_UNLINKS))
+                    if oldest == path:
+                        break
+                    _PENDING_RMK_UNLINKS.pop(oldest, None)
     _drain_pending_rmk_unlinks()
 
 
-atexit.register(_drain_pending_rmk_unlinks)
+atexit.register(_drain_pending_rmk_unlinks, True)
 
 
 def _release_rmk(node_key: str, path: str) -> None:
