@@ -134,6 +134,7 @@ Frontend extensions under `web/js/` (loaded via `WEB_DIRECTORY = "./web"`):
   - **Resizable previews:** Caps preview `computeLayoutSize` min-height to `60 px` with `object-fit: contain` so you can drag-resize nodes freely.
   - **Default preview volume:** Initializes `<video>` preview volume to `15%` (`0.15`) once per element without overriding manual slider adjustments.
   - **Layout placeholders:** Right-click **Show / Hide layout placeholder** (or **Show all / Clear all layout placeholders**) overlays a non-serialized aspect-fitted `768×1344` (`1536×1344` for `VideoCompareFilesFast`, or loaded media dimensions when present) box using CSS container queries (`object-fit: contain` parity with letterbox/pillarbox margins) for arranging workflows before running (`v4.9.1`).
+- **Top-bar Real RAM / Cache monitor (`v4.11.0`, `web/js/ram_monitor_ui.js` + `ram_monitor_ui.css`):** Compact two-bar top-bar pill (`Real RAM` + `Cache`, matte `instrument-dark` styling) backed by `GET /minimax_h3_fast/ram_stats` (`_ram_stats.py`: cgroup v2 → cgroup v1 → `/proc/meminfo` → `psutil` fallback, plus `/proc/self/status` process breakdown). Separates real working-set RAM (`anon + shmem + max(0, kernel - slab_reclaimable)`) from reclaimable page cache (`#60a5fa`), polls every `2s` while the tab is visible, shows full breakdown on hover, and toggles via Settings (`minimax_h3_fast.show_true_ram`). On Windows (`psutil`), `Cache` reports `0.0G`; Linux/WSL2 report both bars.
 
 ## Installation
 
