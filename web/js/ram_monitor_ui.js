@@ -10,7 +10,7 @@ function fmtGiB(bytes) {
     return g >= 100 ? `${g.toFixed(0)}` : `${g.toFixed(1)}`;
 }
 
-function pctColor(pct) {
+function realColor(pct) {
     if (pct >= 90) return "#ef4444";
     if (pct >= 75) return "#f59e0b";
     return "#22c55e";
@@ -22,7 +22,7 @@ function buildTooltip(data) {
     const lim = data.limit_bytes || 0;
     const cache = data.cache_bytes || 0;
     const pct = lim > 0 ? ` (${Math.round((real / lim) * 100)}%)` : "";
-    lines.push(`True RAM: ${fmtGiB(real)} / ${fmtGiB(lim)} GiB${pct}`);
+    lines.push(`Real RAM: ${fmtGiB(real)} / ${fmtGiB(lim)} GiB${pct}`);
     lines.push(`Page cache (reclaimable): ${fmtGiB(cache)} GiB`);
     const b = data.breakdown;
     if (b) {
@@ -46,31 +46,29 @@ function buildTooltip(data) {
     return lines.join("\n");
 }
 
-function createWidget() {
-    const wrap = document.createElement("div");
-    wrap.id = "minimax-true-ram-monitor";
-    Object.assign(wrap.style, {
-        display: "inline-flex",
+function makeRow(name, defaultColor) {
+    const row = document.createElement("div");
+    Object.assign(row.style, {
+        display: "flex",
         alignItems: "center",
-        gap: "6px",
-        padding: "2px 8px",
-        margin: "0 4px",
-        borderRadius: "4px",
-        background: "rgba(24, 24, 28, 0.85)",
-        border: "1px solid rgba(255, 255, 255, 0.14)",
-        fontFamily: "monospace",
-        fontSize: "11px",
-        lineHeight: "16px",
-        color: "#e5e7eb",
-        cursor: "default",
-        userSelect: "none",
-        whiteSpace: "nowrap",
+        gap: "5px",
+        height: "10px",
+    });
+
+    const tag = document.createElement("span");
+    tag.textContent = name;
+    Object.assign(tag.style, {
+        width: "32px",
+        fontSize: "9px",
+        color: "#9ca3af",
+        letterSpacing: "0.02em",
+        flexShrink: "0",
     });
 
     const barOuter = document.createElement("div");
     Object.assign(barOuter.style, {
         width: "44px",
-        height: "8px",
+        height: "5px",
         borderRadius: "2px",
         background: "rgba(255, 255, 255, 0.12)",
         overflow: "hidden",
@@ -81,17 +79,50 @@ function createWidget() {
     Object.assign(barFill.style, {
         width: "0%",
         height: "100%",
-        background: "#22c55e",
+        background: defaultColor,
         transition: "width 0.3s ease, background-color 0.3s ease",
     });
     barOuter.appendChild(barFill);
 
-    const label = document.createElement("span");
-    label.textContent = "RAM \u2014";
+    const val = document.createElement("span");
+    val.textContent = "\u2014";
+    Object.assign(val.style, {
+        fontSize: "10px",
+        color: "#e5e7eb",
+        fontVariantNumeric: "tabular-nums",
+    });
 
-    wrap.appendChild(barOuter);
-    wrap.appendChild(label);
-    return { wrap, barFill, label };
+    row.appendChild(tag);
+    row.appendChild(barOuter);
+    row.appendChild(val);
+    return { row, barFill, val };
+}
+
+function createWidget() {
+    const wrap = document.createElement("div");
+    wrap.id = "minimax-true-ram-monitor";
+    Object.assign(wrap.style, {
+        display: "inline-flex",
+        flexDirection: "column",
+        justifyContent: "center",
+        gap: "2px",
+        padding: "3px 7px",
+        margin: "0 4px",
+        borderRadius: "4px",
+        background: "rgba(24, 24, 28, 0.82)",
+        border: "1px solid rgba(255, 255, 255, 0.12)",
+        fontFamily: "monospace",
+        lineHeight: "10px",
+        cursor: "default",
+        userSelect: "none",
+        whiteSpace: "nowrap",
+    });
+
+    const realRow = makeRow("REAL", "#22c55e");
+    const cacheRow = makeRow("CACHE", "#38bdf8");
+    wrap.appendChild(realRow.row);
+    wrap.appendChild(cacheRow.row);
+    return { wrap, realRow, cacheRow };
 }
 
 function mountWidget(el) {
@@ -118,7 +149,7 @@ app.registerExtension({
     settings: [
         {
             id: SETTING_ID,
-            name: "Show True RAM monitor (excludes page cache)",
+            name: "Show Real/Cache RAM monitor",
             type: "boolean",
             defaultValue: true,
         },
@@ -142,14 +173,19 @@ app.registerExtension({
                 const data = await res.json();
                 if (!data || data.source === "unavailable") return;
                 const real = Number(data.real_bytes) || 0;
+                const cache = Number(data.cache_bytes) || 0;
                 const lim = Number(data.limit_bytes) || 0;
-                const pct = lim > 0 ? Math.min(100, Math.max(0, (real / lim) * 100)) : 0;
-                ui.barFill.style.width = `${pct.toFixed(1)}%`;
-                ui.barFill.style.background = pctColor(pct);
-                ui.label.textContent =
-                    lim > 0
-                        ? `RAM ${fmtGiB(real)}/${fmtGiB(lim)}G`
-                        : `RAM ${fmtGiB(real)}G`;
+                const realPct = lim > 0 ? Math.min(100, Math.max(0, (real / lim) * 100)) : 0;
+                const cachePct = lim > 0 ? Math.min(100, Math.max(0, (cache / lim) * 100)) : 0;
+
+                ui.realRow.barFill.style.width = `${realPct.toFixed(1)}%`;
+                ui.realRow.barFill.style.background = realColor(realPct);
+                ui.realRow.val.textContent =
+                    lim > 0 ? `${fmtGiB(real)}/${fmtGiB(lim)}G` : `${fmtGiB(real)}G`;
+
+                ui.cacheRow.barFill.style.width = `${cachePct.toFixed(1)}%`;
+                ui.cacheRow.val.textContent = `${fmtGiB(cache)}G`;
+
                 ui.wrap.title = buildTooltip(data);
             } catch {
                 // ignore transient network errors while server restarts
