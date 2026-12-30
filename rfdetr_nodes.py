@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import os
 import struct
 import time
@@ -350,6 +351,40 @@ def _parse_rfdetr_outputs(raw_out: Any) -> tuple[torch.Tensor, torch.Tensor] | N
     return None
 
 
+@contextlib.contextmanager
+def _promote_postprocess_fp32(predictor: Any):
+    """Ensure rfdetr PostProcess runs in fp32 so fp16/bf16 fallback models avoid mask/score jitter."""
+    native = _get_predictor_native(predictor)
+    wrapper = getattr(native, "model", None) if native is not None else None
+    pp = getattr(wrapper, "postprocess", None) if wrapper is not None else None
+    orig_forward = getattr(pp, "forward", None) if pp is not None else None
+    if not callable(orig_forward):
+        yield
+        return
+
+    had_own = "forward" in getattr(pp, "__dict__", {})
+
+    def _fp32_forward(outputs, target_sizes, *args, **kwargs):
+        if isinstance(outputs, dict):
+            outputs = {
+                k: (v.float() if torch.is_tensor(v) and v.is_floating_point() and v.dtype != torch.float32 else v)
+                for k, v in outputs.items()
+            }
+        return orig_forward(outputs, target_sizes, *args, **kwargs)
+
+    pp.forward = _fp32_forward
+    try:
+        yield
+    finally:
+        if had_own:
+            pp.forward = orig_forward
+        else:
+            try:
+                delattr(pp, "forward")
+            except AttributeError:
+                pp.forward = orig_forward
+
+
 def _union_selected_masks_gpu(
     masks_b: torch.Tensor,
     q_indices: torch.Tensor,
@@ -655,7 +690,8 @@ def run_rfdetr_accessory_masks(
                         .numpy()
                     )
                 frames = [chunk_u8[k] for k in range(chunk_u8.shape[0])]
-                batch_out = predictor.predict(frames, threshold=thresh_f, include_source_image=False, batch=bs)
+                with _promote_postprocess_fp32(predictor):
+                    batch_out = predictor.predict(frames, threshold=thresh_f, include_source_image=False, batch=bs)
                 if not isinstance(batch_out, list):
                     batch_out = [batch_out]
 

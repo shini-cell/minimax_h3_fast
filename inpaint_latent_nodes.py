@@ -377,24 +377,40 @@ def _reduce_mask_tensor_or_path(
         else:
             raise FileNotFoundError(f"MiniMaxH3InpaintLatentFast: mask_path does not exist: {raw_path}")
 
+    reader: RawMaskReader | None = None
+    if use_path:
+        try:
+            reader = RawMaskReader(raw_path)
+        except (OSError, ValueError, EOFError) as exc:
+            if not is_mask_stub(mask):
+                logger.warning(
+                    "[MiniMaxH3InpaintLatentFast] Corrupt/unreadable mask_path (%s: %s); falling back to mask tensor.",
+                    raw_path,
+                    exc,
+                )
+                use_path = False
+                reader = None
+            else:
+                raise
+
     if not use_path and is_mask_stub(mask):
         return None
 
-    spatial, groups_fn, token, chunk_latents = _resolve_vae_geometry(vae, token_snap=token_snap)
-    if grow_temp_mode == "chunks":
-        if chunk_latents is None:
-            raise ValueError(
-                "grow_temp_mode 'chunks' requires a chunked encoder (e.g. stock MiniMax H3 VAE)"
-            )
-        if grow_temporal < 0:
-            raise ValueError("grow_temp_mode 'chunks' requires grow_temporal >= 0")
+    try:
+        spatial, groups_fn, token, chunk_latents = _resolve_vae_geometry(vae, token_snap=token_snap)
+        if grow_temp_mode == "chunks":
+            if chunk_latents is None:
+                raise ValueError(
+                    "grow_temp_mode 'chunks' requires a chunked encoder (e.g. stock MiniMax H3 VAE)"
+                )
+            if grow_temporal < 0:
+                raise ValueError("grow_temp_mode 'chunks' requires grow_temporal >= 0")
 
-    target_hw = (target_thw[1], target_thw[2]) if target_thw is not None else None
+        target_hw = (target_thw[1], target_thw[2]) if target_thw is not None else None
 
-    def _run_on_device(dev: torch.device) -> torch.Tensor:
-        if use_path:
-            reader = RawMaskReader(raw_path)
-            try:
+        def _run_on_device(dev: torch.device) -> torch.Tensor:
+            if reader is not None:
+                reader.seek(0)
                 cur_pos = [0]
 
                 def _read_rmk(s: int, e: int) -> torch.Tensor:
@@ -422,44 +438,45 @@ def _reduce_mask_tensor_or_path(
                     dev,
                     target_hw=target_hw,
                 )
-            finally:
-                reader.close()
 
-        assert mask is not None
-        m3 = _to_3d_mask(mask)
-        t, h, w = int(m3.shape[0]), int(m3.shape[1]), int(m3.shape[2])
-        return _reduce_mask_streamed(
-            lambda s, e: m3[s:e],
-            t,
-            h,
-            w,
-            spatial,
-            groups_fn,
-            token,
-            chunk_latents,
-            spatial_method,
-            temporal_method,
-            grow_spatial,
-            grow_temporal,
-            grow_temp_mode,
-            dev,
-            target_hw=target_hw,
-        )
-
-    device = comfy.model_management.get_torch_device()
-    reduced: torch.Tensor | None = None
-    if device.type != "cpu":
-        try:
-            reduced = _run_on_device(device)
-        except Exception as exc:
-            logger.warning(
-                "[MiniMaxH3InpaintLatentFast] mask reduction on %s failed (%s), retrying on CPU",
-                device,
-                exc,
+            assert mask is not None
+            m3 = _to_3d_mask(mask)
+            t, h, w = int(m3.shape[0]), int(m3.shape[1]), int(m3.shape[2])
+            return _reduce_mask_streamed(
+                lambda s, e: m3[s:e],
+                t,
+                h,
+                w,
+                spatial,
+                groups_fn,
+                token,
+                chunk_latents,
+                spatial_method,
+                temporal_method,
+                grow_spatial,
+                grow_temporal,
+                grow_temp_mode,
+                dev,
+                target_hw=target_hw,
             )
-            comfy.model_management.soft_empty_cache()
-    if reduced is None:
-        reduced = _run_on_device(torch.device("cpu"))
+
+        device = comfy.model_management.get_torch_device()
+        reduced: torch.Tensor | None = None
+        if device.type != "cpu":
+            try:
+                reduced = _run_on_device(device)
+            except Exception as exc:
+                logger.warning(
+                    "[MiniMaxH3InpaintLatentFast] mask reduction on %s failed (%s), retrying on CPU",
+                    device,
+                    exc,
+                )
+                comfy.model_management.soft_empty_cache()
+        if reduced is None:
+            reduced = _run_on_device(torch.device("cpu"))
+    finally:
+        if reader is not None:
+            reader.close()
 
     if target_thw is not None:
         target_t = target_thw[0]

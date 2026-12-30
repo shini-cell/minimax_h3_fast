@@ -851,3 +851,424 @@ def test_rfdetr_small_video_hits_cache_first_lookup(tmp_path: Path, monkeypatch:
     assert hit.ui["minimax_cache"][0]["status"] == "hit"
     assert len(load_calls) == 1, f"Expected single cache lookup, got {len(load_calls)}"
     assert torch.equal(hit.args[0], miss.args[0])
+
+
+def test_rfdetr_fp16_vs_fp32_postprocess_parity_highres(monkeypatch):
+    import pytest
+    import rfdetr_nodes
+
+    class _DtypeInfModel(torch.nn.Module):
+        def __init__(self, out_dtype: torch.dtype):
+            super().__init__()
+            self.out_dtype = out_dtype
+            self.p = torch.nn.Parameter(torch.zeros(1, dtype=out_dtype))
+
+        def forward(self, x):
+            assert x.dtype == self.out_dtype
+            b = x.shape[0]
+            logits = torch.full((b, 2, 30), -10.0, dtype=self.out_dtype, device=x.device)
+            logits[:, 0, 14] = torch.tensor(0.5, dtype=self.out_dtype)
+            # Smooth diagonal ramp across 108x108 mask head crossing 0.0
+            yy = torch.linspace(-1.0, 1.0, 108, dtype=torch.float32, device=x.device)[:, None]
+            xx = torch.linspace(-1.0, 1.0, 108, dtype=torch.float32, device=x.device)[None, :]
+            ramp = (yy + xx).to(self.out_dtype)
+            masks = torch.full((b, 2, 108, 108), -5.0, dtype=self.out_dtype, device=x.device)
+            masks[:, 0] = ramp
+            return (torch.zeros((b, 2, 4), dtype=self.out_dtype, device=x.device), logits, masks)
+
+    def _make_pred(out_dtype: torch.dtype):
+        return SimpleNamespace(
+            means=[0.5, 0.5, 0.5],
+            stds=[0.5, 0.5, 0.5],
+            _optimized_dtype=out_dtype,
+            model=SimpleNamespace(
+                inference_model=_DtypeInfModel(out_dtype),
+                resolution=32,
+                device=torch.device("cpu"),
+                postprocess=SimpleNamespace(num_select=2),
+                args=SimpleNamespace(use_grouppose_keypoints=False),
+            ),
+        )
+
+    for h, w in [(1664, 928), (1920, 1088), (1088, 1920)]:
+        img = torch.zeros((1, h, w, 3), dtype=torch.float32)
+        out_fp16 = run_rfdetr_accessory_masks(
+            _make_pred(torch.float16),
+            img,
+            always_ids={14},
+            glove_enabled=False,
+            threshold=0.30,
+            device=torch.device("cpu"),
+            output_native_res=False,
+        )
+        out_fp32 = run_rfdetr_accessory_masks(
+            _make_pred(torch.float32),
+            img,
+            always_ids={14},
+            glove_enabled=False,
+            threshold=0.30,
+            device=torch.device("cpu"),
+            output_native_res=False,
+        )
+        assert out_fp16.shape == (1, h, w)
+        assert out_fp16.dtype == torch.float32
+        assert torch.equal(out_fp16, out_fp32)
+
+        # Also check collect_dets=True path parity on fp16 vs fp32
+        out_det16, blob16 = run_rfdetr_accessory_masks(
+            _make_pred(torch.float16),
+            img,
+            always_ids={14},
+            glove_enabled=False,
+            threshold=0.30,
+            device=torch.device("cpu"),
+            output_native_res=False,
+            collect_dets=True,
+            cache_floor=0.15,
+        )
+        assert torch.equal(out_det16, out_fp16)
+        assert len(blob16) > 12
+
+    # Fallback predictor.predict() path promotes PostProcess inputs to fp32 and restores forward
+    seen_dtypes: list[tuple[torch.dtype, torch.dtype, torch.dtype]] = []
+
+    class _FakePP(torch.nn.Module):
+        def forward(self, outputs, target_sizes, score_threshold=None):
+            seen_dtypes.append((outputs["pred_logits"].dtype, outputs["pred_boxes"].dtype, outputs["pred_masks"].dtype))
+            return [
+                {
+                    "scores": outputs["pred_logits"][0, :, 14].sigmoid(),
+                    "labels": torch.tensor([14], dtype=torch.int64),
+                    "boxes": outputs["pred_boxes"][0],
+                    "masks": (outputs["pred_masks"][0:1, 0:1] > 0.0),
+                }
+            ]
+
+    pp = _FakePP()
+
+    class _FallbackPredictor:
+        def __init__(self, should_raise: bool = False):
+            self.model = SimpleNamespace(postprocess=pp)
+            self.should_raise = should_raise
+
+        def predict(self, frames, threshold=0.30, include_source_image=False, batch=None):
+            raw = {
+                "pred_logits": torch.full((1, 1, 30), 2.0, dtype=torch.float16),
+                "pred_boxes": torch.zeros((1, 1, 4), dtype=torch.float16),
+                "pred_masks": torch.ones((1, 1, 16, 16), dtype=torch.float16),
+            }
+            res = self.model.postprocess(raw, torch.tensor([[16, 16]]))
+            if self.should_raise:
+                raise RuntimeError("boom")
+            return [SimpleNamespace(detections=_FakeDet(np.array([14], dtype=np.int32), res[0]["masks"][0].numpy()))]
+
+    fb = _FallbackPredictor()
+    out_fb = run_rfdetr_accessory_masks(
+        fb,
+        torch.zeros((1, 16, 16, 3)),
+        always_ids={14},
+        glove_enabled=False,
+        device=torch.device("cpu"),
+    )
+    assert seen_dtypes == [(torch.float32, torch.float32, torch.float32)]
+    assert out_fb.shape == (1, 16, 16)
+    assert "forward" not in pp.__dict__
+
+    with pytest.raises(RuntimeError, match="boom"):
+        run_rfdetr_accessory_masks(
+            _FallbackPredictor(should_raise=True),
+            torch.zeros((1, 16, 16, 3)),
+            always_ids={14},
+            glove_enabled=False,
+            device=torch.device("cpu"),
+        )
+    assert "forward" not in pp.__dict__
+
+    if torch.cuda.is_available():
+        try:
+            from rfdetr.models.postprocess import PostProcess
+        except ImportError:
+            PostProcess = None
+        if PostProcess is not None:
+            dev = torch.device("cuda")
+            torch.manual_seed(0)
+            real_pp = PostProcess(num_select=5)
+            l32 = torch.randn((1, 5, 30), device=dev, dtype=torch.float32)
+            b32 = torch.rand((1, 5, 4), device=dev, dtype=torch.float32)
+            m32 = torch.randn((1, 5, 108, 108), device=dev, dtype=torch.float32)
+            sizes = torch.tensor([[1664, 928]], device=dev)
+            ref = real_pp({"pred_logits": l32, "pred_boxes": b32, "pred_masks": m32}, sizes)[0]
+            wrapped_pred = SimpleNamespace(model=SimpleNamespace(postprocess=real_pp))
+            with rfdetr_nodes._promote_postprocess_fp32(wrapped_pred):
+                got = real_pp({"pred_logits": l32.half(), "pred_boxes": b32.half(), "pred_masks": m32.half()}, sizes)[0]
+                # Promoted fp32 matches fp32 PostProcess on identical fp16-quantized inputs
+                ref_q = real_pp(
+                    {"pred_logits": l32.half().float(), "pred_boxes": b32.half().float(), "pred_masks": m32.half().float()},
+                    sizes,
+                )[0]
+                assert torch.equal(got["masks"], ref_q["masks"])
+                assert torch.equal(got["scores"], ref_q["scores"])
+                assert torch.equal(got["boxes"], ref_q["boxes"])
+            assert ref["masks"].shape == (5, 1, 1664, 928)
+            assert "forward" not in real_pp.__dict__
+
+
+def test_rfdetr_boundary_1frame_empty_allwhite_odd_dims(tmp_path, monkeypatch):
+    import folder_paths
+    import rfdetr_nodes
+
+    monkeypatch.setattr(folder_paths, "get_user_directory", lambda: str(tmp_path / "cache"))
+
+    class _OddInfModel(torch.nn.Module):
+        def __init__(self, fill_logit: float, mask_val: float):
+            super().__init__()
+            self.fill_logit = fill_logit
+            self.mask_val = mask_val
+            self.p = torch.nn.Parameter(torch.zeros(1))
+
+        def forward(self, x):
+            b = x.shape[0]
+            logits = torch.full((b, 2, 30), -10.0, dtype=torch.float32)
+            logits[:, 0, 14] = self.fill_logit  # hat
+            logits[:, 1, 17] = self.fill_logit  # glove
+            masks = torch.full((b, 2, 16, 16), self.mask_val, dtype=torch.float32)
+            return (torch.zeros((b, 2, 4)), logits, masks)
+
+    def _pred(fill_logit: float, mask_val: float):
+        return SimpleNamespace(
+            means=[0.5, 0.5, 0.5],
+            stds=[0.5, 0.5, 0.5],
+            _optimized_dtype=torch.float32,
+            model=SimpleNamespace(
+                inference_model=_OddInfModel(fill_logit, mask_val),
+                resolution=32,
+                device=torch.device("cpu"),
+                postprocess=SimpleNamespace(num_select=2),
+                args=SimpleNamespace(use_grouppose_keypoints=False),
+            ),
+        )
+
+    # 1-frame + odd dimensions (129x95 -> 12255 bits, non-byte-aligned) + all-white mask
+    img_odd = torch.zeros((1, 129, 95, 3), dtype=torch.float32)
+    vid_white = tmp_path / "odd_white.mp4"
+    vid_white.write_bytes(b"odd-white")
+    monkeypatch.setattr(rfdetr_nodes, "_load_rfdetr_predictor", lambda *a, **kw: _pred(5.0, 5.0))
+    res_w = RFDetrAccessoryFast.execute(
+        image=img_odd,
+        protect_classes=["hat", "glove"],
+        glove_min_consec_frames=3,
+        output_native_res=False,
+        disk_cache=True,
+        source_video_path=str(vid_white),
+    )
+    assert res_w.args[0].shape == (1, 129, 95)
+    assert torch.equal(res_w.args[0], torch.ones((1, 129, 95), dtype=torch.float32))
+
+    # Cache hit on 1-frame odd-dim all-white
+    monkeypatch.setattr(rfdetr_nodes, "_load_rfdetr_predictor", lambda *a, **kw: (_ for _ in ()).throw(AssertionError("hit")))
+    res_w_hit = RFDetrAccessoryFast.execute(
+        image=img_odd,
+        protect_classes=["hat", "glove"],
+        glove_min_consec_frames=3,
+        output_native_res=False,
+        disk_cache=True,
+        source_video_path=str(vid_white),
+    )
+    assert res_w_hit.ui["minimax_cache"][0]["status"] == "hit"
+    assert torch.equal(res_w_hit.args[0], res_w.args[0])
+
+    # 1-frame glove only with min_consec=3 drops, min_consec=1 keeps
+    res_g3 = RFDetrAccessoryFast.execute(
+        image=img_odd,
+        protect_classes=["glove"],
+        glove_min_consec_frames=3,
+        output_native_res=False,
+        disk_cache=True,
+        source_video_path=str(vid_white),
+    )
+    assert float(res_g3.args[0].sum()) == 0.0
+    res_g1 = RFDetrAccessoryFast.execute(
+        image=img_odd,
+        protect_classes=["glove"],
+        glove_min_consec_frames=1,
+        output_native_res=False,
+        disk_cache=True,
+        source_video_path=str(vid_white),
+    )
+    assert torch.equal(res_g1.args[0], torch.ones((1, 129, 95), dtype=torch.float32))
+
+    # Empty mask (0 detections) roundtrip through cache miss + hit on odd dims
+    vid_empty = tmp_path / "odd_empty.mp4"
+    vid_empty.write_bytes(b"odd-empty")
+    monkeypatch.setattr(rfdetr_nodes, "_load_rfdetr_predictor", lambda *a, **kw: _pred(-10.0, -5.0))
+    res_e = RFDetrAccessoryFast.execute(
+        image=img_odd,
+        output_native_res=False,
+        disk_cache=True,
+        source_video_path=str(vid_empty),
+    )
+    assert res_e.args[0].shape == (1, 129, 95)
+    assert float(res_e.args[0].sum()) == 0.0
+    monkeypatch.setattr(rfdetr_nodes, "_load_rfdetr_predictor", lambda *a, **kw: (_ for _ in ()).throw(AssertionError("hit")))
+    res_e_hit = RFDetrAccessoryFast.execute(
+        image=img_odd,
+        output_native_res=False,
+        disk_cache=True,
+        source_video_path=str(vid_empty),
+    )
+    assert res_e_hit.ui["minimax_cache"][0]["status"] == "hit"
+    assert float(res_e_hit.args[0].sum()) == 0.0
+
+
+def test_rfdetr_skip_first_frames_past_end_and_corrupt_pmk_recovery(tmp_path, monkeypatch):
+    import struct
+    import subprocess
+    import pytest
+    import _mask_cache
+    import rfdetr_nodes
+    from _ffmpeg import find_ffmpeg, make_probe_image
+
+    monkeypatch.setattr(_mask_cache, "get_cache_root", lambda base_dir=None: str(tmp_path / "cache"))
+    vp = tmp_path / "clip6.mp4"
+    subprocess.run(
+        [find_ffmpeg(), "-v", "error", "-y", "-f", "lavfi", "-i", "color=c=white:s=64x64:d=0.25:r=24", "-frames:v", "6", "-c:v", "libx264", "-pix_fmt", "yuv420p", str(vp)],
+        check=True,
+    )
+
+    class _Det:
+        def __init__(self):
+            self.class_id = np.array([14], dtype=np.int32)
+            self.confidence = np.array([0.8], dtype=np.float32)
+            m = np.zeros((64, 64), dtype=bool)
+            m[4:12, 4:12] = True
+            self.mask = m[None]
+
+        def __len__(self):
+            return 1
+
+    class _Pred:
+        def predict(self, frames, threshold=0.30, include_source_image=False, batch=None):
+            return [SimpleNamespace(detections=_Det()) for _ in frames]
+
+    # skip_first_frames >= total_frames raises ValueError cleanly
+    monkeypatch.setattr(rfdetr_nodes, "_load_rfdetr_predictor", lambda *a, **kw: _Pred())
+    with pytest.raises(ValueError, match="No video frames remaining"):
+        RFDetrAccessoryFast.execute(
+            image=make_probe_image(),
+            source_video_path=str(vp),
+            target_fps=24.0,
+            skip_first_frames=6,
+            disk_cache=False,
+        )
+
+    # Direct fallback path preserves exact skip_first_frames + start offset in FfmpegFrameReader
+    seen_reader_kwargs: list[dict] = []
+    real_reader = rfdetr_nodes.FfmpegFrameReader
+
+    def _spy_reader(*args, **kwargs):
+        seen_reader_kwargs.append(dict(kwargs))
+        return real_reader(*args, **kwargs)
+
+    class _UnsupportedInf(torch.nn.Module):
+        def forward(self, x):
+            return ("unsupported",)
+
+    class _FallbackDirect:
+        means = [0.5, 0.5, 0.5]
+        stds = [0.5, 0.5, 0.5]
+        _optimized_dtype = torch.float32
+
+        def __init__(self):
+            self.model = SimpleNamespace(
+                inference_model=_UnsupportedInf(),
+                resolution=32,
+                device=torch.device("cpu"),
+                postprocess=SimpleNamespace(num_select=2),
+                args=SimpleNamespace(use_grouppose_keypoints=False),
+            )
+
+        def predict(self, frames, threshold=0.30, include_source_image=False, batch=None):
+            return [SimpleNamespace(detections=_Det()) for _ in frames]
+
+    monkeypatch.setattr(rfdetr_nodes, "FfmpegFrameReader", _spy_reader)
+    out_fb = run_rfdetr_accessory_masks(
+        _FallbackDirect(),
+        make_probe_image(),
+        always_ids={14},
+        glove_enabled=False,
+        active_frames=2,
+        target_frames=5,
+        source_video_path=str(vp),
+        target_fps=24.0,
+        skip_first_frames=3,
+        device=torch.device("cpu"),
+    )
+    assert out_fb.shape == (5, 64, 64)
+    assert [kw["skip_first_frames"] for kw in seen_reader_kwargs] == [3, 3]
+    monkeypatch.setattr(rfdetr_nodes, "FfmpegFrameReader", real_reader)
+
+    # Corrupt .pmk recovery: bad magic, truncated header, zlib corruption, and corrupt dets blob
+    monkeypatch.setattr(rfdetr_nodes, "_load_rfdetr_predictor", lambda *a, **kw: _Pred())
+    first = RFDetrAccessoryFast.execute(
+        image=make_probe_image(),
+        protect_classes=["hat"],
+        active_frames=2,
+        target_frames=5,
+        source_video_path=str(vp),
+        target_fps=24.0,
+        disk_cache=True,
+    )
+    assert first.ui["minimax_cache"][0]["status"] == "miss"
+    pmk_files = list((tmp_path / "cache" / "RFDetrAccessoryFast").glob("*.pmk"))
+    assert len(pmk_files) == 1
+    pmk_path = pmk_files[0]
+
+    for corrupt_bytes in (
+        b"BAD!1234",
+        b"PMK1\x10\x00\x00\x00{trunc",
+        b"PMK1" + struct.pack("<I", 4) + b"bad!",
+    ):
+        pmk_path.write_bytes(corrupt_bytes)
+        rec = RFDetrAccessoryFast.execute(
+            image=make_probe_image(),
+            protect_classes=["hat"],
+            active_frames=2,
+            target_frames=5,
+            source_video_path=str(vp),
+            target_fps=24.0,
+            disk_cache=True,
+        )
+        assert rec.ui["minimax_cache"][0]["status"] == "miss"
+        assert torch.equal(rec.args[0], first.args[0])
+
+    # Valid PMK1 wrapping a corrupt rfdetr_dets_v1 payload also recovers cleanly
+    _mask_cache.save_packed_masks(
+        str(pmk_path),
+        {"dets": b"corrupt-dets-blob"},
+        meta={"saved_n": 2, "min_thresh": 0.15, "h": 64, "w": 64},
+    )
+    rec2 = RFDetrAccessoryFast.execute(
+        image=make_probe_image(),
+        protect_classes=["hat"],
+        active_frames=2,
+        target_frames=5,
+        source_video_path=str(vp),
+        target_fps=24.0,
+        disk_cache=True,
+    )
+    assert rec2.ui["minimax_cache"][0]["status"] == "miss"
+    assert torch.equal(rec2.args[0], first.args[0])
+
+    # Repaired cache now hits cleanly
+    monkeypatch.setattr(rfdetr_nodes, "_load_rfdetr_predictor", lambda *a, **kw: (_ for _ in ()).throw(AssertionError("hit")))
+    hit_after = RFDetrAccessoryFast.execute(
+        image=make_probe_image(),
+        protect_classes=["hat"],
+        active_frames=2,
+        target_frames=5,
+        source_video_path=str(vp),
+        target_fps=24.0,
+        disk_cache=True,
+    )
+    assert hit_after.ui["minimax_cache"][0]["status"] == "hit"
+    assert torch.equal(hit_after.args[0], first.args[0])

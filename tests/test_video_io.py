@@ -671,3 +671,91 @@ def test_preview_video_result_aliases_unsafe_filenames(tmp_path: Path, monkeypat
     r4 = _preview_video_result(str(src), src.name, "")
     assert r4.filename == r1.filename
     assert copy_called == []
+
+
+def test_video_io_boundary_1frame_odd_dim_and_skip_past_end(
+    sample_mp4: Path, short_audio_mp4: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    import subprocess
+    from _ffmpeg import find_ffmpeg
+    from video_io import _extract_audio, save_video_fast
+
+    # 1-frame MP4: pad_to_17k5=True -> 5f, pad_to_17k5=False -> 1f, decode_images=False parity
+    one_frame_mp4 = tmp_path / "one_frame.mp4"
+    subprocess.run(
+        [
+            find_ffmpeg(),
+            "-y",
+            "-f", "lavfi", "-i", "color=c=blue:s=64x64:r=24:d=0.2",
+            "-frames:v", "1",
+            "-c:v", "libx264", "-pix_fmt", "yuv420p",
+            str(one_frame_mp4),
+        ],
+        check=True,
+        capture_output=True,
+    )
+    t_pad, orig1, pad1, w1, h1, _, _ = load_video_frames_padded(
+        str(one_frame_mp4), megapixels=0.005, force_rate=24.0, multiple=32, pad_to_17k5=True
+    )
+    assert (orig1, pad1) == (1, 5)
+    assert t_pad.shape == (5, h1, w1, 3)
+    for k in range(1, 5):
+        assert torch.equal(t_pad[k], t_pad[0])
+
+    t_nopad, orig_np, pad_np, *_ = load_video_frames_padded(
+        str(one_frame_mp4), megapixels=0.005, force_rate=24.0, multiple=32, pad_to_17k5=False
+    )
+    assert (orig_np, pad_np) == (1, 1)
+    assert t_nopad.shape == (1, h1, w1, 3)
+
+    monkeypatch.setattr(folder_paths, "get_annotated_filepath", lambda name: str(one_frame_mp4))
+    monkeypatch.setattr(folder_paths, "annotated_filepath", lambda name: (one_frame_mp4.name, None), raising=False)
+    lv_probe = LoadVideoFast.execute(video=one_frame_mp4.name, megapixels=0.005, force_rate=24.0, decode_images=False)
+    assert (lv_probe[2], lv_probe[3], lv_probe[4], lv_probe[5]) == (1, 5, w1, h1)
+
+    # Save 1-frame MP4 and odd-dimension (129x95) MP4 across h264-8bit & h265-10bit + audio
+    saved_1f = tmp_path / "out_1f.mp4"
+    save_video_fast(torch.full((1, 64, 64, 3), 0.4), str(saved_1f), fps=24.0, save_metadata=False, use_gpu_codec=False)
+    assert probe_video(str(saved_1f))["nb_frames"] == 1
+
+    odd_frames = torch.full((3, 129, 95, 3), 0.5, dtype=torch.float32)
+    odd_audio = {"waveform": torch.zeros((1, 2, 5512), dtype=torch.float32), "sample_rate": 44100}
+    for codec, out_name in [("h264-8bit", "odd_h264.mp4"), ("h265-10bit", "odd_h265.mp4")]:
+        dest = tmp_path / out_name
+        save_video_fast(odd_frames, str(dest), fps=24.0, codec=codec, audio=odd_audio, save_metadata=False, use_gpu_codec=False)
+        info = probe_video(str(dest))
+        assert (info["width"], info["height"]) == (96, 130)  # even-padded for yuv420p/10le
+        assert info["has_audio"] is True
+
+    # Odd-height compare_video_files pads hstack output to even height
+    cmp_odd = tmp_path / "cmp_odd.mp4"
+    odd_src = tmp_path / "odd_src.mp4"
+    save_video_fast(odd_frames, str(odd_src), fps=24.0, save_metadata=False, use_gpu_codec=False)
+    compare_video_files(str(sample_mp4), str(odd_src), str(cmp_odd), use_gpu_codec=False)
+    assert probe_video(str(cmp_odd))["height"] % 2 == 0
+
+    # skip_first_frames > 0 parity between decode_images=True and decode_images=False
+    monkeypatch.setattr(folder_paths, "get_annotated_filepath", lambda name: str(sample_mp4))
+    monkeypatch.setattr(folder_paths, "annotated_filepath", lambda name: (sample_mp4.name, None), raising=False)
+    ram_skip = LoadVideoFast.execute(
+        video=sample_mp4.name, megapixels=0.02, force_rate=24.0, skip_first_frames=5, frame_load_cap=0, decode_images=True
+    )
+    probe_skip = LoadVideoFast.execute(
+        video=sample_mp4.name, megapixels=0.02, force_rate=24.0, skip_first_frames=5, frame_load_cap=0, decode_images=False
+    )
+    assert ram_skip[2] == probe_skip[2]  # orig_frames
+    assert ram_skip[3] == probe_skip[3]  # padded_frames
+    assert ram_skip[6]["waveform"].shape == probe_skip[6]["waveform"].shape
+
+    # skip_first_frames >= total_frames raises ValueError in both decode_images=True and False
+    with pytest.raises(ValueError, match="No video frames"):
+        LoadVideoFast.execute(
+            video=sample_mp4.name, megapixels=0.02, force_rate=24.0, skip_first_frames=35, decode_images=True
+        )
+    with pytest.raises(ValueError, match="No video frames remaining"):
+        LoadVideoFast.execute(
+            video=sample_mp4.name, megapixels=0.02, force_rate=24.0, skip_first_frames=35, decode_images=False
+        )
+
+    # Skipping past end of shorter audio stream returns None cleanly
+    assert _extract_audio(str(short_audio_mp4), out_fps=24.0, skip_first_frames=14, orig_frames=10, padded_frames=10) is None

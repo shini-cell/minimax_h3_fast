@@ -275,3 +275,139 @@ def test_inpaint_latent_binarize_threshold():
     assert set(hard.unique().tolist()) == {0.0, 1.0}
     assert float(hard[:, 0, 0, 0].mean()) == 0.0
     assert float(hard[:, 0, 3, 3].mean()) == 1.0
+
+
+def test_inpaint_latent_boundary_1frame_empty_allwhite_odd_dims():
+    vae = _make_h3_vae()
+
+    # 1-frame input (T=1), plain video and AV NestedTensor, with grow_spatial & grow_temporal
+    m1 = torch.zeros((1, 64, 64), dtype=torch.float32)
+    m1[0, :32, :32] = 1.0
+    av1 = {"samples": comfy.nested_tensor.NestedTensor((torch.zeros((1, 24, 1, 4, 4)), torch.randn((1, 32, 1, 4))))}
+    ref1 = {"samples": torch.ones((1, 24, 1, 4, 4))}
+    for mode in ("both", "chunks"):
+        out1 = MiniMaxH3InpaintLatentFast.execute(
+            av_latent=av1,
+            ref_video_latent=ref1,
+            vae=vae,
+            mask=m1,
+            token_snap=True,
+            grow_spatial=1,
+            grow_temporal=1,
+            grow_temp_mode=mode,
+            binarize_threshold=0.35,
+        )[0]
+        vm1 = out1["noise_mask"].unbind()[0]
+        assert vm1.shape == (1, 1, 4, 4)
+        assert float(vm1[0, 0, 1, 1]) == 1.0
+        assert float(vm1[0, 0, 3, 3]) == 0.0
+
+    # Empty (all zeros) and all-white (all ones) masks across grow/erode and threshold=0.35/1.0
+    av22 = {"samples": torch.zeros((1, 24, 7, 4, 4))}
+    ref22 = {"samples": torch.ones((1, 24, 7, 4, 4))}
+    for fill, gs, gt, thr, exp in [
+        (0.0, 2, 2, 0.35, 0.0),
+        (0.0, -2, -2, 0.0, 0.0),
+        (1.0, -2, -2, 0.35, 1.0),
+        (1.0, 2, 2, 1.0, 1.0),
+    ]:
+        m_const = torch.full((22, 64, 64), fill, dtype=torch.float32)
+        out_c = MiniMaxH3InpaintLatentFast.execute(
+            av_latent=av22,
+            ref_video_latent=ref22,
+            vae=vae,
+            mask=m_const,
+            spatial_method="mean",
+            token_snap=True,
+            grow_spatial=gs,
+            grow_temporal=gt,
+            binarize_threshold=thr,
+        )[0]["noise_mask"]
+        assert out_c.shape == (7, 1, 4, 4)
+        assert torch.equal(out_c, torch.full((7, 1, 4, 4), exp, dtype=torch.float32))
+
+    # Odd dimensions (129x95 -> latent 8x5, odd width for 2x2 token_snap) and sub-stride (15x9 -> 1x1)
+    for mh, mw, lh, lw in [(129, 95, 8, 5), (15, 9, 1, 1)]:
+        m_odd = torch.zeros((5, mh, mw), dtype=torch.float32)
+        m_odd[:, mh // 2 :, mw // 2 :] = 1.0
+        av_odd = {"samples": torch.zeros((1, 24, 2, lh, lw))}
+        ref_odd = {"samples": torch.ones((1, 24, 2, lh, lw))}
+        for method in ("max", "min", "mean", "nearest"):
+            out_odd = MiniMaxH3InpaintLatentFast.execute(
+                av_latent=av_odd,
+                ref_video_latent=ref_odd,
+                vae=vae,
+                mask=m_odd,
+                spatial_method=method,
+                token_snap=True,
+                grow_spatial=1,
+            )[0]["noise_mask"]
+            assert out_odd.shape == (2, 1, lh, lw)
+
+
+def test_inpaint_latent_corrupt_rmk_recovery_and_cpu_retry_seek(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    import struct
+    import inpaint_latent_nodes
+
+    vae = _make_h3_vae()
+    mask = torch.zeros((22, 64, 64), dtype=torch.float32)
+    mask[:, 16:48, 16:48] = 1.0
+    av = {"samples": torch.zeros((1, 24, 7, 4, 4))}
+    ref = {"samples": torch.ones((1, 24, 7, 4, 4))}
+    expected = MiniMaxH3InpaintLatentFast.execute(av_latent=av, ref_video_latent=ref, vae=vae, mask=mask)[0]["noise_mask"]
+
+    bad_rmk = tmp_path / "corrupt.rmk"
+    valid_prefix = struct.pack("<4sIII", b"RMK1", 22, 64, 64) + b"\xff" * 10
+    for payload in (
+        b"",
+        b"RMK1\x01\x00",
+        b"BAD!" + struct.pack("<III", 22, 64, 64) + b"\x00" * (22 * 64 * 64),
+        struct.pack("<4sIII", b"RMK1", 0, 64, 64),
+        valid_prefix,
+    ):
+        bad_rmk.write_bytes(payload)
+        # Stub mask must raise ValueError immediately (no silent retry on non-CPU)
+        init_calls = {"n": 0}
+        real_reader = inpaint_latent_nodes.RawMaskReader
+
+        def _spy_reader(p, _r=real_reader):
+            init_calls["n"] += 1
+            return _r(p)
+
+        monkeypatch.setattr(inpaint_latent_nodes, "RawMaskReader", _spy_reader)
+        monkeypatch.setattr(inpaint_latent_nodes.comfy.model_management, "get_torch_device", lambda: torch.device("cuda", 0))
+        with pytest.raises(ValueError):
+            MiniMaxH3InpaintLatentFast.execute(
+                av_latent=av, ref_video_latent=ref, vae=vae, mask=make_mask_stub(), mask_path=str(bad_rmk)
+            )
+        assert init_calls["n"] == 1
+
+        # Real mask tensor wired alongside corrupt .rmk recovers cleanly via fallback
+        monkeypatch.setattr(inpaint_latent_nodes, "RawMaskReader", real_reader)
+        fb = MiniMaxH3InpaintLatentFast.execute(
+            av_latent=av, ref_video_latent=ref, vae=vae, mask=mask, mask_path=str(bad_rmk)
+        )[0]["noise_mask"]
+        assert torch.equal(fb, expected)
+
+    # Valid .rmk failing mid-stream on GPU resets reader via seek(0) before CPU retry
+    good_rmk = tmp_path / "good.rmk"
+    write_raw_mask_u8(mask, str(good_rmk))
+    real_reduce = inpaint_latent_nodes._reduce_mask_streamed
+    attempts: list[tuple[torch.device, int]] = []
+
+    def _fail_gpu_after_read(read_slice, *args, **kwargs):
+        dev = args[-1]
+        if dev.type == "cuda":
+            _ = read_slice(0, 2)  # advance reader._pos past 0 before failing
+            attempts.append((dev, 1))
+            raise RuntimeError("simulated CUDA failure")
+        attempts.append((dev, 2))
+        return real_reduce(read_slice, *args, **kwargs)
+
+    monkeypatch.setattr(inpaint_latent_nodes.comfy.model_management, "get_torch_device", lambda: torch.device("cuda", 0))
+    monkeypatch.setattr(inpaint_latent_nodes, "_reduce_mask_streamed", _fail_gpu_after_read)
+    recovered = MiniMaxH3InpaintLatentFast.execute(
+        av_latent=av, ref_video_latent=ref, vae=vae, mask=make_mask_stub(), mask_path=str(good_rmk)
+    )[0]["noise_mask"]
+    assert [d.type for d, _ in attempts] == ["cuda", "cpu"]
+    assert torch.equal(recovered, expected)
