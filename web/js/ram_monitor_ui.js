@@ -46,31 +46,33 @@ function buildTooltip(data) {
     return lines.join("\n");
 }
 
-function makeRow(name, defaultColor) {
+function makeRow(name, tagColor, defaultColor, glowColor) {
     const row = document.createElement("div");
     Object.assign(row.style, {
         display: "flex",
         alignItems: "center",
-        gap: "5px",
-        height: "10px",
+        gap: "6px",
+        height: "11px",
     });
 
     const tag = document.createElement("span");
     tag.textContent = name;
     Object.assign(tag.style, {
-        width: "32px",
+        width: "34px",
         fontSize: "9px",
-        color: "#9ca3af",
-        letterSpacing: "0.02em",
+        fontWeight: "700",
+        color: tagColor,
+        letterSpacing: "0.04em",
         flexShrink: "0",
     });
 
     const barOuter = document.createElement("div");
     Object.assign(barOuter.style, {
-        width: "44px",
-        height: "5px",
-        borderRadius: "2px",
-        background: "rgba(255, 255, 255, 0.12)",
+        width: "48px",
+        height: "6px",
+        borderRadius: "3px",
+        background: "rgba(255, 255, 255, 0.15)",
+        boxShadow: "inset 0 1px 2px rgba(0, 0, 0, 0.45)",
         overflow: "hidden",
         flexShrink: "0",
     });
@@ -79,8 +81,10 @@ function makeRow(name, defaultColor) {
     Object.assign(barFill.style, {
         width: "0%",
         height: "100%",
+        borderRadius: "3px",
         background: defaultColor,
-        transition: "width 0.3s ease, background-color 0.3s ease",
+        boxShadow: `0 0 6px ${glowColor}`,
+        transition: "width 0.3s ease, background-color 0.3s ease, box-shadow 0.3s ease",
     });
     barOuter.appendChild(barFill);
 
@@ -88,7 +92,8 @@ function makeRow(name, defaultColor) {
     val.textContent = "\u2014";
     Object.assign(val.style, {
         fontSize: "10px",
-        color: "#e5e7eb",
+        fontWeight: "600",
+        color: "#f9fafb",
         fontVariantNumeric: "tabular-nums",
     });
 
@@ -105,21 +110,24 @@ function createWidget() {
         display: "inline-flex",
         flexDirection: "column",
         justifyContent: "center",
-        gap: "2px",
-        padding: "3px 7px",
-        margin: "0 4px",
-        borderRadius: "4px",
-        background: "rgba(24, 24, 28, 0.82)",
-        border: "1px solid rgba(255, 255, 255, 0.12)",
+        gap: "3px",
+        padding: "4px 8px",
+        margin: "0 5px",
+        borderRadius: "6px",
+        background: "linear-gradient(180deg, rgba(34, 38, 48, 0.96), rgba(20, 22, 28, 0.96))",
+        border: "1px solid rgba(255, 255, 255, 0.22)",
+        borderLeft: "3px solid #22c55e",
+        boxShadow: "0 2px 8px rgba(0, 0, 0, 0.45), inset 0 1px 0 rgba(255, 255, 255, 0.08)",
         fontFamily: "monospace",
-        lineHeight: "10px",
+        lineHeight: "11px",
         cursor: "default",
         userSelect: "none",
         whiteSpace: "nowrap",
+        transition: "border-color 0.2s ease, box-shadow 0.2s ease",
     });
 
-    const realRow = makeRow("REAL", "#22c55e");
-    const cacheRow = makeRow("CACHE", "#38bdf8");
+    const realRow = makeRow("REAL", "#e5e7eb", "#22c55e", "rgba(34, 197, 94, 0.55)");
+    const cacheRow = makeRow("CACHE", "#7dd3fc", "#38bdf8", "rgba(56, 189, 248, 0.5)");
     wrap.appendChild(realRow.row);
     wrap.appendChild(cacheRow.row);
     return { wrap, realRow, cacheRow };
@@ -178,8 +186,11 @@ app.registerExtension({
                 const realPct = lim > 0 ? Math.min(100, Math.max(0, (real / lim) * 100)) : 0;
                 const cachePct = lim > 0 ? Math.min(100, Math.max(0, (cache / lim) * 100)) : 0;
 
+                const rColor = realColor(realPct);
                 ui.realRow.barFill.style.width = `${realPct.toFixed(1)}%`;
-                ui.realRow.barFill.style.background = realColor(realPct);
+                ui.realRow.barFill.style.background = rColor;
+                ui.realRow.barFill.style.boxShadow = `0 0 6px ${rColor}88`;
+                ui.wrap.style.borderLeftColor = rColor;
                 ui.realRow.val.textContent =
                     lim > 0 ? `${fmtGiB(real)}/${fmtGiB(lim)}G` : `${fmtGiB(real)}G`;
 
