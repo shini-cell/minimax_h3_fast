@@ -190,16 +190,17 @@ _MODEL_CACHE_LOCK = threading.Lock()
 _MODEL_CACHE: tuple[str, nn.Module] | None = None
 
 
-def _clear_sapiens2_model_cache() -> None:
+def _clear_sapiens2_model_cache(exclude_model: str | None = None) -> None:
     global _MODEL_CACHE
     with _MODEL_CACHE_LOCK:
+        if _MODEL_CACHE is None or (exclude_model is not None and _MODEL_CACHE[0] == exclude_model):
+            return
         old = _MODEL_CACHE
         _MODEL_CACHE = None
-    if old is not None:
-        del old
-        gc.collect()
-        trim_malloc()
-        comfy.model_management.soft_empty_cache()
+    del old
+    gc.collect()
+    trim_malloc()
+    comfy.model_management.soft_empty_cache()
 
 
 register_global_clear_hook(_clear_sapiens2_model_cache)
@@ -1040,7 +1041,7 @@ class Sapiens2SegFast(io.ComfyNode):
                         )
 
         if not keep_model_cached:
-            _clear_sapiens2_model_cache()
+            _clear_sapiens2_model_cache(exclude_model=model)
         seg_model = _load_sapiens2_model(model)
         try:
             preds_u8 = run_sapiens2_preds(
@@ -1057,12 +1058,8 @@ class Sapiens2SegFast(io.ComfyNode):
             )
         finally:
             if not keep_model_cached:
-                with _MODEL_CACHE_LOCK:
-                    _MODEL_CACHE = None
                 del seg_model
-                gc.collect()
-                trim_malloc()
-                comfy.model_management.soft_empty_cache()
+                _clear_sapiens2_model_cache()
 
         if cpath is not None:
             save_packed_masks(

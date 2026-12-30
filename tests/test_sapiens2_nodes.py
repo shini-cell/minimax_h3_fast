@@ -590,6 +590,29 @@ def test_sapiens2_keep_model_cached_false_evicts_prior_cache_and_global_clear(tm
             )
         assert sapiens2_nodes._MODEL_CACHE is None
 
+        # Same-model keep_model_cached=False reuses already-loaded weights once (no reload), then evicts in finally
+        cfg = {
+            "embed_dims": 64,
+            "num_layers": 2,
+            "num_heads": 4,
+            "feedforward_channels": 128,
+            "deconv_out_channels": (32, 16, 8, 8),
+            "conv_out_channels": (8, 8),
+            "num_classes": 29,
+        }
+        same_model = Sapiens2SegModel(cfg).eval()
+        sapiens2_nodes._MODEL_CACHE = ("sapiens2_0.4b_seg.safetensors", same_model)
+        monkeypatch.undo()
+        monkeypatch.setattr(sapiens2_nodes, "_model_path", lambda name: (_ for _ in ()).throw(AssertionError("should reuse cached weights without disk load")))
+        monkeypatch.setattr(sapiens2_nodes, "run_sapiens2_preds", lambda m, *a, **kw: torch.zeros((1, 8, 8), dtype=torch.uint8))
+        Sapiens2SegFast.execute(
+            image=torch.zeros((1, 16, 16, 3)),
+            model="sapiens2_0.4b_seg.safetensors",
+            keep_model_cached=False,
+            disk_cache=False,
+        )
+        assert sapiens2_nodes._MODEL_CACHE is None
+
         sapiens2_nodes._MODEL_CACHE = ("cached_model", torch.nn.Linear(2, 2))
         _mask_cache.clear_cache(None, base_dir=str(tmp_path))
         assert sapiens2_nodes._MODEL_CACHE is None

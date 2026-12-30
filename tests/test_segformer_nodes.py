@@ -481,6 +481,20 @@ def test_segformer_keep_model_cached_false_evicts_prior_cache_and_global_clear(t
             )
         assert segformer_nodes._MODEL_CACHE is None
 
+        # Same-model keep_model_cached=False reuses already-loaded weights once (no reload), then evicts in finally
+        same_model = _FakeSegFormerModel(num_labels=18, pred_class_left=3, pred_class_right=12)
+        segformer_nodes._MODEL_CACHE = ("fashn-ai/fashn-human-parser", same_model)
+        monkeypatch.undo()
+        monkeypatch.setattr(segformer_nodes, "_model_local_dir", lambda name: (_ for _ in ()).throw(AssertionError("should reuse cached weights without disk load")))
+        monkeypatch.setattr(segformer_nodes, "run_segformer_preds", lambda m, *a, **kw: torch.zeros((1, 8, 8), dtype=torch.uint8))
+        SegFormerClothesFast.execute(
+            image=torch.zeros((1, 16, 16, 3)),
+            model="fashn-ai/fashn-human-parser",
+            keep_model_cached=False,
+            disk_cache=False,
+        )
+        assert segformer_nodes._MODEL_CACHE is None
+
         segformer_nodes._MODEL_CACHE = ("cached_model", torch.nn.Linear(2, 2))
         _mask_cache.clear_cache(None, base_dir=str(tmp_path))
         assert segformer_nodes._MODEL_CACHE is None
