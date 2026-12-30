@@ -206,6 +206,47 @@ class SAM3_DetectFast(io.ComfyNode):
         target_fps=0.0,
         skip_first_frames=0,
     ) -> io.NodeOutput:
+        try:
+            return cls._execute_impl(
+                model=model,
+                image=image,
+                conditioning=conditioning,
+                threshold=threshold,
+                refine_iterations=refine_iterations,
+                batch_size=batch_size,
+                frame_stride=frame_stride,
+                detect_size=detect_size,
+                presence_gating=presence_gating,
+                active_frames=active_frames,
+                keep_mask_cached=keep_mask_cached,
+                disk_cache=disk_cache,
+                source_video_path=source_video_path,
+                target_fps=target_fps,
+                skip_first_frames=skip_first_frames,
+            )
+        finally:
+            if not keep_mask_cached:
+                _clear_sam3_ram_cache()
+
+    @classmethod
+    def _execute_impl(
+        cls,
+        model,
+        image,
+        conditioning,
+        threshold=0.5,
+        refine_iterations=0,
+        batch_size=2,
+        frame_stride=1,
+        detect_size="672",
+        presence_gating=False,
+        active_frames=0,
+        keep_mask_cached=False,
+        disk_cache=True,
+        source_video_path=None,
+        target_fps=0.0,
+        skip_first_frames=0,
+    ) -> io.NodeOutput:
         global _SAM3_MASK_CACHE
         t0 = time.perf_counter()
         B, H, W, _ = image.shape
@@ -214,14 +255,10 @@ class SAM3_DetectFast(io.ComfyNode):
         eff_b = B if not active_frames or active_frames <= 0 else min(active_frames, B)
         out = torch.zeros((B, H, W), dtype=torch.float32, device=idev)
         if eff_b == 0:
-            if not keep_mask_cached:
-                _clear_sam3_ram_cache()
             return io.NodeOutput(out, ui=make_cache_ui("off", (time.perf_counter() - t0) * 1000.0))
 
         cond_list_cpu = _extract_text_prompts(conditioning, torch.device("cpu"), torch.float32) if conditioning else []
         if not cond_list_cpu:
-            if not keep_mask_cached:
-                _clear_sam3_ram_cache()
             return io.NodeOutput(out, ui=make_cache_ui("off", (time.perf_counter() - t0) * 1000.0))
 
         sam3_model = model.model.diffusion_model
@@ -244,10 +281,6 @@ class SAM3_DetectFast(io.ComfyNode):
             with _SAM3_MASK_CACHE_LOCK:
                 if _SAM3_MASK_CACHE is not None and _SAM3_MASK_CACHE[0] == cache_key:
                     cached = _SAM3_MASK_CACHE
-                    if not keep_mask_cached:
-                        _SAM3_MASK_CACHE = None
-                elif not keep_mask_cached:
-                    _SAM3_MASK_CACHE = None
             if cached is not None:
                 cached_masks = cached[1]
                 ch, cw = int(cached_masks.shape[1]), int(cached_masks.shape[2])
@@ -262,8 +295,6 @@ class SAM3_DetectFast(io.ComfyNode):
                 if 0 < eff_b < B:
                     out[eff_b:] = out[eff_b - 1]
                 return io.NodeOutput(out, ui=make_cache_ui("ram_hit", (time.perf_counter() - t0) * 1000.0))
-        elif not keep_mask_cached:
-            _clear_sam3_ram_cache()
 
         cpath: str | None = None
         if disk_cache:
@@ -295,8 +326,6 @@ class SAM3_DetectFast(io.ComfyNode):
                 if loaded is not None:
                     got, _ = loaded
                     if "masks" in got:
-                        if not keep_mask_cached:
-                            _clear_sam3_ram_cache()
                         return io.NodeOutput(
                             (got["masks"] > 0.5).to(dtype=torch.float32, device=idev),
                             ui=make_cache_ui("hit", (time.perf_counter() - t0) * 1000.0, file_size_safe(cpath)),
@@ -460,8 +489,6 @@ class SAM3_DetectFast(io.ComfyNode):
         finally:
             if custom_freqs is not None:
                 trunk.freqs_cis = orig_freqs
-            if not keep_mask_cached:
-                _clear_sam3_ram_cache()
 
         if frame_stride > 1 and len(sample_indices) > 1:
             for idx_pos in range(len(sample_indices) - 1):
@@ -489,8 +516,6 @@ class SAM3_DetectFast(io.ComfyNode):
         if cache_key is not None and keep_mask_cached and cached_buf is not None:
             with _SAM3_MASK_CACHE_LOCK:
                 _SAM3_MASK_CACHE = (cache_key, cached_buf)
-        elif not keep_mask_cached:
-            _clear_sam3_ram_cache()
 
         if 0 < eff_b < B:
             out[eff_b:] = out[eff_b - 1]
