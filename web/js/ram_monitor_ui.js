@@ -83,7 +83,8 @@ function createWidget() {
     const wrap = document.createElement("div");
     wrap.id = "minimax-true-ram-monitor";
     wrap.className = "mm-ram";
-    wrap.setAttribute("role", "status");
+    wrap.setAttribute("role", "group");
+    wrap.setAttribute("aria-label", "Real and cache RAM usage");
     wrap.setAttribute("tabindex", "0");
     wrap.dataset.level = "ok";
 
@@ -129,6 +130,14 @@ app.registerExtension({
         let inflight = false;
         let activeController = null;
         let pollGen = 0;
+        let lastTooltip = "";
+
+        const markStale = () => {
+            ui.wrap.dataset.stale = "true";
+            ui.wrap.title = lastTooltip
+                ? `${lastTooltip}\nStatus: stale (reconnecting...)`
+                : "RAM stats unavailable (reconnecting...)";
+        };
 
         const applyVisible = () => {
             if (ui.wrap.classList) {
@@ -148,15 +157,24 @@ app.registerExtension({
             try {
                 const fetchOpts = ctrl ? { cache: "no-store", signal: ctrl.signal } : { cache: "no-store" };
                 const res = await api.fetchApi("/minimax_h3_fast/ram_stats", fetchOpts);
-                if (!enabled || myGen !== pollGen || ctrl?.signal.aborted || !res.ok) return;
+                if (!enabled || myGen !== pollGen || ctrl?.signal.aborted) return;
+                if (!res.ok) {
+                    markStale();
+                    return;
+                }
                 const data = await res.json();
-                if (!enabled || myGen !== pollGen || ctrl?.signal.aborted || !data || data.source === "unavailable") return;
+                if (!enabled || myGen !== pollGen || ctrl?.signal.aborted) return;
+                if (!data || data.source === "unavailable") {
+                    markStale();
+                    return;
+                }
                 const real = Number(data.real_bytes) || 0;
                 const cache = Number(data.cache_bytes) || 0;
                 const lim = Number(data.limit_bytes) || 0;
                 const realFrac = lim > 0 ? Math.min(1, Math.max(0, real / lim)) : 0;
                 const cacheFrac = lim > 0 ? Math.min(1, Math.max(0, cache / lim)) : 0;
 
+                delete ui.wrap.dataset.stale;
                 ui.wrap.dataset.level = levelForPct(realFrac * 100);
                 ui.realRow.fill.style.transform = `scaleX(${realFrac.toFixed(4)})`;
                 ui.realRow.val.textContent =
@@ -165,9 +183,13 @@ app.registerExtension({
                 ui.cacheRow.fill.style.transform = `scaleX(${cacheFrac.toFixed(4)})`;
                 ui.cacheRow.val.textContent = `${fmtGiB(cache)}G`;
 
-                ui.wrap.title = buildTooltip(data);
+                lastTooltip = buildTooltip(data);
+                ui.wrap.title = lastTooltip;
             } catch {
-                // ignore transient network errors or aborts while server restarts
+                // ignore aborts; flag stale on transient network/server-restart errors
+                if (enabled && myGen === pollGen && !ctrl?.signal.aborted) {
+                    markStale();
+                }
             } finally {
                 if (timeoutId != null) clearTimeout(timeoutId);
                 if (myGen === pollGen) {

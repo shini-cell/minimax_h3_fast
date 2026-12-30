@@ -43,6 +43,7 @@ function makeFakeElement(tag = "div") {
         tagName: tag.toUpperCase(),
         style: {},
         dataset: {},
+        attrs,
         hidden: false,
         innerHTML: "",
         children,
@@ -578,6 +579,8 @@ const statusExt = registered["minimax_h3_fast.status_ui"];
         const pill = inserted[0];
         assert.equal(pill.id, "minimax-true-ram-monitor");
         assert.equal(pill.className, "mm-ram");
+        assert.equal(pill.attrs.role, "group");
+        assert.equal(pill.attrs["aria-label"], "Real and cache RAM usage");
         assert.equal(pill.children.length, 6);
         assert.equal(pill.children[0].textContent, "Real RAM");
         assert.equal(pill.children[2].textContent, "18.4/128G");
@@ -660,6 +663,30 @@ const statusExt = registered["minimax_h3_fast.status_ui"];
         resolveStaleJson({ source: "cgroup_v2", real_bytes: 99 * GIB, cache_bytes: 1 * GIB, limit_bytes: 128 * GIB });
         await new Promise((r) => setTimeout(r, 0));
         assert.equal(pill.children[2].textContent, "40.0/128G", "stale aborted response must not overwrite DOM after re-enable");
+
+        // #10d: network/server error flags data-stale="true" + tooltip, and subsequent success clears stale
+        globalThis.__MINIMAX_TEST_API__.fetchApi = async () => {
+            throw new Error("connection refused");
+        };
+        settingListeners["minimax_h3_fast.show_true_ram.change"]({ detail: { value: false } });
+        settingListeners["minimax_h3_fast.show_true_ram.change"]({ detail: { value: true } });
+        await new Promise((r) => setTimeout(r, 0));
+        assert.equal(pill.dataset.stale, "true", "expected stale flag on network error");
+        assert.match(pill.title, /stale \(reconnecting\.\.\.\)/);
+
+        globalThis.__MINIMAX_TEST_API__.fetchApi = async () => ({
+            ok: true,
+            status: 200,
+            async json() {
+                return { source: "cgroup_v2", real_bytes: 20 * GIB, cache_bytes: 8 * GIB, limit_bytes: 128 * GIB };
+            },
+        });
+        settingListeners["minimax_h3_fast.show_true_ram.change"]({ detail: { value: false } });
+        settingListeners["minimax_h3_fast.show_true_ram.change"]({ detail: { value: true } });
+        await new Promise((r) => setTimeout(r, 0));
+        assert.equal(pill.dataset.stale, undefined, "expected stale flag cleared on recovery");
+        assert.equal(pill.children[2].textContent, "20.0/128G");
+        assert.doesNotMatch(pill.title, /stale/);
     } finally {
         globalThis.setInterval = origSetInterval;
         globalThis.clearInterval = origClearInterval;

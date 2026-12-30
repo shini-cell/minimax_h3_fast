@@ -49,6 +49,10 @@
     outline-offset: 2px;
 }
 
+.mm-ram[data-stale="true"] {
+    opacity: 0.65;
+}
+
 .mm-ram.is-hidden {
     display: none;
 }
@@ -105,6 +109,7 @@
 }
 
 .mm-ram__val {
+    min-width: 6.5ch;
     font-size: 11px;
     font-variant-numeric: tabular-nums;
     text-align: right;
