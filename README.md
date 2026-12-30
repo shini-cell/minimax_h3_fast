@@ -1,26 +1,8 @@
-# minimax_h3_fast
+# minimax_h3_fast (`v4.11.0`)
 
 Drop-in fast ComfyUI custom nodes for **MiniMax H3 Reference-to-Video / Inpainting**, **zero-prompt garment/accessory masking** (`ForegroundGateFast`, `Sapiens2SegFast`, `RFDetrAccessoryFast`, `SegFormerClothesFast`), **native SAM 3.1 detection**, and **low-RAM streaming video/mask I/O**. All optimizations are scoped to node execution with zero ComfyUI core edits.
 
 **Jump to:** [Nodes](#nodes) · [Caching Overview](#caching-overview) · [Mask Disk Cache](#per-node-mask-disk-cache-disk_cachetrue) · [Progress Bars](#node-progress-bars) · [UI Controls](#ui-controls--status-indicators) · [Installation](#installation) · [Requirements](#requirements) · [Breaking Changes (v4.0.0)](#breaking-changes-in-v400) · [(v3.0.0)](#breaking-changes-in-v300)
-
-## Breaking Changes in `v4.0.0`
-
-- **Schema cleanups:**
-  - `MaskPrepFast`: `threshold` and `invert` are now `optional=True` (`advanced=True`) so all visible knobs stay contiguous above `Show Advanced (7)` instead of splitting mid-node.
-  - Removed redundant `frame_load_cap` input from `Sapiens2SegFast`, `SegFormerClothesFast`, `RFDetrAccessoryFast`, and `SAM3_DetectFast` (their disk cache keys already use `active_frames` / loaded frame count; `ForegroundGateFast` keeps `frame_load_cap` since it decodes `source_video_path` directly).
-
-## Breaking Changes in `v3.0.0`
-
-- **Schema:** Per-class / per-region boolean toggles on `RFDetrAccessoryFast`, `Sapiens2SegFast`, and `SegFormerClothesFast` are replaced with `io.MultiCombo(..., chip=True)` widgets (`protect_classes`, `include_classes`, `protect_regions`). Migrate saved workflows by replacing those 3 nodes (or running a JSON migrator).
-- **UI decluttering:** Secondary engine/tuning/cache inputs across all 12 nodes now use `advanced=True` (UI-only collapse; serialized values and wired links remain active). Hover tooltips across all inputs/outputs are rewritten in plain English.
-- **Updated defaults:**
-  - `SegFormerClothesFast`: `model="fashn-ai/fashn-human-parser"`, `infer_size="640"`, `include_classes=["upper_clothes", "dress", "skirt", "pants", "belt", "scarf"]`, `protect_regions=["protect_arms", "protect_hands", "protect_legs", "protect_feet"]`, `output_native_res=True`. `include_classes` now wins over `protect_regions` within the same node (matching `Sapiens2SegFast`).
-  - `Sapiens2SegFast`: `output_native_res=True`.
-  - `RFDetrAccessoryFast`: `output_native_res=True`; `leg_warmer` removed from default `protect_classes` (now `glasses`, `hat`, `headband`, `glove`, `watch`).
-  - `MaskPrepFast`: defaults match the verified `v43` pipeline since `v4.10.0` (`grow=42`, `blur=21`, `temporal_max=5`, `subtract_after=False`, `post_subtract_grow=16`, `post_subtract_blur=16`, `gate_grow=12`, `gate_blur=24`); `save_mask_path=True` by default with atomic `.rmk` writes, `weakref.finalize` cache-lifetime cleanup (`4 GiB` per-node cap, `v4.6.1`), and `fingerprint_inputs` regeneration if the temp `.rmk` file vanishes between cached runs.
-  - `MaskVideoPreviewFast`: `min_dim=512`.
-  - `MiniMaxH3StreamDecodeSave`: `color_match=True`, `anti_brick=True`; missing `mask_path` falls back to `mask` tensor with a warning (or raises a clear `FileNotFoundError` when `mask` is unwired).
 
 ## Nodes
 
@@ -151,3 +133,21 @@ git clone https://github.com/shini-cell/minimax_h3_fast.git
 - `opencv-python-headless` (in `requirements.txt`).
 - Optional: `rfdetr` (`pip install rfdetr`) only if using `RFDetrAccessoryFast` (lazy-imported).
 - Optional: `ultralytics` (`pip install ultralytics`) only if using `ForegroundGateFast` (lazy-imported).
+
+## Breaking Changes in `v4.0.0`
+
+- **Schema cleanups:**
+  - `MaskPrepFast`: `threshold` and `invert` are now `optional=True` (`advanced=True`) so all visible knobs stay contiguous above `Show Advanced (7)` instead of splitting mid-node.
+  - Removed redundant `frame_load_cap` input from `Sapiens2SegFast`, `SegFormerClothesFast`, `RFDetrAccessoryFast`, and `SAM3_DetectFast` (their disk cache keys already use `active_frames` / loaded frame count; `ForegroundGateFast` keeps `frame_load_cap` since it decodes `source_video_path` directly).
+
+## Breaking Changes in `v3.0.0`
+
+- **Schema:** Per-class / per-region boolean toggles on `RFDetrAccessoryFast`, `Sapiens2SegFast`, and `SegFormerClothesFast` are replaced with `io.MultiCombo(..., chip=True)` widgets (`protect_classes`, `include_classes`, `protect_regions`). Migrate saved workflows by replacing those 3 nodes (or running a JSON migrator).
+- **UI decluttering:** Secondary engine/tuning/cache inputs across all 12 nodes now use `advanced=True` (UI-only collapse; serialized values and wired links remain active). Hover tooltips across all inputs/outputs are rewritten in plain English.
+- **Updated defaults:**
+  - `SegFormerClothesFast`: `model="fashn-ai/fashn-human-parser"`, `infer_size="640"`, `include_classes=["upper_clothes", "dress", "skirt", "pants", "belt", "scarf"]`, `protect_regions=["protect_arms", "protect_hands", "protect_legs", "protect_feet"]`, `output_native_res=True`. `include_classes` now wins over `protect_regions` within the same node (matching `Sapiens2SegFast`).
+  - `Sapiens2SegFast`: `output_native_res=True`.
+  - `RFDetrAccessoryFast`: `output_native_res=True`; `leg_warmer` removed from default `protect_classes` (now `glasses`, `hat`, `headband`, `glove`, `watch`).
+  - `MaskPrepFast`: defaults match the verified `v43` pipeline since `v4.10.0` (`grow=42`, `blur=21`, `temporal_max=5`, `subtract_after=False`, `post_subtract_grow=16`, `post_subtract_blur=16`, `gate_grow=12`, `gate_blur=24`); `save_mask_path=True` by default with atomic `.rmk` writes, `weakref.finalize` cache-lifetime cleanup (`4 GiB` per-node cap, `v4.6.1`), and `fingerprint_inputs` regeneration if the temp `.rmk` file vanishes between cached runs.
+  - `MaskVideoPreviewFast`: `min_dim=512`.
+  - `MiniMaxH3StreamDecodeSave`: `color_match=True`, `anti_brick=True`; missing `mask_path` falls back to `mask` tensor with a warning (or raises a clear `FileNotFoundError` when `mask` is unwired).
