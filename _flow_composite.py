@@ -3,12 +3,31 @@ pull-push boundary matching, and fast guided linear-light compositing."""
 
 from __future__ import annotations
 
+from collections import OrderedDict
 import math
+import threading
 
 import torch
 import torch.nn.functional as F
 
-_POLY_KERNEL_CACHE: dict[tuple[int, float, str], torch.Tensor] = {}
+_POLY_KERNEL_CACHE_MAX = 16
+_POLY_KERNEL_CACHE_LOCK = threading.Lock()
+_POLY_KERNEL_CACHE: OrderedDict[tuple[int, float, str], torch.Tensor] = OrderedDict()
+
+
+def _clear_poly_kernel_cache() -> None:
+    with _POLY_KERNEL_CACHE_LOCK:
+        _POLY_KERNEL_CACHE.clear()
+
+
+try:
+    if __package__:
+        from ._mask_cache import register_global_clear_hook
+    else:
+        from _mask_cache import register_global_clear_hook
+    register_global_clear_hook(_clear_poly_kernel_cache)
+except Exception:
+    pass
 
 
 def srgb_to_linear(x: torch.Tensor) -> torch.Tensor:
@@ -167,9 +186,11 @@ def _gauss_blur(x: torch.Tensor, ksize: int, sigma: float) -> torch.Tensor:
 def _poly_kernels(poly_n: int, poly_sigma: float, device: torch.device) -> torch.Tensor:
     """Cached quadratic polynomial expansion kernels [b0, b1, a00, a11, a01] in float32."""
     key = (int(poly_n), float(poly_sigma), str(device))
-    cached = _POLY_KERNEL_CACHE.get(key)
-    if cached is not None:
-        return cached
+    with _POLY_KERNEL_CACHE_LOCK:
+        cached = _POLY_KERNEL_CACHE.get(key)
+        if cached is not None:
+            _POLY_KERNEL_CACHE.move_to_end(key)
+            return cached
     r = poly_n // 2
     coords = torch.arange(-r, r + 1, device=device, dtype=torch.float64)
     yy, xx = torch.meshgrid(coords, coords, indexing="ij")
@@ -179,7 +200,11 @@ def _poly_kernels(poly_n: int, poly_sigma: float, device: torch.device) -> torch
     pinv = torch.linalg.pinv(basis * sw) * sw.T
     k = torch.stack([pinv[1], pinv[2], pinv[3], pinv[4], 0.5 * pinv[5]], dim=0)
     k = k.reshape(5, 1, poly_n, poly_n).to(dtype=torch.float32)
-    _POLY_KERNEL_CACHE[key] = k
+    with _POLY_KERNEL_CACHE_LOCK:
+        _POLY_KERNEL_CACHE[key] = k
+        _POLY_KERNEL_CACHE.move_to_end(key)
+        while len(_POLY_KERNEL_CACHE) > _POLY_KERNEL_CACHE_MAX:
+            _POLY_KERNEL_CACHE.popitem(last=False)
     return k
 
 
@@ -305,8 +330,8 @@ class StreamingFlowWindow:
         self.ylow_gain_min = float(ylow_gain_min)
         self.ylow_gain_max = float(ylow_gain_max)
 
-        self._gen: list[torch.Tensor] = []
-        self._src: list[torch.Tensor] = []
+        self._gen: list[torch.Tensor | None] = []
+        self._src: list[torch.Tensor | None] = []
         self._gs: list[torch.Tensor] = []
         self._gg: list[torch.Tensor] = []
         self._ms: list[torch.Tensor] = []
@@ -349,7 +374,7 @@ class StreamingFlowWindow:
                 l1 = float((gs_t - self._last_gs).abs().mean().item()) / 255.0
                 if l1 > self.cut_thresh:
                     self._cur_shot += 1
-            self._last_gs = gs_t
+            self._last_gs = gs_t.clone() if n > 1 else gs_t
             self._gen.append(gen_f[t])
             self._src.append(src_f[t])
             self._gs.append(gs_t)
@@ -359,21 +384,33 @@ class StreamingFlowWindow:
             self._shot.append(self._cur_shot)
 
         ready_end = len(self._gen) - self.radius
-        if ready_end <= self._emitted:
-            return None
-        centers = list(range(self._emitted, ready_end))
-        out = self._process_centers(centers)
-        self._emitted = ready_end
-        keep_from = max(0, self._emitted - self.radius)
-        if keep_from > 0:
-            self._gen = self._gen[keep_from:]
-            self._src = self._src[keep_from:]
-            self._gs = self._gs[keep_from:]
-            self._gg = self._gg[keep_from:]
-            self._ms = self._ms[keep_from:]
-            self._gg_low = self._gg_low[keep_from:]
-            self._shot = self._shot[keep_from:]
-            self._emitted -= keep_from
+        out: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None
+        if ready_end > self._emitted:
+            centers = list(range(self._emitted, ready_end))
+            out = self._process_centers(centers)
+            for ci in centers:
+                self._gen[ci] = None
+                self._src[ci] = None
+            self._emitted = ready_end
+            keep_from = max(0, self._emitted - self.radius)
+            if keep_from > 0:
+                self._gen = self._gen[keep_from:]
+                self._src = self._src[keep_from:]
+                self._gs = self._gs[keep_from:]
+                self._gg = self._gg[keep_from:]
+                self._ms = self._ms[keep_from:]
+                self._gg_low = self._gg_low[keep_from:]
+                self._shot = self._shot[keep_from:]
+                self._emitted -= keep_from
+
+        # Detach any retained un-emitted tail frames from larger batch/block storages.
+        for ti in range(self._emitted, len(self._gen)):
+            gt = self._gen[ti]
+            if gt is not None and gt.untyped_storage().nbytes() > gt.numel() * gt.element_size():
+                self._gen[ti] = gt.clone()
+            st = self._src[ti]
+            if st is not None and st.untyped_storage().nbytes() > st.numel() * st.element_size():
+                self._src[ti] = st.clone()
         return out
 
     def flush(self) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None:

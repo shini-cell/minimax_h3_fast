@@ -1369,3 +1369,94 @@ def test_stream_decode_flow_guided_and_pull_push_integration(tmp_path: Path):
         )
         assert written_cm == 6
         assert probe_video(str(out_cm))["nb_frames"] == 6
+
+
+def test_stream_decode_closes_block_iter_early_and_on_error(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    import stream_decode as sd
+
+    events: list[str] = []
+
+    def _fake_iter(vae, latent, *, decode_fp16_accum=True):
+        try:
+            events.append("yield_1")
+            yield torch.full((4, 32, 32, 3), 0.5, dtype=torch.float32)
+            events.append("yield_2")
+            yield torch.full((4, 32, 32, 3), 0.5, dtype=torch.float32)
+            events.append("exhausted")
+        finally:
+            events.append("closed")
+
+    monkeypatch.setattr(sd, "iter_vae_decode_blocks", _fake_iter)
+    # 1. Early orig_frames exit closes generator before wait/mux (not exhausted)
+    vae = SimpleNamespace(upscale_ratio=16)
+    z_vid = torch.zeros((1, 24, 2, 2, 2), dtype=torch.float32)
+    out_mp4 = tmp_path / "early.mp4"
+    _, written = stream_decode_composite_save(
+        vae=vae,
+        samples={"samples": z_vid},
+        out_path=str(out_mp4),
+        fps=24.0,
+        codec="h264-8bit",
+        orig_frames=4,
+        save_metadata=False,
+        anti_brick=False,
+    )
+    assert written == 4
+    assert events == ["yield_1", "closed"]
+
+    # 2. Exception during decode closes generator immediately
+    events.clear()
+
+    def _boom_write(*args, **kwargs):
+        raise RuntimeError("pipe boom")
+
+    monkeypatch.setattr(sd, "vit16_seam_lift_torch", _boom_write)
+    with pytest.raises(RuntimeError, match="pipe boom"):
+        stream_decode_composite_save(
+            vae=vae,
+            samples={"samples": z_vid},
+            out_path=str(tmp_path / "err.mp4"),
+            fps=24.0,
+            codec="h264-8bit",
+            orig_frames=8,
+            save_metadata=False,
+            anti_brick=True,
+        )
+    assert events == ["yield_1", "closed"]
+
+
+def test_streaming_flow_window_drops_emitted_refs_and_detaches_slice_storage():
+    from _flow_composite import StreamingFlowWindow
+
+    win = StreamingFlowWindow(radius=2, ds=4)
+    big_gen = torch.rand((17, 32, 32, 3), dtype=torch.float32)
+    big_src = torch.rand((17, 32, 32, 3), dtype=torch.float32)
+    m = torch.ones((17, 32, 32), dtype=torch.float32)
+    frame_bytes = 32 * 32 * 3 * 4
+
+    res = win.push(big_gen[:4], big_src[:4], m[:4])
+    assert res is not None and res[0].shape[0] == 2
+    # Already-emitted frames (indices < _emitted) are cleared to None
+    assert all(x is None for x in win._gen[: win._emitted])
+    assert all(x is None for x in win._src[: win._emitted])
+    # Retained un-emitted tail frames do not pin the 17-frame big_gen/big_src storage
+    for t in win._gen[win._emitted :]:
+        assert t is not None and t.untyped_storage().nbytes() == frame_bytes
+    for t in win._src[win._emitted :]:
+        assert t is not None and t.untyped_storage().nbytes() == frame_bytes
+    win.clear()
+
+
+def test_poly_kernel_cache_bounded_and_clears_on_global_hook(tmp_path: Path):
+    import _flow_composite as fc
+    import _mask_cache
+
+    fc._clear_poly_kernel_cache()
+    try:
+        for i in range(fc._POLY_KERNEL_CACHE_MAX + 4):
+            fc._poly_kernels(5, 1.0 + i * 0.1, torch.device("cpu"))
+        assert len(fc._POLY_KERNEL_CACHE) == fc._POLY_KERNEL_CACHE_MAX
+        _mask_cache.clear_cache(None, base_dir=str(tmp_path))
+        assert len(fc._POLY_KERNEL_CACHE) == 0
+    finally:
+        fc._clear_poly_kernel_cache()

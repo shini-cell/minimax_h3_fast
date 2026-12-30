@@ -741,136 +741,138 @@ def stream_decode_composite_save(
 
     try:
         with torch.no_grad():
-            block_iter = iter_vae_decode_blocks(vae, latent, decode_fp16_accum=decode_fp16_accum)
-            while True:
-                t0 = time.perf_counter()
-                try:
-                    block = next(block_iter)
-                except StopIteration:
-                    break
-                t_dec += time.perf_counter() - t0
-                check_interrupted()
-                if orig_frames > 0 and decoded >= orig_frames:
-                    break
-                if orig_frames > 0 and decoded + block.shape[0] > orig_frames:
-                    block = block[: orig_frames - decoded]
-                if block.shape[0] == 0:
-                    continue
-
-                n_blk, h, w = int(block.shape[0]), int(block.shape[1]), int(block.shape[2])
-                out_w, out_h = w, h
-
-                if do_composite and use_mask_path and mask_reader is None:
-                    if __package__:
-                        from .mask_nodes import RawMaskReader
-                    else:
-                        from mask_nodes import RawMaskReader
-                    mask_reader = RawMaskReader(str(mask_path))
-
-                if do_composite and use_src_path and src_reader is None:
-                    src_reader = FfmpegFrameReader(
-                        str(source_video_path),
-                        w,
-                        h,
-                        fps=fps,
-                        skip_first_frames=skip_first_frames,
-                        frame_load_cap=orig_frames if orig_frames > 0 else 0,
-                    )
-                    prefetch = _PrefetchSrcMask(src_reader, mask_reader, orig_frames, batch=sub_chunk, qsize=2)
-
-                if proc is None:
-                    pix_fmt, codec_args = video_encoder_args(codec, crf, w, h, use_gpu=use_gpu_codec)
-                    yuv_fmt = encoder_yuv_pix_fmt(codec_args) if (w % 2 == 0 and h % 2 == 0) else None
-                    if yuv_fmt is not None:
-                        in_args = bt709_yuv_input_args(w, h, fps, yuv_fmt)
-                        out_color_args = bt709_color_tags()
-                    else:
-                        in_args = bt709_input_args(w, h, fps, pix_fmt)
-                        out_color_args = bt709_output_vf_args()
-                    cmd = [find_ffmpeg(), *in_args]
-                    if single_pass and meta_path is not None:
-                        cmd.extend(["-f", "ffmetadata", "-i", meta_path, "-map", "0:v", "-map_metadata", "1"])
-                    cmd.extend([*out_color_args, *codec_args])
-                    if single_pass:
-                        cmd.extend([
-                            "-movflags",
-                            "+faststart+use_metadata_tags" if meta_path is not None else "+faststart",
-                        ])
-                    cmd.extend(["-y", str(out_path) if single_pass else tmp_mp4])
-                    proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stderr=stderr_file)
-                    assert proc.stdin is not None
-                    pipe_writer = _PipeWriter(proc.stdin, qsize=2)
-
-                # Sub-chunk 4 frames at a time to bound color_match/composite VRAM and CPU staging peak.
-                for s in range(0, n_blk, sub_chunk):
+            with contextlib.closing(
+                iter_vae_decode_blocks(vae, latent, decode_fp16_accum=decode_fp16_accum)
+            ) as block_iter:
+                while True:
+                    if orig_frames > 0 and decoded >= orig_frames:
+                        break
+                    t0 = time.perf_counter()
+                    try:
+                        block = next(block_iter)
+                    except StopIteration:
+                        break
+                    t_dec += time.perf_counter() - t0
                     check_interrupted()
-                    e = min(s + sub_chunk, n_blk)
-                    cnt = e - s
-                    f0, f1 = decoded + s, decoded + e
-                    blk_sub = block[s:e]
-                    if anti_brick:
-                        t_c0 = time.perf_counter()
-                        blk_sub = vit16_seam_lift_torch(blk_sub)
-                        t_comp += time.perf_counter() - t_c0
+                    if orig_frames > 0 and decoded + block.shape[0] > orig_frames:
+                        block = block[: orig_frames - decoded]
+                    if block.shape[0] == 0:
+                        continue
 
-                    if do_composite:
-                        t_s0 = time.perf_counter()
-                        if prefetch is not None:
-                            src_u8, m_pref = prefetch.take(cnt)
-                            src = src_u8.to(device=blk_sub.device, dtype=torch.float32).div_(255.0)
-                            if m_pref is not None:
-                                m = m_pref.to(device=blk_sub.device, dtype=torch.float32)
-                            else:
-                                assert mask is not None
-                                m = _slice_pad_frames(mask, f0, f1, cnt).to(device=blk_sub.device, dtype=torch.float32)
+                    n_blk, h, w = int(block.shape[0]), int(block.shape[1]), int(block.shape[2])
+                    out_w, out_h = w, h
+
+                    if do_composite and use_mask_path and mask_reader is None:
+                        if __package__:
+                            from .mask_nodes import RawMaskReader
                         else:
-                            if src_reader is not None:
-                                src = src_reader.read_chunk_u8(cnt).to(device=blk_sub.device, dtype=torch.float32).div_(255.0)
-                            else:
-                                assert source_video is not None
-                                src = _slice_pad_frames(source_video, f0, f1, cnt)[..., :3].to(
-                                    device=blk_sub.device, dtype=torch.float32
-                                )
-                                if src.shape[-1] == 1:
-                                    src = src.expand(-1, -1, -1, 3)
-                                if (int(src.shape[1]), int(src.shape[2])) != (h, w):
-                                    src = F.interpolate(
-                                        src.movedim(-1, 1), size=(h, w), mode="bilinear", align_corners=False
-                                    ).movedim(1, -1)
+                            from mask_nodes import RawMaskReader
+                        mask_reader = RawMaskReader(str(mask_path))
 
-                            if mask_reader is not None:
-                                m = mask_reader.read_chunk(cnt).to(device=blk_sub.device, dtype=torch.float32)
-                            else:
-                                assert mask is not None
-                                m = _slice_pad_frames(mask, f0, f1, cnt).to(device=blk_sub.device, dtype=torch.float32)
-                        t_src += time.perf_counter() - t_s0
+                    if do_composite and use_src_path and src_reader is None:
+                        src_reader = FfmpegFrameReader(
+                            str(source_video_path),
+                            w,
+                            h,
+                            fps=fps,
+                            skip_first_frames=skip_first_frames,
+                            frame_load_cap=orig_frames if orig_frames > 0 else 0,
+                        )
+                        prefetch = _PrefetchSrcMask(src_reader, mask_reader, orig_frames, batch=sub_chunk, qsize=2)
 
-                        if (int(m.shape[1]), int(m.shape[2])) != (h, w):
-                            m = F.interpolate(
-                                m.unsqueeze(1), size=(h, w), mode="bilinear", align_corners=False
-                            ).squeeze(1)
+                    if proc is None:
+                        pix_fmt, codec_args = video_encoder_args(codec, crf, w, h, use_gpu=use_gpu_codec)
+                        yuv_fmt = encoder_yuv_pix_fmt(codec_args) if (w % 2 == 0 and h % 2 == 0) else None
+                        if yuv_fmt is not None:
+                            in_args = bt709_yuv_input_args(w, h, fps, yuv_fmt)
+                            out_color_args = bt709_color_tags()
+                        else:
+                            in_args = bt709_input_args(w, h, fps, pix_fmt)
+                            out_color_args = bt709_output_vf_args()
+                        cmd = [find_ffmpeg(), *in_args]
+                        if single_pass and meta_path is not None:
+                            cmd.extend(["-f", "ffmetadata", "-i", meta_path, "-map", "0:v", "-map_metadata", "1"])
+                        cmd.extend([*out_color_args, *codec_args])
+                        if single_pass:
+                            cmd.extend([
+                                "-movflags",
+                                "+faststart+use_metadata_tags" if meta_path is not None else "+faststart",
+                            ])
+                        cmd.extend(["-y", str(out_path) if single_pass else tmp_mp4])
+                        proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stderr=stderr_file)
+                        assert proc.stdin is not None
+                        pipe_writer = _PipeWriter(proc.stdin, qsize=2)
 
-                        m_clamped = m.clamp(0.0, 1.0)
-                        if use_flow:
-                            if flow_window is None:
-                                flow_window = StreamingFlowWindow()
+                    # Sub-chunk 4 frames at a time to bound color_match/composite VRAM and CPU staging peak.
+                    for s in range(0, n_blk, sub_chunk):
+                        check_interrupted()
+                        e = min(s + sub_chunk, n_blk)
+                        cnt = e - s
+                        f0, f1 = decoded + s, decoded + e
+                        blk_sub = block[s:e]
+                        if anti_brick:
                             t_c0 = time.perf_counter()
-                            ready = flow_window.push(blk_sub.float(), src, m_clamped)
+                            blk_sub = vit16_seam_lift_torch(blk_sub)
                             t_comp += time.perf_counter() - t_c0
-                            if ready is not None and not _composite_and_write(*ready):
+
+                        if do_composite:
+                            t_s0 = time.perf_counter()
+                            if prefetch is not None:
+                                src_u8, m_pref = prefetch.take(cnt)
+                                src = src_u8.to(device=blk_sub.device, dtype=torch.float32).div_(255.0)
+                                if m_pref is not None:
+                                    m = m_pref.to(device=blk_sub.device, dtype=torch.float32)
+                                else:
+                                    assert mask is not None
+                                    m = _slice_pad_frames(mask, f0, f1, cnt).to(device=blk_sub.device, dtype=torch.float32)
+                            else:
+                                if src_reader is not None:
+                                    src = src_reader.read_chunk_u8(cnt).to(device=blk_sub.device, dtype=torch.float32).div_(255.0)
+                                else:
+                                    assert source_video is not None
+                                    src = _slice_pad_frames(source_video, f0, f1, cnt)[..., :3].to(
+                                        device=blk_sub.device, dtype=torch.float32
+                                    )
+                                    if src.shape[-1] == 1:
+                                        src = src.expand(-1, -1, -1, 3)
+                                    if (int(src.shape[1]), int(src.shape[2])) != (h, w):
+                                        src = F.interpolate(
+                                            src.movedim(-1, 1), size=(h, w), mode="bilinear", align_corners=False
+                                        ).movedim(1, -1)
+
+                                if mask_reader is not None:
+                                    m = mask_reader.read_chunk(cnt).to(device=blk_sub.device, dtype=torch.float32)
+                                else:
+                                    assert mask is not None
+                                    m = _slice_pad_frames(mask, f0, f1, cnt).to(device=blk_sub.device, dtype=torch.float32)
+                            t_src += time.perf_counter() - t_s0
+
+                            if (int(m.shape[1]), int(m.shape[2])) != (h, w):
+                                m = F.interpolate(
+                                    m.unsqueeze(1), size=(h, w), mode="bilinear", align_corners=False
+                                ).squeeze(1)
+
+                            m_clamped = m.clamp(0.0, 1.0)
+                            if use_flow:
+                                if flow_window is None:
+                                    flow_window = StreamingFlowWindow()
+                                t_c0 = time.perf_counter()
+                                ready = flow_window.push(blk_sub.float(), src, m_clamped)
+                                t_comp += time.perf_counter() - t_c0
+                                if ready is not None and not _composite_and_write(*ready):
+                                    broken_pipe = True
+                                    break
+                            elif not _composite_and_write(blk_sub, src, m_clamped):
                                 broken_pipe = True
                                 break
-                        elif not _composite_and_write(blk_sub, src, m_clamped):
+                        elif not _write_frames(blk_sub):
                             broken_pipe = True
                             break
-                    elif not _write_frames(blk_sub):
-                        broken_pipe = True
-                        break
 
-                if broken_pipe:
-                    break
-                decoded += n_blk
-                pbar.update_absolute(written, total=max(est_frames, written))
+                    if broken_pipe:
+                        break
+                    decoded += n_blk
+                    pbar.update_absolute(written, total=max(est_frames, written))
 
             if not broken_pipe and flow_window is not None:
                 t_c0 = time.perf_counter()
