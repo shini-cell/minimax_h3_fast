@@ -1272,3 +1272,30 @@ def test_rfdetr_skip_first_frames_past_end_and_corrupt_pmk_recovery(tmp_path, mo
     )
     assert hit_after.ui["minimax_cache"][0]["status"] == "hit"
     assert torch.equal(hit_after.args[0], first.args[0])
+
+
+def test_rfdetr_promote_postprocess_fp32_disables_active_autocast():
+    import rfdetr_nodes
+
+    seen: dict[str, object] = {}
+
+    class _FakePP:
+        def forward(self, outputs, target_sizes):
+            seen["logits_dtype"] = outputs["pred_logits"].dtype
+            seen["autocast_cpu"] = torch.is_autocast_enabled("cpu")
+            # Inside disabled autocast, linear/matmul on fp32 stays fp32
+            y = outputs["pred_logits"] @ outputs["pred_logits"].T
+            seen["matmul_dtype"] = y.dtype
+            return y
+
+    pred = SimpleNamespace(model=SimpleNamespace(postprocess=_FakePP()))
+    out_bf16 = {"pred_logits": torch.ones((2, 2), dtype=torch.bfloat16)}
+    with torch.amp.autocast(device_type="cpu", dtype=torch.bfloat16):
+        assert torch.is_autocast_enabled("cpu")
+        with rfdetr_nodes._promote_postprocess_fp32(pred):
+            res = pred.model.postprocess.forward(out_bf16, torch.tensor([[64, 64]]))
+
+    assert seen["logits_dtype"] == torch.float32
+    assert seen["autocast_cpu"] is False
+    assert seen["matmul_dtype"] == torch.float32
+    assert res.dtype == torch.float32

@@ -365,12 +365,21 @@ def _promote_postprocess_fp32(predictor: Any):
     had_own = "forward" in getattr(pp, "__dict__", {})
 
     def _fp32_forward(outputs, target_sizes, *args, **kwargs):
+        dev_type = "cpu"
         if isinstance(outputs, dict):
-            outputs = {
-                k: (v.float() if torch.is_tensor(v) and v.is_floating_point() and v.dtype != torch.float32 else v)
-                for k, v in outputs.items()
-            }
-        return orig_forward(outputs, target_sizes, *args, **kwargs)
+            promoted = {}
+            for k, v in outputs.items():
+                if torch.is_tensor(v):
+                    if v.device.type == "cuda":
+                        dev_type = "cuda"
+                    if v.is_floating_point() and v.dtype != torch.float32:
+                        v = v.float()
+                promoted[k] = v
+            outputs = promoted
+        elif torch.is_tensor(target_sizes) and target_sizes.device.type == "cuda":
+            dev_type = "cuda"
+        with torch.amp.autocast(device_type=dev_type, enabled=False):
+            return orig_forward(outputs, target_sizes, *args, **kwargs)
 
     pp.forward = _fp32_forward
     try:
