@@ -492,8 +492,12 @@ from .stream_decode import MiniMaxH3StreamDecodeSave
 from .inpaint_latent_nodes import MiniMaxH3InpaintLatentFast
 
 
+from ._ram_stats import register_ram_stats_routes
+
+
 WEB_DIRECTORY = "./web"
 register_mask_cache_routes()
+register_ram_stats_routes()
 
 class MiniMaxH3FastExtension(ComfyExtension):
     @override

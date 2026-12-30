@@ -530,4 +530,64 @@ const statusExt = registered["minimax_h3_fast.status_ui"];
     assert.equal(state.toasts[0].detail, "empty: f3-5 (3f)");
 }
 
+// #10: ram_monitor_ui mounts before settingsGroup, renders GiB, and toggles visibility
+{
+    const inserted = [];
+    const settingListeners = {};
+    globalThis.__MINIMAX_TEST_APP__.menu = {
+        settingsGroup: { element: { before: (el) => inserted.push(el) } },
+    };
+    globalThis.__MINIMAX_TEST_APP__.ui = {
+        settings: {
+            addEventListener: (ev, cb) => { settingListeners[ev] = cb; },
+        },
+    };
+    const origFetch = globalThis.__MINIMAX_TEST_API__.fetchApi;
+    const GIB = 1024 ** 3;
+    globalThis.__MINIMAX_TEST_API__.fetchApi = async (url, opts) => {
+        if (url === "/minimax_h3_fast/ram_stats") {
+            return {
+                ok: true,
+                status: 200,
+                async json() {
+                    return {
+                        source: "cgroup_v2",
+                        real_bytes: 18.4 * GIB,
+                        cache_bytes: 42.0 * GIB,
+                        limit_bytes: 128 * GIB,
+                        breakdown: { anon_bytes: 16 * GIB, shmem_bytes: 0.4 * GIB, kernel_bytes: 2 * GIB },
+                        process: { rss_anon_bytes: 15.5 * GIB, vm_rss_bytes: 34 * GIB, vm_hwm_bytes: 38 * GIB },
+                    };
+                },
+            };
+        }
+        return origFetch(url, opts);
+    };
+    const origSetInterval = globalThis.setInterval;
+    const origClearInterval = globalThis.clearInterval;
+    let cleared = 0;
+    globalThis.setInterval = () => 12345;
+    globalThis.clearInterval = () => { cleared++; };
+    try {
+        await loadExt("ram_monitor_ui.js");
+        const ramExt = registered["minimax_h3_fast.ram_monitor_ui"];
+        assert.ok(ramExt, "ram_monitor_ui registered");
+        ramExt.setup();
+        await new Promise((r) => setTimeout(r, 0));
+        assert.equal(inserted.length, 1);
+        const pill = inserted[0];
+        assert.equal(pill.id, "minimax-true-ram-monitor");
+        assert.equal(pill.children[1].textContent, "RAM 18.4/128G");
+        assert.match(pill.title, /Page cache \(reclaimable\): 42\.0 GiB/);
+        assert.match(pill.title, /RssAnon 15\.5/);
+        settingListeners["minimax_h3_fast.show_true_ram.change"]({ detail: { value: false } });
+        assert.equal(pill.style.display, "none");
+        assert.equal(cleared, 1);
+    } finally {
+        globalThis.setInterval = origSetInterval;
+        globalThis.clearInterval = origClearInterval;
+        globalThis.__MINIMAX_TEST_API__.fetchApi = origFetch;
+    }
+}
+
 console.log("test_frontend_js.mjs: ALL PASSED");
