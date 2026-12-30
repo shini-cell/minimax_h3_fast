@@ -1,0 +1,126 @@
+/* Hallmark · component: ram-monitor · genre: modern-minimal · theme: instrument-dark · states: 4 · contrast: pass · v2.0.0 */
+/* Critique: stripped gradient, neon bar glow, left accent stripe, and tracked-caps labels; matte surface + scaleX precision meters + tabular hierarchy carry visual prominence. */
+
+:root {
+    --mm-ram-bg: #1e2024;
+    --mm-ram-bg-hover: #25282e;
+    --mm-ram-border: #3a3f4b;
+    --mm-ram-border-hover: #525968;
+    --mm-ram-track: #2c3038;
+    --mm-ram-ink-primary: #f4f5f7;
+    --mm-ram-ink-secondary: #a1a8b5;
+    --mm-ram-ink-muted: #8b93a2;
+    --mm-ram-ok: #34d399;
+    --mm-ram-warn: #fbbf24;
+    --mm-ram-crit: #f87171;
+    --mm-ram-cache: #60a5fa;
+    --mm-ram-focus: #93c5fd;
+    --mm-ram-font-ui: system-ui, -apple-system, "Segoe UI", sans-serif;
+    --mm-ram-dur: 180ms;
+}
+
+.mm-ram {
+    display: inline-grid;
+    grid-template-columns: auto 52px auto;
+    row-gap: 4px;
+    column-gap: 8px;
+    align-items: center;
+    padding: 4px 8px;
+    margin: 0 4px;
+    border-radius: 4px;
+    background: var(--mm-ram-bg);
+    border: 1px solid var(--mm-ram-border);
+    font-family: var(--mm-ram-font-ui);
+    line-height: 1;
+    cursor: default;
+    user-select: none;
+    white-space: nowrap;
+    transition: background-color var(--mm-ram-dur) ease, border-color var(--mm-ram-dur) ease;
+}
+
+.mm-ram:hover {
+    background: var(--mm-ram-bg-hover);
+    border-color: var(--mm-ram-border-hover);
+}
+
+.mm-ram:focus-visible {
+    outline: 2px solid var(--mm-ram-focus);
+    outline-offset: 2px;
+}
+
+.mm-ram.is-hidden {
+    display: none;
+}
+
+.mm-ram.is-fixed {
+    position: fixed;
+    bottom: 8px;
+    right: 8px;
+    z-index: 9999;
+}
+
+.mm-ram__label {
+    font-size: 10px;
+    font-weight: 500;
+    color: var(--mm-ram-ink-secondary);
+}
+
+.mm-ram__label--real {
+    color: var(--mm-ram-ink-primary);
+}
+
+.mm-ram__track {
+    width: 52px;
+    height: 4px;
+    border-radius: 1px;
+    background: var(--mm-ram-track);
+    overflow: hidden;
+}
+
+.mm-ram__fill {
+    width: 100%;
+    height: 100%;
+    border-radius: 1px;
+    transform-origin: left center;
+    transform: scaleX(0);
+    transition: transform var(--mm-ram-dur) ease, background-color var(--mm-ram-dur) ease;
+}
+
+.mm-ram__fill--real {
+    background: var(--mm-ram-ok);
+}
+
+.mm-ram[data-level="warn"] .mm-ram__fill--real {
+    background: var(--mm-ram-warn);
+}
+
+.mm-ram[data-level="crit"] .mm-ram__fill--real {
+    background: var(--mm-ram-crit);
+}
+
+.mm-ram__fill--cache {
+    background: var(--mm-ram-cache);
+}
+
+.mm-ram__val {
+    font-size: 11px;
+    font-variant-numeric: tabular-nums;
+    text-align: right;
+}
+
+.mm-ram__val--real {
+    font-weight: 600;
+    color: var(--mm-ram-ink-primary);
+}
+
+.mm-ram__val--cache {
+    font-weight: 400;
+    color: var(--mm-ram-ink-muted);
+}
+
+@media (prefers-reduced-motion: reduce) {
+    .mm-ram,
+    .mm-ram__fill {
+        transition: none;
+    }
+}
