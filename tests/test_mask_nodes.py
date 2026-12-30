@@ -1193,3 +1193,75 @@ def test_post_temporal_smooth_kills_blip_and_dropout_cpu_and_cuda(tmp_path: Path
     # Confirm post_temporal_smooth sits at end of schema inputs (no positional shift)
     schema = mask_nodes.MaskPrepFast.define_schema()
     assert schema.inputs[-1].id == "post_temporal_smooth"
+
+
+def test_raw_mask_reader_context_manager_and_del_closes_fd(tmp_path: Path):
+    import gc
+    from mask_nodes import RawMaskReader, write_raw_mask_u8
+
+    rmk = tmp_path / "ctx.rmk"
+    write_raw_mask_u8(torch.ones((3, 8, 8), dtype=torch.float32), str(rmk))
+
+    with RawMaskReader(str(rmk)) as r:
+        assert r.read_chunk(1).shape == (1, 8, 8)
+    assert r._f.closed
+
+    r2 = RawMaskReader(str(rmk))
+    f2 = r2._f
+    assert not f2.closed
+    del r2
+    gc.collect()
+    assert f2.closed
+    rmk.unlink()
+    assert not rmk.exists()
+
+
+def test_mask_prep_fingerprint_gc_rmk_race_no_leak(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    import gc
+    import threading
+    from types import SimpleNamespace
+    import folder_paths
+    import mask_nodes
+
+    monkeypatch.setattr(folder_paths, "get_temp_directory", lambda: str(tmp_path))
+    monkeypatch.setattr(mask_nodes, "_MASK_FILE_STATE", {})
+    monkeypatch.setattr(mask_nodes, "_LIVE_RMK_FILES", {})
+    orig_hidden = getattr(MaskPrepFast, "hidden", None)
+    MaskPrepFast.hidden = SimpleNamespace(unique_id="rmk_race_node")
+    stop = threading.Event()
+    fp_errors: list[BaseException] = []
+
+    def _fp_loop():
+        try:
+            while not stop.is_set():
+                MaskPrepFast.fingerprint_inputs(save_mask_path=True)
+        except BaseException as exc:
+            fp_errors.append(exc)
+
+    t = threading.Thread(target=_fp_loop, daemon=True)
+    t.start()
+    try:
+        for i in range(40):
+            res = MaskPrepFast.execute(
+                mask=torch.rand((2, 16, 16), dtype=torch.float32),
+                grow=0,
+                blur=0,
+                temporal_max=0,
+                post_temporal_smooth=0,
+                save_mask_path=True,
+                skip_mask_tensor=True,
+            )
+            del res
+            if i % 2 == 0:
+                gc.collect()
+    finally:
+        stop.set()
+        t.join(timeout=5.0)
+        MaskPrepFast.hidden = orig_hidden
+
+    gc.collect()
+    assert not fp_errors
+    assert mask_nodes._LIVE_RMK_FILES == {}
+    leftover = sorted(p.name for p in tmp_path.glob("*.rmk"))
+    assert leftover == [], f"Orphaned .rmk files leaked on disk: {leftover}"
+

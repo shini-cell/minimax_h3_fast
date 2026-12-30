@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import atexit
 import functools
+import itertools
 import logging
 import os
 import re
+import struct
 import subprocess
 import tempfile
 import threading
@@ -1234,19 +1237,19 @@ def render_mask_preview_video(
 
     mask_reader: RawMaskReader | None = None
     mask3: torch.Tensor | None = None
-    if use_mpath:
-        mask_reader = RawMaskReader(raw_mpath)
-        n = min(mask_reader.frames, active_frames) if active_frames > 0 else mask_reader.frames
-        mask_w, mask_h = mask_reader.width, mask_reader.height
-    else:
-        if is_mask_stub(mask) and mask is None:
-            raise ValueError("MaskVideoPreviewFast requires either mask_path or mask")
-        assert mask is not None
-        mask3 = _to_3d_mask(mask)
-        n = min(int(mask3.shape[0]), active_frames) if active_frames > 0 else int(mask3.shape[0])
-        mask_w, mask_h = int(mask3.shape[2]), int(mask3.shape[1])
-
     try:
+        if use_mpath:
+            mask_reader = RawMaskReader(raw_mpath)
+            n = min(mask_reader.frames, active_frames) if active_frames > 0 else mask_reader.frames
+            mask_w, mask_h = mask_reader.width, mask_reader.height
+        else:
+            if is_mask_stub(mask) and mask is None:
+                raise ValueError("MaskVideoPreviewFast requires either mask_path or mask")
+            assert mask is not None
+            mask3 = _to_3d_mask(mask)
+            n = min(int(mask3.shape[0]), active_frames) if active_frames > 0 else int(mask3.shape[0])
+            mask_w, mask_h = int(mask3.shape[2]), int(mask3.shape[1])
+
         use_path = bool(source_video_path and str(source_video_path).strip())
         if use_path:
             if src_size is not None:
@@ -1456,23 +1459,51 @@ def render_mask_preview_video(
     return str(out_path)
 
 
-import struct
-import time
-
 _RAW_MASK_MAGIC = b"RMK1"
 _RAW_MASK_HEADER = struct.Struct("<4sIII")
 _MASK_FILE_STATE: dict[str, tuple[str, int]] = {}
 _LIVE_RMK_LOCK = threading.Lock()
 _LIVE_RMK_FILES: dict[str, dict[str, int]] = {}
+_PENDING_RMK_UNLINKS: set[str] = set()
+_RMK_SEQ = itertools.count()
 # Bound live .rmk files kept for RAMPressureCache entries per node (~5-6 1.5 MP 350f masks).
 _MAX_LIVE_RMK_BYTES = 4 * 1024 * 1024 * 1024
 
 
-def _unlink_rmk_quietly(path: str) -> None:
+def _try_unlink_rmk(path: str) -> bool:
     try:
         os.unlink(path)
+        return True
+    except FileNotFoundError:
+        return True
     except OSError:
-        pass
+        return False
+
+
+def _drain_pending_rmk_unlinks() -> None:
+    with _LIVE_RMK_LOCK:
+        if not _PENDING_RMK_UNLINKS:
+            return
+        candidates = [
+            p for p in _PENDING_RMK_UNLINKS if not any(p in live for live in _LIVE_RMK_FILES.values())
+        ]
+    if not candidates:
+        return
+    done = {p for p in candidates if _try_unlink_rmk(p)}
+    if done:
+        with _LIVE_RMK_LOCK:
+            _PENDING_RMK_UNLINKS.difference_update(done)
+
+
+def _unlink_rmk_quietly(path: str) -> None:
+    if not _try_unlink_rmk(path):
+        with _LIVE_RMK_LOCK:
+            if not any(path in live for live in _LIVE_RMK_FILES.values()):
+                _PENDING_RMK_UNLINKS.add(path)
+    _drain_pending_rmk_unlinks()
+
+
+atexit.register(_drain_pending_rmk_unlinks)
 
 
 def _release_rmk(node_key: str, path: str) -> None:
@@ -1590,8 +1621,22 @@ class RawMaskReader:
         self._pos = idx
 
     def close(self) -> None:
-        if not self._f.closed:
-            self._f.close()
+        fh = getattr(self, "_f", None)
+        if fh is not None and not fh.closed:
+            fh.close()
+            _drain_pending_rmk_unlinks()
+
+    def __enter__(self) -> RawMaskReader:
+        return self
+
+    def __exit__(self, *exc_info: object) -> None:
+        self.close()
+
+    def __del__(self) -> None:
+        try:
+            self.close()
+        except Exception:
+            pass
 
 
 class MaskPrepFast(io.ComfyNode):
@@ -1611,16 +1656,37 @@ class MaskPrepFast(io.ComfyNode):
         key = cls._node_key()
         if key is None:
             return 0
-        prev = _MASK_FILE_STATE.get(key)
-        if prev is not None:
+        with _LIVE_RMK_LOCK:
+            prev = _MASK_FILE_STATE.get(key)
+            if prev is None:
+                _MASK_FILE_STATE[key] = ("", 1)
+                return 1
             path, gen = prev
-            if _is_valid_rmk_file(path):
+            live = _LIVE_RMK_FILES.get(key)
+            if not path or live is None or path not in live or path in _PENDING_RMK_UNLINKS:
+                next_gen = gen + 1
+                _MASK_FILE_STATE[key] = (path, next_gen)
+                return next_gen
+        valid = _is_valid_rmk_file(path)
+        _drain_pending_rmk_unlinks()
+        with _LIVE_RMK_LOCK:
+            cur = _MASK_FILE_STATE.get(key)
+            live = _LIVE_RMK_FILES.get(key)
+            if (
+                valid
+                and cur is not None
+                and cur[0] == path
+                and cur[1] == gen
+                and live is not None
+                and path in live
+                and path not in _PENDING_RMK_UNLINKS
+            ):
                 return gen
-            next_gen = gen + 1
-            _MASK_FILE_STATE[key] = (path, next_gen)
-            return next_gen
-        _MASK_FILE_STATE[key] = ("", 1)
-        return 1
+            if cur is not None and cur[0] == path and cur[1] == gen:
+                next_gen = gen + 1
+                _MASK_FILE_STATE[key] = (path, next_gen)
+                return next_gen
+            return cur[1] if cur is not None else 1
 
     @classmethod
     def define_schema(cls) -> io.Schema:
@@ -1848,9 +1914,10 @@ class MaskPrepFast(io.ComfyNode):
         mask_path = ""
         node_key = cls._node_key() if save_mask_path else None
         if save_mask_path:
+            _drain_pending_rmk_unlinks()
             tmp_dir = folder_paths.get_temp_directory()
             safe_id = re.sub(r"[^A-Za-z0-9_-]", "_", node_key) if node_key is not None else "anon"
-            mask_path = os.path.join(tmp_dir, f"minimax_mask_{safe_id}_{time.time_ns()}.rmk")
+            mask_path = os.path.join(tmp_dir, f"minimax_mask_{safe_id}_{time.time_ns()}_{next(_RMK_SEQ)}.rmk")
         pct_out: list[float] = []
         cov_out: list[float] = []
         out_mask = prep_mask_single_channel(
@@ -1883,12 +1950,12 @@ class MaskPrepFast(io.ComfyNode):
             skip_out_tensor=eff_skip_tensor,
         )
         if save_mask_path and node_key is not None:
-            prev = _MASK_FILE_STATE.get(node_key)
-            gen = prev[1] if prev is not None else 1
-            _MASK_FILE_STATE[node_key] = (mask_path, gen)
             size_bytes = file_size_safe(mask_path)
             evict_paths: list[str] = []
             with _LIVE_RMK_LOCK:
+                prev = _MASK_FILE_STATE.get(node_key)
+                gen = prev[1] if prev is not None else 1
+                _MASK_FILE_STATE[node_key] = (mask_path, gen)
                 live = _LIVE_RMK_FILES.setdefault(node_key, {})
                 live[mask_path] = size_bytes
                 total = sum(live.values())
