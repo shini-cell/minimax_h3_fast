@@ -92,7 +92,7 @@ function collectGraphNodes(rootGraph, out = [], visited = new Set()) {
     return out;
 }
 
-async function clearMaskCache(node, scopeNodeName) {
+async function clearMaskCache(scopeNodeName) {
     try {
         const res = await api.fetchApi("/minimax_h3_fast/mask_cache/clear", {
             method: "POST",
@@ -273,11 +273,11 @@ app.registerExtension({
             options.unshift(
                 {
                     content: "Clear mask cache (this node)",
-                    callback: () => clearMaskCache(this, cls),
+                    callback: () => clearMaskCache(cls),
                 },
                 {
                     content: "Clear all mask caches",
-                    callback: () => clearMaskCache(this, null),
+                    callback: () => clearMaskCache(null),
                 },
                 {
                     content: "Mask cache info...",

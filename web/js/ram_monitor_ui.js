@@ -127,6 +127,8 @@ app.registerExtension({
         let enabled = app.extensionManager?.setting?.get?.(SETTING_ID) ?? true;
         let timer = null;
         let inflight = false;
+        let activeController = null;
+        let pollGen = 0;
 
         const applyVisible = () => {
             if (ui.wrap.classList) {
@@ -139,11 +141,16 @@ app.registerExtension({
         const poll = async () => {
             if (!enabled || inflight || document.hidden) return;
             inflight = true;
+            const myGen = ++pollGen;
+            const ctrl = typeof AbortController === "function" ? new AbortController() : null;
+            activeController = ctrl;
+            const timeoutId = ctrl ? setTimeout(() => ctrl.abort(), 5000) : null;
             try {
-                const res = await api.fetchApi("/minimax_h3_fast/ram_stats", { cache: "no-store" });
-                if (!res.ok) return;
+                const fetchOpts = ctrl ? { cache: "no-store", signal: ctrl.signal } : { cache: "no-store" };
+                const res = await api.fetchApi("/minimax_h3_fast/ram_stats", fetchOpts);
+                if (!enabled || myGen !== pollGen || ctrl?.signal.aborted || !res.ok) return;
                 const data = await res.json();
-                if (!data || data.source === "unavailable") return;
+                if (!enabled || myGen !== pollGen || ctrl?.signal.aborted || !data || data.source === "unavailable") return;
                 const real = Number(data.real_bytes) || 0;
                 const cache = Number(data.cache_bytes) || 0;
                 const lim = Number(data.limit_bytes) || 0;
@@ -160,9 +167,13 @@ app.registerExtension({
 
                 ui.wrap.title = buildTooltip(data);
             } catch {
-                // ignore transient network errors while server restarts
+                // ignore transient network errors or aborts while server restarts
             } finally {
-                inflight = false;
+                if (timeoutId != null) clearTimeout(timeoutId);
+                if (myGen === pollGen) {
+                    if (activeController === ctrl) activeController = null;
+                    inflight = false;
+                }
             }
         };
 
@@ -173,6 +184,12 @@ app.registerExtension({
         };
 
         const stop = () => {
+            pollGen += 1;
+            if (activeController) {
+                activeController.abort();
+                activeController = null;
+            }
+            inflight = false;
             if (timer == null) return;
             clearInterval(timer);
             timer = null;

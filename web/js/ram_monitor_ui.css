@@ -35,6 +35,7 @@
     cursor: default;
     user-select: none;
     white-space: nowrap;
+    flex-shrink: 0;
     transition: background-color var(--mm-ram-dur) ease, border-color var(--mm-ram-dur) ease;
 }
 

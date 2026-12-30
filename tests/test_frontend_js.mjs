@@ -588,6 +588,78 @@ const statusExt = registered["minimax_h3_fast.status_ui"];
         settingListeners["minimax_h3_fast.show_true_ram.change"]({ detail: { value: false } });
         assert.equal(pill.hidden, true);
         assert.equal(cleared, 1);
+
+        // #10b: disabling aborts an in-flight ram_stats poll, prevents stale updates, and re-enabling resumes cleanly
+        let aborted = false;
+        let resolvePending = null;
+        globalThis.__MINIMAX_TEST_API__.fetchApi = (_url, opts) =>
+            new Promise((resolve) => {
+                opts?.signal?.addEventListener?.("abort", () => {
+                    aborted = true;
+                });
+                resolvePending = resolve;
+            });
+        settingListeners["minimax_h3_fast.show_true_ram.change"]({ detail: { value: true } });
+        assert.equal(pill.hidden, false);
+        assert.ok(resolvePending, "expected in-flight fetch on re-enable");
+        settingListeners["minimax_h3_fast.show_true_ram.change"]({ detail: { value: false } });
+        assert.equal(aborted, true, "expected stop() to abort in-flight request");
+        resolvePending({
+            ok: true,
+            status: 200,
+            async json() {
+                return { source: "cgroup_v2", real_bytes: 99 * GIB, cache_bytes: 1 * GIB, limit_bytes: 128 * GIB };
+            },
+        });
+        await new Promise((r) => setTimeout(r, 0));
+        assert.equal(pill.children[2].textContent, "18.4/128G", "stale response after disable must not update DOM");
+
+        // Next poll after re-enable works (inflight was reset in finally)
+        globalThis.__MINIMAX_TEST_API__.fetchApi = async () => ({
+            ok: true,
+            status: 200,
+            async json() {
+                return { source: "cgroup_v2", real_bytes: 32 * GIB, cache_bytes: 10 * GIB, limit_bytes: 128 * GIB };
+            },
+        });
+        settingListeners["minimax_h3_fast.show_true_ram.change"]({ detail: { value: true } });
+        await new Promise((r) => setTimeout(r, 0));
+        assert.equal(pill.children[2].textContent, "32.0/128G");
+
+        // #10c: rapid disable -> immediate re-enable before aborted response settles must not drop refresh or apply stale json
+        let resolveStaleRes = null;
+        let resolveStaleJson = null;
+        let callIdx = 0;
+        globalThis.__MINIMAX_TEST_API__.fetchApi = () => {
+            callIdx++;
+            if (callIdx === 1) {
+                return new Promise((resolve) => {
+                    resolveStaleRes = resolve;
+                });
+            }
+            return Promise.resolve({
+                ok: true,
+                status: 200,
+                async json() {
+                    return { source: "cgroup_v2", real_bytes: 40 * GIB, cache_bytes: 5 * GIB, limit_bytes: 128 * GIB };
+                },
+            });
+        };
+        settingListeners["minimax_h3_fast.show_true_ram.change"]({ detail: { value: false } });
+        settingListeners["minimax_h3_fast.show_true_ram.change"]({ detail: { value: true } });
+        resolveStaleRes({
+            ok: true,
+            status: 200,
+            json: () => new Promise((resolve) => { resolveStaleJson = resolve; }),
+        });
+        await new Promise((r) => setTimeout(r, 0));
+        settingListeners["minimax_h3_fast.show_true_ram.change"]({ detail: { value: false } });
+        settingListeners["minimax_h3_fast.show_true_ram.change"]({ detail: { value: true } });
+        assert.equal(callIdx, 2, "immediate re-enable must trigger a fresh poll rather than being dropped");
+        await new Promise((r) => setTimeout(r, 0));
+        resolveStaleJson({ source: "cgroup_v2", real_bytes: 99 * GIB, cache_bytes: 1 * GIB, limit_bytes: 128 * GIB });
+        await new Promise((r) => setTimeout(r, 0));
+        assert.equal(pill.children[2].textContent, "40.0/128G", "stale aborted response must not overwrite DOM after re-enable");
     } finally {
         globalThis.setInterval = origSetInterval;
         globalThis.clearInterval = origClearInterval;
