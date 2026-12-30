@@ -1,4 +1,4 @@
-# minimax_h3_fast (`v4.11.0`)
+# minimax_h3_fast (`v4.11.1`)
 
 Drop-in fast ComfyUI custom nodes for **MiniMax H3 Reference-to-Video / Inpainting**, **zero-prompt garment/accessory masking** (`ForegroundGateFast`, `Sapiens2SegFast`, `RFDetrAccessoryFast`, `SegFormerClothesFast`), **native SAM 3.1 detection**, and **low-RAM streaming video/mask I/O**. All optimizations are scoped to node execution with zero ComfyUI core edits.
 
