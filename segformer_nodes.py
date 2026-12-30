@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import gc
 import os
+import threading
 import time
 import numpy as np
 import torch
@@ -22,6 +24,7 @@ try:
         get_cache_root,
         load_packed_masks,
         make_cache_ui,
+        register_global_clear_hook,
         save_packed_masks,
         unwrap_multicombo,
         video_identity,
@@ -36,6 +39,7 @@ except ImportError:
         get_cache_root,
         load_packed_masks,
         make_cache_ui,
+        register_global_clear_hook,
         save_packed_masks,
         unwrap_multicombo,
         video_identity,
@@ -142,7 +146,23 @@ _FASHN_PROTECT_MAP: dict[str, tuple[int, ...]] = {
 _IMAGENET_MEAN = (0.485, 0.456, 0.406)
 _IMAGENET_STD = (0.229, 0.224, 0.225)
 
+_MODEL_CACHE_LOCK = threading.Lock()
 _MODEL_CACHE: tuple[str, object] | None = None
+
+
+def _clear_segformer_model_cache() -> None:
+    global _MODEL_CACHE
+    with _MODEL_CACHE_LOCK:
+        old = _MODEL_CACHE
+        _MODEL_CACHE = None
+    if old is not None:
+        del old
+        gc.collect()
+        trim_malloc()
+        comfy.model_management.soft_empty_cache()
+
+
+register_global_clear_hook(_clear_segformer_model_cache)
 
 
 def resolve_selected_class_ids(
@@ -221,8 +241,9 @@ def _model_local_dir(model_name: str) -> str:
 def _load_segformer_model(model_name: str):
     """Load and cache SegformerForSemanticSegmentation on CPU."""
     global _MODEL_CACHE
-    if _MODEL_CACHE is not None and _MODEL_CACHE[0] == model_name:
-        return _MODEL_CACHE[1]
+    with _MODEL_CACHE_LOCK:
+        if _MODEL_CACHE is not None and _MODEL_CACHE[0] == model_name:
+            return _MODEL_CACHE[1]
 
     from transformers import SegformerForSemanticSegmentation
 
@@ -240,7 +261,8 @@ def _load_segformer_model(model_name: str):
         model.save_pretrained(local_dir)
 
     model.eval()
-    _MODEL_CACHE = (model_name, model)
+    with _MODEL_CACHE_LOCK:
+        _MODEL_CACHE = (model_name, model)
     return model
 
 
@@ -703,7 +725,8 @@ class SegFormerClothesFast(io.ComfyNode):
                             ui=make_cache_ui("hit", (time.perf_counter() - t0) * 1000.0, file_size_safe(cpath)),
                         )
 
-        global _MODEL_CACHE
+        if not keep_model_cached:
+            _clear_segformer_model_cache()
         seg_model = _load_segformer_model(model)
         try:
             preds_u8 = run_segformer_preds(
@@ -719,9 +742,9 @@ class SegFormerClothesFast(io.ComfyNode):
             )
         finally:
             if not keep_model_cached:
-                _MODEL_CACHE = None
+                with _MODEL_CACHE_LOCK:
+                    _MODEL_CACHE = None
                 del seg_model
-                import gc
                 gc.collect()
                 trim_malloc()
                 comfy.model_management.soft_empty_cache()

@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import gc
 import os
+import threading
 import time
 from typing import Literal
 
@@ -26,6 +28,7 @@ try:
         get_cache_root,
         load_packed_masks,
         make_cache_ui,
+        register_global_clear_hook,
         save_packed_masks,
         unwrap_multicombo,
         video_identity,
@@ -40,6 +43,7 @@ except ImportError:
         get_cache_root,
         load_packed_masks,
         make_cache_ui,
+        register_global_clear_hook,
         save_packed_masks,
         unwrap_multicombo,
         video_identity,
@@ -106,7 +110,6 @@ _SKIN_PROTECT_GROUPS: dict[str, tuple[int, ...]] = {
 }
 
 # Exp 1a connected-component filter taxonomy (Apparel class 1 only).
-_CLOTHING_ANCHOR_IDS = np.array([13, 23], dtype=np.int32)
 _ANATOMY_ANCHOR_IDS = np.array([3, 4, 6, 7, 15, 16, 24, 25, 26, 27, 28], dtype=np.int32)
 _ANATOMY_ANCHOR_GROUPS: dict[str, tuple[int, ...]] = {
     "protect_head": (3, 24, 25, 26, 27, 28),
@@ -183,7 +186,23 @@ def filter_apparel_components(
         return np.zeros(cls_map.shape, dtype=bool)
     return keep_moved[labels]
 
+_MODEL_CACHE_LOCK = threading.Lock()
 _MODEL_CACHE: tuple[str, nn.Module] | None = None
+
+
+def _clear_sapiens2_model_cache() -> None:
+    global _MODEL_CACHE
+    with _MODEL_CACHE_LOCK:
+        old = _MODEL_CACHE
+        _MODEL_CACHE = None
+    if old is not None:
+        del old
+        gc.collect()
+        trim_malloc()
+        comfy.model_management.soft_empty_cache()
+
+
+register_global_clear_hook(_clear_sapiens2_model_cache)
 
 
 def resolve_sapiens2_class_ids(
@@ -434,8 +453,9 @@ def _model_path(model_name: str) -> str:
 
 def _load_sapiens2_model(model_name: str) -> nn.Module:
     global _MODEL_CACHE
-    if _MODEL_CACHE is not None and _MODEL_CACHE[0] == model_name:
-        return _MODEL_CACHE[1]
+    with _MODEL_CACHE_LOCK:
+        if _MODEL_CACHE is not None and _MODEL_CACHE[0] == model_name:
+            return _MODEL_CACHE[1]
 
     path = _model_path(model_name)
     if not os.path.isfile(path):
@@ -450,7 +470,8 @@ def _load_sapiens2_model(model_name: str) -> nn.Module:
     if missing or unexpected:
         raise RuntimeError(f"Sapiens2 state_dict mismatch: missing={missing}, unexpected={unexpected}")
     model.eval()
-    _MODEL_CACHE = (model_name, model)
+    with _MODEL_CACHE_LOCK:
+        _MODEL_CACHE = (model_name, model)
     return model
 
 
@@ -1018,7 +1039,8 @@ class Sapiens2SegFast(io.ComfyNode):
                             ui=make_cache_ui("hit", (time.perf_counter() - t0) * 1000.0, file_size_safe(cpath)),
                         )
 
-        global _MODEL_CACHE
+        if not keep_model_cached:
+            _clear_sapiens2_model_cache()
         seg_model = _load_sapiens2_model(model)
         try:
             preds_u8 = run_sapiens2_preds(
@@ -1035,9 +1057,9 @@ class Sapiens2SegFast(io.ComfyNode):
             )
         finally:
             if not keep_model_cached:
-                _MODEL_CACHE = None
+                with _MODEL_CACHE_LOCK:
+                    _MODEL_CACHE = None
                 del seg_model
-                import gc
                 gc.collect()
                 trim_malloc()
                 comfy.model_management.soft_empty_cache()

@@ -35,10 +35,8 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 
-import comfy.audio
 import comfy.model_management
 import comfy.model_prefetch
-import comfy.nested_tensor
 import comfy.ops
 import comfy.quant_ops
 import comfy.utils
@@ -342,6 +340,9 @@ def _vae_cache_put(key: tuple, vae, latent: torch.Tensor) -> None:
     _, ref = _vae_model_token(vae)
     cached = latent.detach().cpu().clone()
     with _VAE_LATENT_CACHE_LOCK:
+        dead_keys = [k for k, (r, _) in _VAE_LATENT_CACHE.items() if r is not None and r() is None]
+        for dk in dead_keys:
+            _VAE_LATENT_CACHE.pop(dk, None)
         _VAE_LATENT_CACHE[key] = (ref, cached)
         _VAE_LATENT_CACHE.move_to_end(key)
         while len(_VAE_LATENT_CACHE) > _VAE_LATENT_CACHE_MAX:
@@ -408,9 +409,11 @@ def _qwen_vit_cache_get(
             _QWEN_VIT_CACHE_BYTES = max(0, _QWEN_VIT_CACHE_BYTES - nbytes)
             return None
         _QWEN_VIT_CACHE.move_to_end(key)
+    dev_t = torch.device(device)
+    same_cpu = dev_t.type == "cpu" and merged_cpu.dtype == target_dtype
     return (
-        merged_cpu.to(device=device, dtype=target_dtype),
-        [d.to(device=device, dtype=target_dtype) for d in ds_cpu],
+        merged_cpu.clone() if same_cpu else merged_cpu.to(device=dev_t, dtype=target_dtype),
+        [d.clone() if (dev_t.type == "cpu" and d.dtype == target_dtype) else d.to(device=dev_t, dtype=target_dtype) for d in ds_cpu],
         grid_cpu.clone(),
     )
 
@@ -434,6 +437,11 @@ def _qwen_vit_cache_put(
         return
     _, ref = _visual_model_token(visual)
     with _QWEN_VIT_CACHE_LOCK:
+        dead_keys = [k for k, v in _QWEN_VIT_CACHE.items() if v[0] is not None and v[0]() is None]
+        for dk in dead_keys:
+            dead_entry = _QWEN_VIT_CACHE.pop(dk, None)
+            if dead_entry is not None:
+                _QWEN_VIT_CACHE_BYTES = max(0, _QWEN_VIT_CACHE_BYTES - dead_entry[4])
         old = _QWEN_VIT_CACHE.pop(key, None)
         if old is not None:
             _QWEN_VIT_CACHE_BYTES = max(0, _QWEN_VIT_CACHE_BYTES - old[4])
@@ -453,12 +461,6 @@ def _progress_tick(stats, value):
     pbar = stats.get("pbar") if isinstance(stats, dict) else None
     if pbar is not None:
         pbar.update_absolute(max(0, min(100, int(round(value)))), total=100)
-
-
-def _check_interrupted():
-    fn = getattr(comfy.model_management, "throw_exception_if_processing_interrupted", None)
-    if fn is not None:
-        fn()
 
 
 def _resize_fast(image, width, height, mode="gpu_bicubic", chunk_size=64):
@@ -610,7 +612,7 @@ def _make_fast_process_tokens(target_dtype, use_prefetch, stats, *, patcher=None
         embeds_info = []
 
         for x in tokens:
-            _check_interrupted()
+            check_interrupted()
             attention_mask = []
             tokens_temp = []
             other_embeds = []
@@ -687,7 +689,7 @@ def _make_fast_process_tokens(target_dtype, use_prefetch, stats, *, patcher=None
 
                 for (_, gh, gw), group in shape_groups.items():
                     for g_start in range(0, len(group), _MAX_VIT_BLOCKS):
-                        _check_interrupted()
+                        check_interrupted()
                         sub = group[g_start : g_start + _MAX_VIT_BLOCKS]
                         n_blocks = len(sub)
                         cat_flatten = torch.cat([g[1] for g in sub], dim=0).to(device=device, dtype=target_dtype)
@@ -1108,7 +1110,8 @@ def _fast_clip_context(clip, tokens, qwen_precision, stats):
 
 def _make_fast_adaptive_encode(vae_tiling, max_batch, stats):
     """Fast MiniMaxH3VideoVAE._adaptive_encode:
-    - 'off': untiled full-clip encode (1.0x pixels vs 1.78x at 256px tiles), OOM falls back to tiled_512 -> tiled_256
+    - 'off': untiled full-clip encode (1.0x pixels vs 1.78x at 256px tiles), OOM falls back to tiled_768 -> tiled_512 -> tiled_256
+    - 'tiled_768': 768x768 tiles (batched), OOM falls back to tiled_512 -> tiled_256
     - 'tiled_512': 512x512 tiles (batched), OOM falls back to tiled_256
     - 'tiled_256': exact stock 256x256 tile geometry, batched along dim=0
     """
@@ -1140,7 +1143,7 @@ def _make_fast_adaptive_encode(vae_tiling, max_batch, stats):
         encoded = [None] * len(coords)
         pos = 0
         while pos < len(coords):
-            _check_interrupted()
+            check_interrupted()
             cur_batch = min(batch, len(coords) - pos)
             group = coords[pos:pos + cur_batch]
             tiles = [x[..., ip:ip + il, jp:jp + jl] for _, _, ip, il, jp, jl in group]
@@ -1520,7 +1523,7 @@ def _encode_video_streamed_chunked(
             scale_flags="bicubic",
         ) as reader:
             for i in range(n_chunks):
-                _check_interrupted()
+                check_interrupted()
                 if outer_range is not None and isinstance(stats, dict):
                     j0, j1 = outer_range
                     stats["vae_range"] = (j0 + (j1 - j0) * i / n_chunks, j0 + (j1 - j0) * (i + 1) / n_chunks)
@@ -1598,7 +1601,7 @@ def _encode_video_resized_chunked(
         mr = _open_mask_reader(fill_mask_path)
         try:
             for i in range(n_chunks):
-                _check_interrupted()
+                check_interrupted()
                 if outer_range is not None:
                     j0, j1 = outer_range
                     stats["vae_range"] = (j0 + (j1 - j0) * i / n_chunks, j0 + (j1 - j0) * (i + 1) / n_chunks)
@@ -2040,7 +2043,7 @@ class MiniMaxH3ReferenceToVideoFast(io.ComfyNode):
         stats["vit_pct"] = int(clip_pct * 0.25)
 
         # 4. Run Qwen3-VL first (keeps Video VAE hot in VRAM afterward for downstream inpaint)
-        _check_interrupted()
+        check_interrupted()
         tokens = clip.tokenize(prompt, minimax_ref_items=ref_items)
         with _fast_clip_context(clip, tokens, qwen_precision, stats):
             cond = clip.encode_from_tokens_scheduled(tokens)
@@ -2166,7 +2169,7 @@ class MiniMaxH3ReferenceToVideoFast(io.ComfyNode):
                                 has_vae_miss = True
                                 missing_items.append(("video", data, height // 16, width // 16))
 
-        _check_interrupted()
+        check_interrupted()
         reserve_bytes = (
             _estimate_vae_reserve_bytes(missing_items, vae_tiling, vae_tile_batch, getattr(vae, "vae_dtype", None))
             if has_vae_miss
@@ -2180,7 +2183,7 @@ class MiniMaxH3ReferenceToVideoFast(io.ComfyNode):
         with vae_ctx:
             t_vae_enc0 = time.perf_counter()
             for idx, item in enumerate(pending_vae):
-                _check_interrupted()
+                check_interrupted()
                 kind = item[0]
                 if kind == "image":
                     _, data, lh, lw, _ = item

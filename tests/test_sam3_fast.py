@@ -453,7 +453,24 @@ def test_sam3_fast_cache_hits_on_megapixels_change_and_invalidates(monkeypatch):
     assert called_frames == [0, 2, 4, 5]
     assert len(gpu_loads) == 3
 
-    plugin._SAM3_MASK_CACHE = None
+    # keep_mask_cached=False clears _SAM3_MASK_CACHE even on ram_hit
+    assert plugin._SAM3_MASK_CACHE is not None
+    called_frames.clear()
+    plugin.SAM3_DetectFast.execute(
+        model=model,
+        image=img_shifted,
+        conditioning=["p2"],
+        threshold=0.5,
+        refine_iterations=0,
+        batch_size=2,
+        frame_stride=2,
+        detect_size="672",
+        active_frames=6,
+        keep_mask_cached=False,
+        disk_cache=False,
+    )
+    assert called_frames == []
+    assert plugin._SAM3_MASK_CACHE is None
 
 
 def test_sam3_fast_disk_cache(tmp_path, monkeypatch):
@@ -636,6 +653,7 @@ def test_sam3_fast_custom_freqs_uses_exec_device(tmp_path, monkeypatch):
         pass
 
     model.model.diffusion_model.detector.backbone["language_backbone"]["resizer"] = lambda emb: (_ for _ in ()).throw(_Stop())
+    plugin._SAM3_MASK_CACHE = (("stale",), torch.zeros((1, 2, 2), dtype=torch.bool))
 
     with pytest.raises(_Stop):
         plugin.SAM3_DetectFast.execute(
@@ -643,8 +661,10 @@ def test_sam3_fast_custom_freqs_uses_exec_device(tmp_path, monkeypatch):
             image=torch.zeros((1, 16, 16, 3)),
             conditioning=["dummy"],
             detect_size="672",
+            keep_mask_cached=False,
             disk_cache=False,
         )
 
     assert seen_to_devices == [sentinel_device]
     assert trunk.freqs_cis is orig_freqs
+    assert plugin._SAM3_MASK_CACHE is None

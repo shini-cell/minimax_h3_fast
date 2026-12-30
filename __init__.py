@@ -3,6 +3,7 @@
 from typing_extensions import override
 
 import hashlib
+import threading
 import time
 import torch
 import torch.nn.functional as F
@@ -48,12 +49,14 @@ def _hash_cond_list(cond_list) -> bytes:
     return h.digest()
 
 
+_SAM3_MASK_CACHE_LOCK = threading.Lock()
 _SAM3_MASK_CACHE: tuple[tuple, torch.Tensor] | None = None
 
 
 def _clear_sam3_ram_cache() -> None:
     global _SAM3_MASK_CACHE
-    _SAM3_MASK_CACHE = None
+    with _SAM3_MASK_CACHE_LOCK:
+        _SAM3_MASK_CACHE = None
 
 
 register_clear_hook("SAM3_DetectFast", _clear_sam3_ram_cache)
@@ -211,10 +214,14 @@ class SAM3_DetectFast(io.ComfyNode):
         eff_b = B if not active_frames or active_frames <= 0 else min(active_frames, B)
         out = torch.zeros((B, H, W), dtype=torch.float32, device=idev)
         if eff_b == 0:
+            if not keep_mask_cached:
+                _clear_sam3_ram_cache()
             return io.NodeOutput(out, ui=make_cache_ui("off", (time.perf_counter() - t0) * 1000.0))
 
         cond_list_cpu = _extract_text_prompts(conditioning, torch.device("cpu"), torch.float32) if conditioning else []
         if not cond_list_cpu:
+            if not keep_mask_cached:
+                _clear_sam3_ram_cache()
             return io.NodeOutput(out, ui=make_cache_ui("off", (time.perf_counter() - t0) * 1000.0))
 
         sam3_model = model.model.diffusion_model
@@ -233,8 +240,15 @@ class SAM3_DetectFast(io.ComfyNode):
                 getattr(model, "patches_uuid", None),
                 cond_hash,
             )
-            cached = _SAM3_MASK_CACHE
-            if cached is not None and cached[0] == cache_key:
+            cached = None
+            with _SAM3_MASK_CACHE_LOCK:
+                if _SAM3_MASK_CACHE is not None and _SAM3_MASK_CACHE[0] == cache_key:
+                    cached = _SAM3_MASK_CACHE
+                    if not keep_mask_cached:
+                        _SAM3_MASK_CACHE = None
+                elif not keep_mask_cached:
+                    _SAM3_MASK_CACHE = None
+            if cached is not None:
                 cached_masks = cached[1]
                 ch, cw = int(cached_masks.shape[1]), int(cached_masks.shape[2])
                 if (ch, cw) == (H, W):
@@ -248,6 +262,8 @@ class SAM3_DetectFast(io.ComfyNode):
                 if 0 < eff_b < B:
                     out[eff_b:] = out[eff_b - 1]
                 return io.NodeOutput(out, ui=make_cache_ui("ram_hit", (time.perf_counter() - t0) * 1000.0))
+        elif not keep_mask_cached:
+            _clear_sam3_ram_cache()
 
         cpath: str | None = None
         if disk_cache:
@@ -279,6 +295,8 @@ class SAM3_DetectFast(io.ComfyNode):
                 if loaded is not None:
                     got, _ = loaded
                     if "masks" in got:
+                        if not keep_mask_cached:
+                            _clear_sam3_ram_cache()
                         return io.NodeOutput(
                             (got["masks"] > 0.5).to(dtype=torch.float32, device=idev),
                             ui=make_cache_ui("hit", (time.perf_counter() - t0) * 1000.0, file_size_safe(cpath)),
@@ -442,6 +460,8 @@ class SAM3_DetectFast(io.ComfyNode):
         finally:
             if custom_freqs is not None:
                 trunk.freqs_cis = orig_freqs
+            if not keep_mask_cached:
+                _clear_sam3_ram_cache()
 
         if frame_stride > 1 and len(sample_indices) > 1:
             for idx_pos in range(len(sample_indices) - 1):
@@ -467,9 +487,10 @@ class SAM3_DetectFast(io.ComfyNode):
             save_packed_masks(cpath, {"masks": cached_buf}, meta={"saved_n": eff_b}, prune_base_dir=get_cache_root())
 
         if cache_key is not None and keep_mask_cached and cached_buf is not None:
-            _SAM3_MASK_CACHE = (cache_key, cached_buf)
+            with _SAM3_MASK_CACHE_LOCK:
+                _SAM3_MASK_CACHE = (cache_key, cached_buf)
         elif not keep_mask_cached:
-            _SAM3_MASK_CACHE = None
+            _clear_sam3_ram_cache()
 
         if 0 < eff_b < B:
             out[eff_b:] = out[eff_b - 1]

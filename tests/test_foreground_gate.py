@@ -946,3 +946,34 @@ def test_detect_shot_cuts_catches_matching_studio_bg_cuts():
     frames[35:, 8:56, 36:58] = (60, 140, 70)
     spans = foreground_gate_nodes._detect_shot_cuts(frames)
     assert spans == [(0, 18), (18, 35), (35, 48)], f"Expected 3 shots, got {spans}"
+
+
+def test_fg_gate_releases_yolo_on_error_and_clears_on_global_clear(tmp_path, monkeypatch):
+    import pytest
+    import _mask_cache
+
+    dropped: list[object] = []
+    fake_ym = object()
+    monkeypatch.setattr(foreground_gate_nodes, "_load_yolo", lambda path, use_cache: fake_ym)
+    monkeypatch.setattr(foreground_gate_nodes, "_drop_yolo", lambda ym: dropped.append(ym))
+    monkeypatch.setattr(
+        foreground_gate_nodes,
+        "_scan_next_seed",
+        lambda *a, **kw: (_ for _ in ()).throw(RuntimeError("yolo scan interrupted")),
+    )
+
+    model = _make_fake_sam3({"sam3": 0})
+    with pytest.raises(RuntimeError, match="yolo scan interrupted"):
+        ForegroundGateFast.execute(
+            model=model,
+            image=torch.zeros((4, 16, 16, 3), dtype=torch.float32),
+            keep_model_cached=False,
+            disk_cache=False,
+        )
+    assert dropped == [fake_ym]
+
+    dropped.clear()
+    foreground_gate_nodes._YOLO_CACHE = ("yolo.pt", fake_ym)
+    _mask_cache.clear_cache(None, base_dir=str(tmp_path))
+    assert foreground_gate_nodes._YOLO_CACHE is None
+    assert dropped == [fake_ym]

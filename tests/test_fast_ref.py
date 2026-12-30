@@ -1803,3 +1803,49 @@ def test_fast_ref_inpaint_fill_grey_erode_invalidates_cache(tmp_path: Path):
         assert not torch.equal(z_mem_e0, z_mem_e8)
     finally:
         minimax_fast_ref._clear_vae_latent_cache()
+
+
+def test_qwen_vit_cache_cpu_non_aliasing_and_dead_weakref_eviction():
+    import gc
+
+    minimax_fast_ref._clear_qwen_vit_cache()
+    try:
+        class _Vis:
+            pass
+
+        vis1 = _Vis()
+        grid = torch.tensor([[1, 2, 2]], dtype=torch.long)
+        d = torch.zeros((1, 2, 2, 3), dtype=torch.float32)
+        k1 = minimax_fast_ref._qwen_vit_cache_key(vis1, None, "bf16", torch.float32, "video_block", d, grid)
+        minimax_fast_ref._qwen_vit_cache_put(
+            k1, vis1, torch.ones((1, 8), dtype=torch.float32), [torch.full((1, 8), 2.0)], grid, torch.float32
+        )
+
+        # CPU hit with matching dtype must NOT alias cached tensors
+        hit = minimax_fast_ref._qwen_vit_cache_get(k1, vis1, torch.device("cpu"), torch.float32)
+        assert hit is not None
+        m_hit, ds_hit, g_hit = hit
+        m_hit.fill_(99.0)
+        ds_hit[0].fill_(88.0)
+        g_hit.fill_(77)
+
+        hit2 = minimax_fast_ref._qwen_vit_cache_get(k1, vis1, torch.device("cpu"), torch.float32)
+        assert hit2 is not None
+        assert float(hit2[0].mean()) == 1.0
+        assert float(hit2[1][0].mean()) == 2.0
+        assert torch.equal(hit2[2], grid)
+
+        # Unloading vis1 (GC) causes next put to sweep dead weakref entry and reclaim bytes
+        del vis1, hit, hit2, m_hit, ds_hit, g_hit
+        gc.collect()
+        vis2 = _Vis()
+        k2 = minimax_fast_ref._qwen_vit_cache_key(vis2, None, "bf16", torch.float32, "video_block", d, grid)
+        minimax_fast_ref._qwen_vit_cache_put(k2, vis2, torch.ones((1, 4), dtype=torch.float32), [], grid, torch.float32)
+        assert len(minimax_fast_ref._QWEN_VIT_CACHE) == 1
+        assert k1 not in minimax_fast_ref._QWEN_VIT_CACHE
+        assert minimax_fast_ref._QWEN_VIT_CACHE_BYTES == (
+            minimax_fast_ref._tensor_nbytes(torch.ones((1, 4), dtype=torch.float32))
+            + minimax_fast_ref._tensor_nbytes(grid)
+        )
+    finally:
+        minimax_fast_ref._clear_qwen_vit_cache()

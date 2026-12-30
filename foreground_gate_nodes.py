@@ -40,6 +40,7 @@ try:
         load_packed_masks,
         make_cache_ui,
         model_patches_key,
+        register_global_clear_hook,
         save_packed_masks,
         video_identity,
     )
@@ -54,12 +55,25 @@ except ImportError:
         load_packed_masks,
         make_cache_ui,
         model_patches_key,
+        register_global_clear_hook,
         save_packed_masks,
         video_identity,
     )
 
 _YOLO_CACHE_LOCK = threading.Lock()
 _YOLO_CACHE: tuple[str, Any] | None = None
+
+
+def _clear_yolo_cache() -> None:
+    global _YOLO_CACHE
+    with _YOLO_CACHE_LOCK:
+        old = _YOLO_CACHE
+        _YOLO_CACHE = None
+    if old is not None:
+        _drop_yolo(old[1])
+
+
+register_global_clear_hook(_clear_yolo_cache)
 _FILL_HOLES_LOCK = threading.Lock()
 _PACK_MASKS_LOCK = threading.Lock()
 
@@ -1078,111 +1092,113 @@ class ForegroundGateFast(io.ComfyNode):
                     unioned[:rev_len] |= rev_u
             return unioned
 
-        with _maybe_skip_fill_holes(bool(skip_fill_holes)):
-            for shot_idx, (shot_s, shot_e) in enumerate(shots):
-                ym_cur = _ensure_yolo()
-                if reseed_on_empty:
-                    seed_hit = _scan_next_seed(
-                        ym_cur,
-                        frames_u8,
-                        sample_u8_indices[shot_s:shot_e],
-                        imgsz=int(yolo_imgsz),
-                        conf=float(yolo_conf),
-                        target_mode=mode,
-                        min_area_frac=_RESEED_MIN_AREA_FRAC,
-                    )
-                    if seed_hit is None:
-                        _release_yolo()
-                        continue
-                    rel_seed, init_masks = seed_hit
-                    cur_s = shot_s + rel_seed
-                    if shot_idx == 0 and cur_s > 0:
-                        intro_skip_t = int(fwd_indices[cur_s])
-                else:
-                    init_masks = _yolo_person_masks(
-                        ym_cur,
-                        frames_u8[int(sample_u8_indices[shot_s])],
-                        imgsz=int(yolo_imgsz),
-                        conf=float(yolo_conf),
-                        target_mode=mode,
-                    )
-                    if init_masks.shape[0] == 0:
-                        _release_yolo()
-                        continue
-                    cur_s = shot_s
-                _release_yolo()
-
-                while cur_s < shot_e:
-                    comfy.model_management.load_model_gpu(model)
-                    k_init = int(init_masks.shape[0])
-                    init_t = torch.from_numpy(init_masks.astype(np.float32)).unsqueeze(1).to(device=device, dtype=dtype)
-                    use_full_view = (frames_are_strided or stride == 1) and cur_s == 0 and shot_e == n_fwd
-                    view_fwd = _Uint8CHWView(frames_u8, indices=None if use_full_view else sample_u8_indices[cur_s:shot_e])
-
-                    aborted = False
-                    drop_abs = shot_e
-                    valid_len = 0
-                    packed_sub: torch.Tensor | None = None
-                    try:
-                        pbar.total = max(pbar.total, pbar.current + (shot_e - cur_s))
-                        with _watch_empty_track(use_abort_hook, _RESEED_MIN_EMPTY_FRAMES, _RESEED_MIN_AREA_FRAC, device=device):
-                            tr_fwd = sam3_model.forward_video(
-                                images=view_fwd,
-                                initial_masks=init_t,
-                                pbar=pbar,
-                                text_prompts=None,
-                                new_det_thresh=0.5,
-                                max_objects=k_init,
-                                detect_interval=0,
-                                target_device=device,
-                                target_dtype=dtype,
-                            )
-                        packed_sub = tr_fwd.get("packed_masks")
-                        if reseed_on_empty and packed_sub is not None and packed_sub.numel() > 0:
-                            drop_rel = _find_empty_run(packed_sub, _RESEED_MIN_EMPTY_FRAMES, _RESEED_MIN_AREA_FRAC)
-                            if drop_rel is not None:
-                                aborted = True
-                                drop_abs = cur_s + drop_rel
-                                valid_len = drop_rel
-                            else:
-                                valid_len = int(packed_sub.shape[0])
-                        elif packed_sub is not None:
-                            valid_len = int(packed_sub.shape[0])
-                    except _EmptyTrackAbort as exc:
-                        aborted = True
-                        packed_sub = exc.packed_prefix
-                        valid_len = exc.drop_rel_idx
-                        drop_abs = cur_s + exc.drop_rel_idx
-
-                    if packed_sub is not None and packed_sub.numel() > 0:
-                        packed_fixed = _run_backward_fix(cur_s, packed_sub, valid_len)
-                        _write_packed_slice(cur_s, packed_fixed)
-
-                    if not aborted or reseeds_used >= _MAX_RESEEDS:
-                        break
-                    scan_start = max(drop_abs, cur_s + 1)
-                    if scan_start >= shot_e:
-                        break
+        try:
+            with _maybe_skip_fill_holes(bool(skip_fill_holes)):
+                for shot_idx, (shot_s, shot_e) in enumerate(shots):
                     ym_cur = _ensure_yolo()
-                    next_hit = _scan_next_seed(
-                        ym_cur,
-                        frames_u8,
-                        sample_u8_indices[scan_start:shot_e],
-                        imgsz=int(yolo_imgsz),
-                        conf=float(yolo_conf),
-                        target_mode=mode,
-                        min_area_frac=_RESEED_MIN_AREA_FRAC,
-                    )
+                    if reseed_on_empty:
+                        seed_hit = _scan_next_seed(
+                            ym_cur,
+                            frames_u8,
+                            sample_u8_indices[shot_s:shot_e],
+                            imgsz=int(yolo_imgsz),
+                            conf=float(yolo_conf),
+                            target_mode=mode,
+                            min_area_frac=_RESEED_MIN_AREA_FRAC,
+                        )
+                        if seed_hit is None:
+                            _release_yolo()
+                            continue
+                        rel_seed, init_masks = seed_hit
+                        cur_s = shot_s + rel_seed
+                        if shot_idx == 0 and cur_s > 0:
+                            intro_skip_t = int(fwd_indices[cur_s])
+                    else:
+                        init_masks = _yolo_person_masks(
+                            ym_cur,
+                            frames_u8[int(sample_u8_indices[shot_s])],
+                            imgsz=int(yolo_imgsz),
+                            conf=float(yolo_conf),
+                            target_mode=mode,
+                        )
+                        if init_masks.shape[0] == 0:
+                            _release_yolo()
+                            continue
+                        cur_s = shot_s
                     _release_yolo()
-                    if next_hit is None:
-                        break
-                    rel_next, next_masks = next_hit
-                    cur_s = scan_start + rel_next
-                    init_masks = next_masks
-                    reseeds_used += 1
-                    reseed_frames.append(int(fwd_indices[cur_s]))
 
-        _release_yolo()
+                    while cur_s < shot_e:
+                        comfy.model_management.load_model_gpu(model)
+                        k_init = int(init_masks.shape[0])
+                        init_t = torch.from_numpy(init_masks.astype(np.float32)).unsqueeze(1).to(device=device, dtype=dtype)
+                        use_full_view = (frames_are_strided or stride == 1) and cur_s == 0 and shot_e == n_fwd
+                        view_fwd = _Uint8CHWView(frames_u8, indices=None if use_full_view else sample_u8_indices[cur_s:shot_e])
+
+                        aborted = False
+                        drop_abs = shot_e
+                        valid_len = 0
+                        packed_sub: torch.Tensor | None = None
+                        try:
+                            pbar.total = max(pbar.total, pbar.current + (shot_e - cur_s))
+                            with _watch_empty_track(use_abort_hook, _RESEED_MIN_EMPTY_FRAMES, _RESEED_MIN_AREA_FRAC, device=device):
+                                tr_fwd = sam3_model.forward_video(
+                                    images=view_fwd,
+                                    initial_masks=init_t,
+                                    pbar=pbar,
+                                    text_prompts=None,
+                                    new_det_thresh=0.5,
+                                    max_objects=k_init,
+                                    detect_interval=0,
+                                    target_device=device,
+                                    target_dtype=dtype,
+                                )
+                            packed_sub = tr_fwd.get("packed_masks")
+                            if reseed_on_empty and packed_sub is not None and packed_sub.numel() > 0:
+                                drop_rel = _find_empty_run(packed_sub, _RESEED_MIN_EMPTY_FRAMES, _RESEED_MIN_AREA_FRAC)
+                                if drop_rel is not None:
+                                    aborted = True
+                                    drop_abs = cur_s + drop_rel
+                                    valid_len = drop_rel
+                                else:
+                                    valid_len = int(packed_sub.shape[0])
+                            elif packed_sub is not None:
+                                valid_len = int(packed_sub.shape[0])
+                        except _EmptyTrackAbort as exc:
+                            aborted = True
+                            packed_sub = exc.packed_prefix
+                            valid_len = exc.drop_rel_idx
+                            drop_abs = cur_s + exc.drop_rel_idx
+
+                        if packed_sub is not None and packed_sub.numel() > 0:
+                            packed_fixed = _run_backward_fix(cur_s, packed_sub, valid_len)
+                            _write_packed_slice(cur_s, packed_fixed)
+
+                        if not aborted or reseeds_used >= _MAX_RESEEDS:
+                            break
+                        scan_start = max(drop_abs, cur_s + 1)
+                        if scan_start >= shot_e:
+                            break
+                        ym_cur = _ensure_yolo()
+                        next_hit = _scan_next_seed(
+                            ym_cur,
+                            frames_u8,
+                            sample_u8_indices[scan_start:shot_e],
+                            imgsz=int(yolo_imgsz),
+                            conf=float(yolo_conf),
+                            target_mode=mode,
+                            min_area_frac=_RESEED_MIN_AREA_FRAC,
+                        )
+                        _release_yolo()
+                        if next_hit is None:
+                            break
+                        rel_next, next_masks = next_hit
+                        cur_s = scan_start + rel_next
+                        init_masks = next_masks
+                        reseeds_used += 1
+                        reseed_frames.append(int(fwd_indices[cur_s]))
+        finally:
+            _release_yolo()
+        del frames_u8
         packed = packed_all
         if reseed_frames or len(shots) > 1 or intro_skip_t is not None:
             parts: list[str] = []

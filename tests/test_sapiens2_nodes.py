@@ -571,3 +571,27 @@ def test_sapiens2_disk_streaming_miss_and_zero_decode_hit(tmp_path: Path, monkey
 
     with pytest.raises(ValueError, match="source_video_path"):
         Sapiens2SegFast.execute(image=None, disk_cache=False)
+
+
+def test_sapiens2_keep_model_cached_false_evicts_prior_cache_and_global_clear(tmp_path, monkeypatch):
+    import pytest
+    import _mask_cache
+    import sapiens2_nodes
+
+    sapiens2_nodes._clear_sapiens2_model_cache()
+    try:
+        sapiens2_nodes._MODEL_CACHE = ("old_model", torch.nn.Linear(2, 2))
+        monkeypatch.setattr(sapiens2_nodes, "_load_sapiens2_model", lambda name: (_ for _ in ()).throw(FileNotFoundError("missing")))
+        with pytest.raises(FileNotFoundError):
+            Sapiens2SegFast.execute(
+                image=torch.zeros((1, 16, 16, 3)),
+                keep_model_cached=False,
+                disk_cache=False,
+            )
+        assert sapiens2_nodes._MODEL_CACHE is None
+
+        sapiens2_nodes._MODEL_CACHE = ("cached_model", torch.nn.Linear(2, 2))
+        _mask_cache.clear_cache(None, base_dir=str(tmp_path))
+        assert sapiens2_nodes._MODEL_CACHE is None
+    finally:
+        sapiens2_nodes._clear_sapiens2_model_cache()

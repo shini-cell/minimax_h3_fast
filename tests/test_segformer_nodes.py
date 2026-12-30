@@ -462,3 +462,27 @@ def test_segformer_disk_streaming_miss_and_zero_decode_hit(tmp_path: Path, monke
     assert hit.ui["minimax_cache"][0]["status"] == "hit"
     assert torch.equal(hit.args[0], miss.args[0])
     assert torch.equal(hit.args[1], miss.args[1])
+
+
+def test_segformer_keep_model_cached_false_evicts_prior_cache_and_global_clear(tmp_path, monkeypatch):
+    import pytest
+    import _mask_cache
+    import segformer_nodes
+
+    segformer_nodes._clear_segformer_model_cache()
+    try:
+        segformer_nodes._MODEL_CACHE = ("old_model", torch.nn.Linear(2, 2))
+        monkeypatch.setattr(segformer_nodes, "_load_segformer_model", lambda name: (_ for _ in ()).throw(FileNotFoundError("missing")))
+        with pytest.raises(FileNotFoundError):
+            SegFormerClothesFast.execute(
+                image=torch.zeros((1, 16, 16, 3)),
+                keep_model_cached=False,
+                disk_cache=False,
+            )
+        assert segformer_nodes._MODEL_CACHE is None
+
+        segformer_nodes._MODEL_CACHE = ("cached_model", torch.nn.Linear(2, 2))
+        _mask_cache.clear_cache(None, base_dir=str(tmp_path))
+        assert segformer_nodes._MODEL_CACHE is None
+    finally:
+        segformer_nodes._clear_segformer_model_cache()
