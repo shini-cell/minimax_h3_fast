@@ -977,3 +977,73 @@ def test_fg_gate_releases_yolo_on_error_and_clears_on_global_clear(tmp_path, mon
     _mask_cache.clear_cache(None, base_dir=str(tmp_path))
     assert foreground_gate_nodes._YOLO_CACHE is None
     assert dropped == [fake_ym]
+
+
+def test_split_packed_target_and_other_excludes_target():
+    """Tier 1: other_people_mask is bitwise-OR of slots 1..K-1 minus slot 0."""
+    # [L=2, K=3, Hp=2, Wp=1] uint8 packed masks
+    packed = torch.tensor(
+        [
+            [[[0b1100_0000], [0b0000_0000]], [[0b0110_0000], [0b0000_0000]], [[0b0000_0011], [0b0000_0000]]],
+            [[[0b0000_1111], [0b0000_0000]], [[0b1111_0000], [0b0000_0000]], [[0b0000_0001], [0b0000_0000]]],
+        ],
+        dtype=torch.uint8,
+    )
+    fg, oth = foreground_gate_nodes._split_packed_target_and_other(packed, single_target=True)
+    assert fg.shape == (2, 1, 2, 1)
+    assert oth is not None and oth.shape == (2, 1, 2, 1)
+    # Frame 0: slot0=0b1100_0000, OR(1,2)=0b0110_0011 -> oth = 0b0010_0011 (overlap bit cleared)
+    assert int(fg[0, 0, 0, 0]) == 0b1100_0000
+    assert int(oth[0, 0, 0, 0]) == 0b0010_0011
+    # Frame 1: slot0=0b0000_1111, OR(1,2)=0b1111_0001 -> oth = 0b1111_0000
+    assert int(oth[1, 0, 0, 0]) == 0b1111_0000
+    # all_foreground returns unioned fg and None other
+    fg_all, oth_all = foreground_gate_nodes._split_packed_target_and_other(packed, single_target=False)
+    assert oth_all is None
+    assert int(fg_all[0, 0, 0, 0]) == 0b1110_0011
+
+
+def test_reid_positive_vs_negative_prototypes_and_hysteresis():
+    """Tier 3/4: multi-view pos_bank vs neg_bank separation and track-broken hysteresis."""
+    ref = (np.array([1.0, 0.0], dtype=np.float32), np.array([1.0, 0.0], dtype=np.float32))
+    pos_bank = {"dino": [np.array([1.0, 0.0], dtype=np.float32), np.array([0.8, 0.6], dtype=np.float32)],
+                "color": [np.array([1.0, 0.0], dtype=np.float32), np.array([0.8, 0.6], dtype=np.float32)]}
+    neg_bank = {"dino": [np.array([0.0, 1.0], dtype=np.float32)], "color": [np.array([0.0, 1.0], dtype=np.float32)]}
+    c_emb = (
+        np.array([[0.8, 0.6], [0.1, 0.995]], dtype=np.float32),
+        np.array([[0.8, 0.6], [0.1, 0.995]], dtype=np.float32),
+    )
+    pos, mar = foreground_gate_nodes._reid_margin_scores(ref, neg_bank, c_emb, pos_bank=pos_bank)
+    assert float(pos[0]) > 0.99 and float(mar[0]) > 0.35
+    assert foreground_gate_nodes._reid_passes(float(pos[0]), float(mar[0]), has_neg=True)
+    assert not foreground_gate_nodes._reid_track_broken(float(pos[0]), float(mar[0]), has_neg=True)
+    # Distractor candidate fails both re-acquire and live-track check
+    assert not foreground_gate_nodes._reid_passes(float(pos[1]), float(mar[1]), has_neg=True)
+    assert foreground_gate_nodes._reid_track_broken(float(pos[1]), float(mar[1]), has_neg=True)
+
+
+def test_find_clean_initial_seed_picks_zero_iou_frame(monkeypatch):
+    """Tier 4: _find_clean_initial_seed picks earliest frame where target has zero IoU with distractors."""
+    frames = np.zeros((25, 16, 16, 3), dtype=np.uint8)
+    seg_idx = np.arange(25, dtype=np.int64)
+    # Frame 0: overlapping bboxes; Frame 8: zero-IoU separated bboxes
+    m_overlap = np.zeros((2, 16, 16), dtype=bool)
+    m_overlap[0, 2:10, 2:10] = True
+    m_overlap[1, 6:14, 6:14] = True
+    m_clean = np.zeros((2, 16, 16), dtype=bool)
+    m_clean[0, 0:6, 0:6] = True
+    m_clean[1, 10:16, 10:16] = True
+
+    calls = []
+
+    def fake_yolo(ym, fr, **kw):
+        idx = len(calls)
+        calls.append(idx)
+        return m_overlap if idx == 0 else m_clean
+
+    monkeypatch.setattr(foreground_gate_nodes, "_call_yolo_person_masks", fake_yolo)
+    hit = foreground_gate_nodes._find_clean_initial_seed(
+        object(), frames, seg_idx, imgsz=640, conf=0.25, target_mode="center_largest", include_distractors=True
+    )
+    assert hit is not None
+    assert hit[0] == 8  # second offset in _CLEAN_SEED_OFFSETS = (0, 8, 16, 24)
