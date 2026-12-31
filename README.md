@@ -1,4 +1,4 @@
-# shini_nodes (`v4.13.1`)
+# shini_nodes (`v4.13.2`)
 
 Fast, low-RAM ComfyUI custom nodes for **zero-prompt garment/accessory masking**, **streaming video I/O**, and **MiniMax H3 generation & inpainting**. Zero ComfyUI core edits required.
 
@@ -57,7 +57,7 @@ Batched GPU `RF-DETR-Seg-Small` accessory protection (`shini/mask`) covering 17 
 - Includes a 3-frame persistence filter on `glove` to eliminate single-frame false positives.
 
 #### `SAM3_DetectFast` — *SAM3 Detect (Fast)*
-Fast native SAM 3.1 text detector for image/video batches (`image/detection`).
+Fast native SAM 3.1 text detector for image/video batches (`shini/mask`).
 - Supports dynamic ViT sizing (`672` / `840` / `1008`), `frame_stride` gap bridging, and resolution-independent mask caching when fed by `LoadVideoFast`.
 
 #### `MaskPrepFast` — *Prep Mask (Fast 1-ch)*

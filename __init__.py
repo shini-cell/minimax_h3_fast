@@ -70,7 +70,7 @@ class SAM3_DetectFast(io.ComfyNode):
         return io.Schema(
             node_id="SAM3_DetectFast",
             display_name="SAM3 Detect (Fast)",
-            category="image/detection",
+            category="shini/mask",
             has_intermediate_output=True,
             search_aliases=["sam3", "sam3 fast", "detect", "segment"],
             inputs=[
