@@ -1945,7 +1945,7 @@ class MaskPrepFast(io.ComfyNode):
                 io.Mask.Input(
                     "other_people_mask",
                     optional=True,
-                    tooltip="Other tracked people mask from Foreground Gate; hard-subtracted after post_subtract_grow/blur to prevent halo bleed onto passersby.",
+                    tooltip="Other tracked people mask from Foreground Gate; clamped before temporal_max and hard-subtracted after post_subtract_grow/blur to prevent halo bleed onto passersby.",
                 ),
             ],
             hidden=[io.Hidden.unique_id],

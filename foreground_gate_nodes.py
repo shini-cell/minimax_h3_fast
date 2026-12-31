@@ -379,6 +379,8 @@ def _load_reid_model(use_cache: bool, device: torch.device | str | None = None) 
 
 def _letterbox_masked_crop(rgb_u8: np.ndarray, mask: np.ndarray, size: int = 224) -> np.ndarray:
     ys, xs = np.where(mask)
+    if len(ys) == 0:
+        return np.full((size, size, 3), (124, 116, 104), dtype=np.uint8)
     h, w = rgb_u8.shape[:2]
     y0, y1 = max(0, int(ys.min()) - 4), min(h, int(ys.max()) + 5)
     x0, x1 = max(0, int(xs.min()) - 4), min(w, int(xs.max()) + 5)
@@ -1587,7 +1589,7 @@ class ForegroundGateFast(io.ComfyNode):
                     "keep_model_cached",
                     default=False,
                     advanced=True,
-                    tooltip="Keep the YOLO model loaded in memory between runs. Turn off to free RAM before generation.",
+                    tooltip="Keep the YOLO and DINOv2-small ReID models loaded in memory between runs. Turn off to free RAM/VRAM before generation.",
                 ),
                 io.Int.Input(
                     "frame_stride",
@@ -1840,6 +1842,8 @@ class ForegroundGateFast(io.ComfyNode):
         ypath = _resolve_yolo_path(yolo_model)
         ym: Any = None
         reid_model: Any | None = None
+        reid_attempted = False
+        reid_ctx: dict[str, Any] | None = None
         ref_emb: tuple[np.ndarray | None, np.ndarray] | None = None
         pos_bank: dict[str, list[np.ndarray]] = {"dino": [], "color": []}
         neg_bank: dict[str, list[np.ndarray]] = {"dino": [], "color": []}
@@ -1875,9 +1879,12 @@ class ForegroundGateFast(io.ComfyNode):
                 _drop_yolo(old)
 
         def _ensure_reid():
-            nonlocal reid_model
-            if reid_model is None and use_reid:
+            nonlocal reid_model, reid_attempted
+            if reid_model is None and use_reid and not reid_attempted:
+                reid_attempted = True
                 reid_model = _load_reid_model(use_cache=keep_model_cached, device=device)
+                if reid_model is None:
+                    print("[ForegroundGateFast] DINOv2-small unavailable; falling back to torso-color ReID.")
             return reid_model
 
         def _release_reid():
@@ -2005,6 +2012,10 @@ class ForegroundGateFast(io.ComfyNode):
         try:
             with _maybe_skip_fill_holes(bool(skip_fill_holes)), _patch_sam31_empty_slot_mem(single_target):
                 for shot_idx, (shot_s, shot_e) in enumerate(shots):
+                    # Reset ReID identity prototypes per hard shot cut so Shot 0 never aborts Shot 1
+                    ref_emb = None
+                    pos_bank = {"dino": [], "color": []}
+                    neg_bank = {"dino": [], "color": []}
                     ym_cur = _ensure_yolo()
                     clean_seed_offset = 0
                     if reseed_on_empty:
@@ -2133,7 +2144,7 @@ class ForegroundGateFast(io.ComfyNode):
                             if (use_reid and ref_emb is not None and use_abort_hook)
                             else None
                         )
-                        min_empty_run = 12 if use_reid else _RESEED_MIN_EMPTY_FRAMES
+                        min_empty_run = max(2, 12 // stride) if use_reid else _RESEED_MIN_EMPTY_FRAMES
                         track_min_area = _TRACK_EMPTY_MIN_AREA_FRAC if use_reid else _RESEED_MIN_AREA_FRAC
                         try:
                             pbar.total = max(pbar.total, pbar.current + (shot_e - cur_s))
@@ -2157,7 +2168,7 @@ class ForegroundGateFast(io.ComfyNode):
                                     target_dtype=dtype,
                                 )
                             packed_sub = tr_fwd.get("packed_masks")
-                            if reseed_on_empty and packed_sub is not None and packed_sub.numel() > 0:
+                            if reseed_on_empty and not use_abort_hook and packed_sub is not None and packed_sub.numel() > 0:
                                 drop_rel = _find_empty_run(
                                     packed_sub,
                                     _RESEED_MIN_EMPTY_FRAMES,
@@ -2167,6 +2178,7 @@ class ForegroundGateFast(io.ComfyNode):
                                 if drop_rel is not None:
                                     aborted = True
                                     drop_abs = cur_s + drop_rel
+                                    packed_sub = packed_sub[:drop_rel]
                                     valid_len = drop_rel
                                 else:
                                     valid_len = int(packed_sub.shape[0])
@@ -2371,6 +2383,7 @@ class ForegroundGateFast(io.ComfyNode):
                                 fg_re, oth_re = _split_packed_target_and_other(pb_re_fwd, single_target)
                                 _write_packed_slice(cur_s - int(pb_re_fwd.shape[0]), fg_re, oth_re)
         finally:
+            reid_ctx = None
             _release_yolo()
             _release_reid()
         del frames_u8

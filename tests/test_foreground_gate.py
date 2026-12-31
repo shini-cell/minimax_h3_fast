@@ -1047,3 +1047,124 @@ def test_find_clean_initial_seed_picks_zero_iou_frame(monkeypatch):
     )
     assert hit is not None
     assert hit[0] == 8  # second offset in _CLEAN_SEED_OFFSETS = (0, 8, 16, 24)
+
+
+def test_patch_sam31_empty_slot_mem_biases_unused_slots_and_restores_on_error(monkeypatch):
+    """Exp #1 (sam3#661): unused multiplex slots get bias (-1.0) instead of 0.0, and hooks clean up on error."""
+    import pytest
+    import torch.nn as nn
+    from comfy.ldm.sam3 import tracker as sam3_tracker
+
+    seen: list[torch.Tensor] = []
+
+    class _FakeMemBB(nn.Module):
+        def forward(self, img_f, mask_for_mem, skip_mask_sigmoid=False):
+            seen.append(mask_for_mem.detach().clone())
+            return {"vision_features": img_f, "vision_pos_enc": [img_f]}
+
+    class _FakeMux:
+        multiplex_count = 4
+
+        def get_valid_object_mask(self):
+            return torch.tensor([[True, True, False, False]])
+
+    class _FakeTracker(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.sigmoid_bias_for_mem_enc = -1.0
+            self.maskmem_backbone = _FakeMemBB()
+
+        def _encode_new_memory(self, pix_feat, pred_masks_high_res, object_score_logits, is_mask_from_pts=False,
+                               multiplex_state=None, is_conditioning=False, cond_obj_mask=None):
+            mux_in = torch.zeros((1, 8, 4, 4), dtype=torch.float32)
+            mux_in[:, :2] = 0.75
+            if is_conditioning:
+                self.maskmem_backbone(pix_feat, mask_for_mem=mux_in, skip_mask_sigmoid=True)
+                raise RuntimeError("boom")
+            self.maskmem_backbone(pix_feat, mux_in, skip_mask_sigmoid=True)
+            return pix_feat, [pix_feat]
+
+    monkeypatch.setattr(sam3_tracker, "SAM31Tracker", _FakeTracker, raising=False)
+    tr = _FakeTracker()
+    orig_enc = _FakeTracker._encode_new_memory
+    pix = torch.zeros((1, 4, 4, 4))
+    with foreground_gate_nodes._patch_sam31_empty_slot_mem(True):
+        tr._encode_new_memory(pix, pix, pix, multiplex_state=_FakeMux())
+        assert float(seen[-1][0, 0].mean()) == 0.75
+        assert float(seen[-1][0, 2].mean()) == -1.0
+        assert float(seen[-1][0, 3].mean()) == -1.0
+        assert float(seen[-1][0, 4:].abs().max()) == 0.0  # conditioning channels untouched
+        with pytest.raises(RuntimeError, match="boom"):
+            tr._encode_new_memory(pix, pix, pix, multiplex_state=_FakeMux(), is_conditioning=True)
+        assert float(seen[-1][0, 2].mean()) == -1.0  # kwargs path also masked
+    assert _FakeTracker._encode_new_memory is orig_enc
+    assert len(tr.maskmem_backbone._forward_pre_hooks) == 0
+
+
+def test_split_packed_target_and_other_with_slot_history_and_empty_crop():
+    """Hook 2 slot_history swap (-1 empty + slot 1 active) and _letterbox_masked_crop empty guard."""
+    packed = torch.tensor(
+        [
+            [[[0b1100_0000]], [[0b0011_0000]]],
+            [[[0b1010_0000]], [[0b0101_0000]]],
+        ],
+        dtype=torch.uint8,
+    )
+    fg, oth = foreground_gate_nodes._split_packed_target_and_other(packed, single_target=True, slot_history=[1, -1])
+    assert int(fg[0, 0, 0, 0]) == 0b0011_0000
+    assert int(oth[0, 0, 0, 0]) == 0b1100_0000
+    assert int(fg[1, 0, 0, 0]) == 0
+    assert int(oth[1, 0, 0, 0]) == 0b1111_0000
+
+    empty_canvas = foreground_gate_nodes._letterbox_masked_crop(
+        np.zeros((16, 16, 3), dtype=np.uint8), np.zeros((16, 16), dtype=bool), size=32
+    )
+    assert empty_canvas.shape == (32, 32, 3) and tuple(empty_canvas[0, 0]) == (124, 116, 104)
+
+
+def test_fg_gate_two_output_pmk_cache_hit_miss_parity_and_reid_clear(tmp_path, monkeypatch):
+    """Verify PMK1 cache persists both fg_gate and other_people_mask identically, and global clear drops _REID_CACHE."""
+    import _mask_cache
+
+    vid = tmp_path / "two_out.mp4"
+    vid.write_bytes(b"two-out-video")
+    monkeypatch.setattr(folder_paths, "get_user_directory", lambda: str(tmp_path / "cache"))
+    calls = {"sam3": 0}
+
+    class _TwoObjSam:
+        def forward_video(self, images, initial_masks, **kwargs):
+            calls["sam3"] += 1
+            n = int(images.shape[0])
+            raw = torch.zeros((n, 2, 16, 16), dtype=torch.float32)
+            raw[:, 0, 2:8, 2:8] = 1.0
+            raw[:, 1, 8:14, 8:14] = 1.0
+            return {"packed_masks": pack_masks(raw)}
+
+    model = SimpleNamespace(
+        model=SimpleNamespace(diffusion_model=_TwoObjSam(), model_config=SimpleNamespace(), get_dtype=lambda: torch.float32),
+        cached_patcher_init=(None, ("sam3.1.safetensors",)),
+    )
+    two_masks = np.zeros((2, 16, 16), dtype=bool)
+    two_masks[0, 2:8, 2:8] = True
+    two_masks[1, 8:14, 8:14] = True
+    monkeypatch.setattr(foreground_gate_nodes, "_load_video_u8", lambda *a, **kw: np.zeros((4, 16, 16, 3), dtype=np.uint8))
+    monkeypatch.setattr(foreground_gate_nodes, "_load_yolo", lambda path, use_cache: object())
+    monkeypatch.setattr(foreground_gate_nodes, "_yolo_person_masks", lambda *a, **kw: two_masks)
+    monkeypatch.setattr(foreground_gate_nodes, "probe_video", lambda path: {"width": 16, "height": 16})
+
+    r1 = ForegroundGateFast.execute(
+        model=model, source_video_path=str(vid), backward_fix_frames=0, reseed_on_empty=False, disk_cache=True
+    )
+    r2 = ForegroundGateFast.execute(
+        model=model, source_video_path=str(vid), backward_fix_frames=0, reseed_on_empty=False, disk_cache=True
+    )
+    assert calls["sam3"] == 1
+    assert torch.equal(r1[0], r2[0])
+    assert torch.equal(r1[1], r2[1])
+    assert float(r1[0][:, 4, 4].mean()) == 1.0 and float(r1[1][:, 10, 10].mean()) == 1.0
+    assert float(r1[1][:, 4, 4].max()) == 0.0
+
+    # Global cache clear drops _REID_CACHE
+    foreground_gate_nodes._REID_CACHE = object()
+    _mask_cache.clear_cache(None, base_dir=str(tmp_path))
+    assert foreground_gate_nodes._REID_CACHE is None

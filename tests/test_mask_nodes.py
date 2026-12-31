@@ -1318,3 +1318,45 @@ def test_pending_rmk_unlinks_bounded_retries_and_force_drain(tmp_path: Path, mon
     assert attempts["n"] == mask_nodes._MAX_PENDING_RMK_RETRIES + 1
     assert locked not in mask_nodes._PENDING_RMK_UNLINKS
 
+
+def test_mask_prep_other_people_mask_cpu_cuda_and_length_mismatch_parity(monkeypatch: pytest.MonkeyPatch):
+    """Verify other_people_mask pre-temporal_max clamp + post-Step 8 subtract match on CPU & CUDA, incl. length/size mismatch."""
+    import mask_nodes
+
+    src = torch.zeros((4, 32, 32), dtype=torch.float32)
+    src[:, 8:20, 4:14] = 1.0       # target garment
+    src[1, 8:20, 18:28] = 1.0      # passerby garment on frame 1 only
+    # Shorter + half-res other_people_mask to exercise length clamp & spatial upsample
+    other = torch.zeros((2, 16, 16), dtype=torch.float32)
+    other[:, 3:12, 8:15] = 1.0     # passerby region on right half
+
+    kw = dict(
+        mask=src,
+        target_width=32,
+        target_height=32,
+        target_frames=4,
+        threshold=0.5,
+        grow=4,
+        blur=3,
+        invert=False,
+        temporal_max=3,
+        post_subtract_grow=2,
+        post_subtract_blur=2,
+        post_temporal_smooth=0,
+        save_mask_path=False,
+        other_people_mask=other,
+    )
+    has_cuda = torch.cuda.is_available()
+    out_cuda = mask_nodes.MaskPrepFast.execute(**kw)[0] if has_cuda else None
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    out_cpu = mask_nodes.MaskPrepFast.execute(**kw)[0]
+    # Passerby garment on frame 1 (clamped before temporal_max) does not smear to frame 0 or survive on frame 1
+    assert float(out_cpu[1, 14, 22]) == 0.0
+    assert float(out_cpu[0, 14, 22]) == 0.0
+    # Target garment on left stays intact
+    assert float(out_cpu[:, 14, 9].min()) > 0.9
+    if out_cuda is not None:
+        assert float(out_cuda[1, 14, 22]) == 0.0
+        assert float(out_cuda[0, 14, 22]) == 0.0
+        assert float((out_cpu - out_cuda).abs().max()) < 0.05
+
