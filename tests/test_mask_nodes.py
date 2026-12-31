@@ -1190,9 +1190,34 @@ def test_post_temporal_smooth_kills_blip_and_dropout_cpu_and_cuda(tmp_path: Path
         out_cu = mask_nodes.prep_mask_single_channel(m, post_temporal_smooth=3, _rmk_out_path=str(rmk_cu))
         assert torch.allclose(out_cu, out_cpu, atol=1e-5)
 
-    # Confirm post_temporal_smooth sits at end of schema inputs (no positional shift)
+    # Confirm post_temporal_smooth & other_people_mask sit at end of schema inputs (no positional shift)
     schema = mask_nodes.MaskPrepFast.define_schema()
-    assert schema.inputs[-1].id == "post_temporal_smooth"
+    assert [i.id for i in schema.inputs[-2:]] == ["post_temporal_smooth", "other_people_mask"]
+
+
+def test_mask_prep_other_people_mask_post_subtract_and_pre_temporal_max(tmp_path: Path):
+    """Tier 1 + Tier 2: other_people_mask zeroes pre-temporal_max union (no ±2f ghosting) and post-Step 8 halo."""
+    import mask_nodes
+    # 5 frames, 32x32: target garment at left [4:12, 4:12], passerby at right [10:20, 10:20] on frame 2 only
+    m = torch.zeros((5, 32, 32), dtype=torch.float32)
+    m[:, 4:12, 4:12] = 1.0
+    m[2, 12:22, 12:22] = 1.0  # passerby clothing on frame 2
+    other = torch.zeros((5, 32, 32), dtype=torch.float32)
+    other[2, 12:22, 12:22] = 1.0  # passerby mask on frame 2
+
+    out_no_other = mask_nodes.prep_mask_single_channel(m, grow=4, blur=0, temporal_max=5)
+    out_with_other = mask_nodes.prep_mask_single_channel(
+        m, grow=4, blur=0, temporal_max=5, other_people_mask=other
+    )
+    # Without other_people_mask, passerby clothing smears to frames 0..4 via temporal_max=5
+    assert float(out_no_other[1, 16, 16]) > 0.5
+    assert float(out_no_other[2, 16, 16]) > 0.5
+    # With other_people_mask, passerby is zeroed both on frame 2 (post-Step 8) AND frames 1/3 (pre-Step 3)
+    assert float(out_with_other[2, 16, 16]) == 0.0
+    assert float(out_with_other[1, 16, 16]) == 0.0
+    assert float(out_with_other[3, 16, 16]) == 0.0
+    # Target garment itself remains intact
+    assert float(out_with_other[2, 7, 7]) > 0.9
 
 
 def test_raw_mask_reader_context_manager_and_del_closes_fd(tmp_path: Path):

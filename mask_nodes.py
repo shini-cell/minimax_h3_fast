@@ -231,12 +231,15 @@ def _slice_pre_chunk(
     prot: torch.Tensor | None,
     subtract_before: bool,
     device: torch.device,
+    other_ext: torch.Tensor | None = None,
+    threshold: float = 0.5,
 ) -> torch.Tensor:
-    """Read src[s:e] on `device` with fused optional extra_mask union and Pass 1 protect subtract."""
+    """Read src[s:e] on `device` with fused optional extra_mask union, Pass 1 protect subtract, and other_people_mask clamp."""
     has_extra = extra_ext is not None and int(extra_ext.shape[0]) > 0
     has_sub = prot is not None and subtract_before
+    has_other = other_ext is not None and int(other_ext.shape[0]) > 0
     chunk = src[s:e].to(device=device, dtype=torch.float32)
-    if (has_extra or has_sub) and chunk.data_ptr() == src[s:e].data_ptr():
+    if (has_extra or has_sub or has_other) and chunk.data_ptr() == src[s:e].data_ptr():
         chunk = chunk.clone()
     if has_extra:
         assert extra_ext is not None
@@ -245,6 +248,10 @@ def _slice_pre_chunk(
     if has_sub:
         assert prot is not None
         chunk.masked_fill_(prot[s:e].to(device=device), 0.0)
+    if has_other:
+        assert other_ext is not None
+        oidx = torch.arange(s, e, dtype=torch.long).clamp_(max=int(other_ext.shape[0]) - 1)
+        chunk.masked_fill_(_align_chunk_float(other_ext, oidx, src_h, src_w, device) > threshold, 0.0)
     return chunk
 
 
@@ -260,13 +267,21 @@ def _read_pre_chunk_with_tmax(
     subtract_before: bool,
     tmax_r: int,
     device: torch.device,
+    other_ext: torch.Tensor | None = None,
+    threshold: float = 0.5,
 ) -> torch.Tensor:
     """Read src[s:e] with fused union/subtract and optional sliding temporal max (no full clone)."""
     if tmax_r <= 0 or copy_n <= 1:
-        return _slice_pre_chunk(src, s, e, src_h, src_w, extra_ext, prot, subtract_before, device)
+        return _slice_pre_chunk(
+            src, s, e, src_h, src_w, extra_ext, prot, subtract_before, device,
+            other_ext=other_ext, threshold=threshold,
+        )
     ws = max(0, s - tmax_r)
     we = min(copy_n, e + tmax_r)
-    win = _slice_pre_chunk(src, ws, we, src_h, src_w, extra_ext, prot, subtract_before, device)
+    win = _slice_pre_chunk(
+        src, ws, we, src_h, src_w, extra_ext, prot, subtract_before, device,
+        other_ext=other_ext, threshold=threshold,
+    )
     chunk_len = e - s
     res = win[s - ws : e - ws].clone()
     for d in range(-tmax_r, tmax_r + 1):
@@ -299,12 +314,14 @@ def _prep_mask_cpu(
     prot: torch.Tensor | None = None,
     subtract_before: bool = False,
     tmax_r: int = 0,
+    other_ext: torch.Tensor | None = None,
 ) -> None:
     check_interrupted()
     cpu = torch.device("cpu")
     if copy_n <= 1:
         chunk = _read_pre_chunk_with_tmax(
-            src, 0, 1, copy_n, src_h, src_w, extra_ext, prot, subtract_before, tmax_r, cpu
+            src, 0, 1, copy_n, src_h, src_w, extra_ext, prot, subtract_before, tmax_r, cpu,
+            other_ext=other_ext, threshold=threshold,
         )
         _prep_frame_cpu(chunk[0], src_h, src_w, out_h, out_w, threshold, grow, blur, invert, out[0])
         if pbar is not None:
@@ -317,7 +334,8 @@ def _prep_mask_cpu(
             check_interrupted()
             e = min(s + 16, copy_n)
             chunk = _read_pre_chunk_with_tmax(
-                src, s, e, copy_n, src_h, src_w, extra_ext, prot, subtract_before, tmax_r, cpu
+                src, s, e, copy_n, src_h, src_w, extra_ext, prot, subtract_before, tmax_r, cpu,
+                other_ext=other_ext, threshold=threshold,
             )
             futures = [
                 pool.submit(
@@ -447,6 +465,7 @@ def _prep_mask_cuda(
     post_subtract_grow: int = 0,
     post_subtract_blur: int = 0,
     post_temporal_smooth: int = 0,
+    other_ext: torch.Tensor | None = None,
     rmk_file=None,
     cov_out: list[float] | None = None,
 ) -> float:
@@ -460,6 +479,7 @@ def _prep_mask_cuda(
 
     has_prot = bool(prot_inputs) and (subtract_before or subtract_after)
     has_gate = gate_ext is not None and int(gate_ext.shape[0]) > 0
+    has_other = other_ext is not None and int(other_ext.shape[0]) > 0
     has_post = post_subtract_grow > 0 or post_subtract_blur > 0
     ptmed_r = int(post_temporal_smooth) // 2 if post_temporal_smooth > 1 and copy_n > 1 else 0
     mask_sum_t = torch.zeros((), dtype=torch.int64, device=device)
@@ -499,15 +519,19 @@ def _prep_mask_cuda(
                     ws, we, src_h, src_w, threshold, device, **prot_inputs
                 )
 
-            # Read src[ws:we] on GPU with fused extra_mask union + Pass 1 protect subtract
+            # Read src[ws:we] on GPU with fused extra_mask union + Pass 1 protect subtract + pre-tmax other_people_mask clamp
             win = src[ws:we].to(device=device, dtype=torch.float32)
-            if (extra_ext is not None or (prot_win is not None and subtract_before)) and win.data_ptr() == src[ws:we].data_ptr():
+            if (extra_ext is not None or (prot_win is not None and subtract_before) or has_other) and win.data_ptr() == src[ws:we].data_ptr():
                 win = win.clone()
             if extra_ext is not None and int(extra_ext.shape[0]) > 0:
                 idx = torch.arange(ws, we, dtype=torch.long).clamp_(max=int(extra_ext.shape[0]) - 1)
                 torch.maximum(win, _align_chunk_float(extra_ext, idx, src_h, src_w, device), out=win)
             if prot_win is not None and subtract_before:
                 win.masked_fill_(prot_win, 0.0)
+            if has_other:
+                assert other_ext is not None
+                ow_idx = torch.arange(ws, we, dtype=torch.long).clamp_(max=int(other_ext.shape[0]) - 1)
+                win.masked_fill_(_align_chunk_float(other_ext, ow_idx, src_h, src_w, device) > threshold, 0.0)
 
             if tmax_r > 0 and copy_n > 1:
                 chunk_len = e - s
@@ -583,6 +607,13 @@ def _prep_mask_cuda(
 
             if has_post:
                 tf = _gpu_dilate_blur_4d(tf, post_subtract_grow, post_subtract_blur)
+
+            if has_other:
+                assert other_ext is not None
+                o_idx = torch.arange(s, e, dtype=torch.long).clamp_(max=int(other_ext.shape[0]) - 1)
+                o_bin = _align_chunk_float(other_ext, o_idx, out_h, out_w, device).unsqueeze(1) > threshold
+                tf.masked_fill_(o_bin, 0.0)
+                del o_bin
 
             tf3 = tf.squeeze(1)  # [M, out_h, out_w]
             if emitter is not None:
@@ -797,6 +828,7 @@ def prep_mask_single_channel(
     gate_grow: int = 0,
     gate_blur: int = 0,
     post_temporal_smooth: int = 0,
+    other_people_mask: torch.Tensor | None = None,
     *,
     _rmk_out_path: str | None = None,
     _pct_out: list[float] | None = None,
@@ -833,6 +865,7 @@ def prep_mask_single_channel(
         and post_temporal_smooth <= 1
         and extra_mask is None
         and gate_mask is None
+        and other_people_mask is None
         and not need_prot
     ):
         if _cov_out is not None:
@@ -879,6 +912,7 @@ def prep_mask_single_channel(
     copy_n = min(src_n, out_n)
     extra_ext = _to_3d_mask(extra_mask) if extra_mask is not None else None
     gate_ext = _to_3d_mask(gate_mask) if gate_mask is not None else None
+    other_ext = _to_3d_mask(other_people_mask) if other_people_mask is not None else None
     tmax_r = int(temporal_max) // 2 if temporal_max > 1 and copy_n > 1 else 0
 
     prot_inputs: dict[str, torch.Tensor | None] | None = None
@@ -944,6 +978,7 @@ def prep_mask_single_channel(
                 post_subtract_grow=post_subtract_grow,
                 post_subtract_blur=post_subtract_blur,
                 post_temporal_smooth=post_temporal_smooth,
+                other_ext=other_ext,
                 rmk_file=rmk_proxy,
                 cov_out=cuda_cov,
             )
@@ -1045,6 +1080,10 @@ def prep_mask_single_channel(
                         if extra_ext is not None and int(extra_ext.shape[0]) > 0:
                             eidx = torch.arange(ws, we, dtype=torch.long).clamp_(max=int(extra_ext.shape[0]) - 1)
                             sub_extra = extra_ext[eidx]
+                        sub_other = None
+                        if other_ext is not None and int(other_ext.shape[0]) > 0:
+                            oidx_w = torch.arange(ws, we, dtype=torch.long).clamp_(max=int(other_ext.shape[0]) - 1)
+                            sub_other = other_ext[oidx_w]
                         sub_buf = torch.empty((we - ws, out_h, out_w), dtype=torch.float32)
                         _prep_mask_cpu(
                             sub_src,
@@ -1063,6 +1102,7 @@ def prep_mask_single_channel(
                             prot=prot_w,
                             subtract_before=bool(subtract_before),
                             tmax_r=tmax_r,
+                            other_ext=sub_other,
                         )
                         c_out = sub_buf[s - ws : e - ws].clone()
                         if gate_ext is not None and int(gate_ext.shape[0]) > 0:
@@ -1086,6 +1126,10 @@ def prep_mask_single_channel(
                                 c_out.masked_fill_(p_up, 0.0)
                         if post_subtract_grow > 0 or post_subtract_blur > 0:
                             _post_dilate_blur_frames(c_out, clen, post_subtract_grow, post_subtract_blur)
+                        if other_ext is not None and int(other_ext.shape[0]) > 0:
+                            o_idx = torch.arange(s, e, dtype=torch.long).clamp_(max=int(other_ext.shape[0]) - 1)
+                            o_bin = _align_chunk_float(other_ext, o_idx, out_h, out_w, cpu) > threshold
+                            c_out.masked_fill_(o_bin, 0.0)
                         if cpu_emitter is not None:
                             cpu_emitter.push(c_out)
                         else:
@@ -1138,6 +1182,7 @@ def prep_mask_single_channel(
                 prot=prot,
                 subtract_before=bool(subtract_before),
                 tmax_r=tmax_r,
+                other_ext=other_ext,
             )
 
             if gate_ext is not None and int(gate_ext.shape[0]) > 0:
@@ -1167,6 +1212,14 @@ def prep_mask_single_channel(
 
             if post_subtract_grow > 0 or post_subtract_blur > 0:
                 _post_dilate_blur_frames(out, copy_n, post_subtract_grow, post_subtract_blur)
+
+            if other_ext is not None and int(other_ext.shape[0]) > 0:
+                cpu = torch.device("cpu")
+                for s in range(0, copy_n, 16):
+                    e = min(s + 16, copy_n)
+                    o_idx = torch.arange(s, e, dtype=torch.long).clamp_(max=int(other_ext.shape[0]) - 1)
+                    o_bin = _align_chunk_float(other_ext, o_idx, out_h, out_w, cpu) > threshold
+                    out[s:e].masked_fill_(o_bin, 0.0)
 
             if post_temporal_smooth > 1 and copy_n > 1:
                 _apply_temporal_median(out[:copy_n], post_temporal_smooth)
@@ -1889,6 +1942,11 @@ class MaskPrepFast(io.ComfyNode):
                     advanced=True,
                     tooltip="Temporal median window applied after protect subtraction and post_subtract_grow/blur to stop 1-frame edge jitter and specks (0 = off, 3 = prev/cur/next).",
                 ),
+                io.Mask.Input(
+                    "other_people_mask",
+                    optional=True,
+                    tooltip="Other tracked people mask from Foreground Gate; hard-subtracted after post_subtract_grow/blur to prevent halo bleed onto passersby.",
+                ),
             ],
             hidden=[io.Hidden.unique_id],
             outputs=[
@@ -1925,6 +1983,7 @@ class MaskPrepFast(io.ComfyNode):
         gate_blur: int = 24,
         skip_mask_tensor: bool = False,
         post_temporal_smooth: int = 3,
+        other_people_mask: torch.Tensor | None = None,
     ) -> io.NodeOutput:
         t0 = time.perf_counter()
         eff_skip_tensor = bool(skip_mask_tensor)
@@ -1964,6 +2023,7 @@ class MaskPrepFast(io.ComfyNode):
             gate_grow=gate_grow,
             gate_blur=gate_blur,
             post_temporal_smooth=post_temporal_smooth,
+            other_people_mask=other_people_mask,
             _rmk_out_path=mask_path or None,
             _pct_out=pct_out,
             _cov_out=cov_out,
