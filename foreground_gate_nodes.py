@@ -1,6 +1,6 @@
 """Zero-prompt foreground-person gate node: YOLO11l f0 -> native SAM 3.1 VideoTrack (fwd + bwd f0 fix).
 
-Follows minimax_h3_fast RAM optimizations without forking ComfyUI core:
+Follows shini_nodes RAM optimizations without forking ComfyUI core:
   - Streams frames as uint8 (or optional source_video_path) into a lazy slice view for SAM 3.1.
   - Splices forward + backward tracks directly in bit-packed uint8 space (never materializes 2x float32).
   - Unloads YOLO + SAM 3.1 by default (keep_model_cached=False).
@@ -1528,7 +1528,7 @@ class ForegroundGateFast(io.ComfyNode):
         return io.Schema(
             node_id="ForegroundGateFast",
             display_name="Foreground Gate (YOLO+SAM3.1 Fast)",
-            category="mask/minimax",
+            category="shini/mask",
             has_intermediate_output=True,
             search_aliases=["foreground", "person gate", "sam3 track", "yolo11"],
             inputs=[

@@ -27,7 +27,7 @@ def get_cache_root(base_dir: str | None = None) -> str:
         return base_dir
     import folder_paths
 
-    return os.path.join(folder_paths.get_user_directory(), "minimax_mask_cache")
+    return os.path.join(folder_paths.get_user_directory(), "shini_mask_cache")
 
 
 def get_cache_dir(node_name: str, base_dir: str | None = None) -> str:
@@ -575,8 +575,8 @@ def register_mask_cache_routes() -> bool:
     if routes is None:
         return False
 
-    @routes.get("/minimax_h3_fast/mask_cache/stats")
-    async def _minimax_mask_cache_stats(request):
+    @routes.get("/shini_nodes/mask_cache/stats")
+    async def _shini_mask_cache_stats(request):
         node = request.query.get("node")
         try:
             data = get_cache_stats(node)
@@ -584,8 +584,8 @@ def register_mask_cache_routes() -> bool:
             return web.json_response({"error": str(exc)}, status=400)
         return web.json_response(data)
 
-    @routes.post("/minimax_h3_fast/mask_cache/clear")
-    async def _minimax_mask_cache_clear(request):
+    @routes.post("/shini_nodes/mask_cache/clear")
+    async def _shini_mask_cache_clear(request):
         node = request.query.get("node")
         try:
             body = await request.json()

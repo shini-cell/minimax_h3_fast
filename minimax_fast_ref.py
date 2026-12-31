@@ -95,7 +95,7 @@ _QWEN_VIT_CACHE_BYTES = 0
 
 
 def _vae_disk_cache_dir() -> str:
-    return os.path.join(os.path.dirname(get_cache_root()), "minimax_vae_cache")
+    return os.path.join(os.path.dirname(get_cache_root()), "shini_vae_cache")
 
 
 def _vae_model_disk_sig(vae) -> tuple[str, str, str, str] | None:
@@ -1682,7 +1682,7 @@ class MiniMaxH3ReferenceToVideoFast(io.ComfyNode):
             node_id="MiniMaxH3ReferenceToVideoFast",
             description="Drop-in faster MiniMax H3 Reference to Video. Outputs reusable ref_video_latent to skip duplicate VAEEncode in inpaint workflows.",
             display_name="MiniMax H3 Reference to Video (Fast)",
-            category="model/conditioning/minimax",
+            category="shini/minimax",
             has_intermediate_output=True,
             inputs=[
                 io.Clip.Input("clip"),

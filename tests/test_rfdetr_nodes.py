@@ -658,7 +658,7 @@ def test_rfdetr_sparse_dets_cache_toggles_direct_and_fallback_and_corrupt(tmp_pa
 
     # Verify non-accessory class 1 was NOT stored in the serialized blob
     from _mask_cache import load_packed_masks
-    pmk_files = list((tmp_path / "cache" / "minimax_mask_cache" / "RFDetrAccessoryFast").glob("*.pmk"))
+    pmk_files = list((tmp_path / "cache" / "shini_mask_cache" / "RFDetrAccessoryFast").glob("*.pmk"))
     assert len(pmk_files) == 1
     got, meta = load_packed_masks(str(pmk_files[0]))
     assert meta["min_thresh"] == 0.15

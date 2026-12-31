@@ -366,7 +366,7 @@ class LoadVideoFast(io.ComfyNode):
         return io.Schema(
             node_id="LoadVideoFast",
             display_name="Load Video (Fast)",
-            category="video/minimax",
+            category="shini/video",
             has_intermediate_output=True,
             inputs=[
                 io.Combo.Input(
@@ -635,7 +635,7 @@ class VideoCompareFilesFast(io.ComfyNode):
         return io.Schema(
             node_id="VideoCompareFilesFast",
             display_name="Compare Video Files (Fast)",
-            category="video/minimax",
+            category="shini/video",
             is_output_node=True,
             inputs=[
                 io.String.Input("source_video_path", force_input=True, tooltip="Original video file path (left side)."),
@@ -861,7 +861,7 @@ class VideoSaveFast(io.ComfyNode):
         return io.Schema(
             node_id="VideoSaveFast",
             display_name="Save Video (Fast)",
-            category="video/minimax",
+            category="shini/video",
             search_aliases=["save video", "video combine", "vhs", "mp4"],
             is_output_node=True,
             inputs=[

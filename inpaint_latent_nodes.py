@@ -548,7 +548,7 @@ class MiniMaxH3InpaintLatentFast(io.ComfyNode):
         return io.Schema(
             node_id="MiniMaxH3InpaintLatentFast",
             display_name="MiniMax H3 Inpaint Latent (Fast)",
-            category="model/conditioning/minimax",
+            category="shini/minimax",
             description=(
                 "Applies a pixel-space mask (or disk .rmk mask_path) to ref_video_latent with "
                 "MiniMax H3 causal VAE geometry ([1,4,4,4,4], 2x2 token snap) and repacks with "

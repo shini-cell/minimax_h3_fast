@@ -187,10 +187,10 @@ await loadExt("advanced_canvas.js");
 await loadExt("mask_cache_ui.js");
 await loadExt("status_ui.js");
 
-const previewExt = registered["minimax_h3_fast.preview_toggle"];
-const advExt = registered["minimax_h3_fast.advanced_canvas"];
-const cacheExt = registered["minimax_h3_fast.mask_cache_ui"];
-const statusExt = registered["minimax_h3_fast.status_ui"];
+const previewExt = registered["shini_nodes.preview_toggle"];
+const advExt = registered["shini_nodes.advanced_canvas"];
+const cacheExt = registered["shini_nodes.mask_cache_ui"];
+const statusExt = registered["shini_nodes.status_ui"];
 
 // #1: hide/show clears byExtension and preserves ComfyUI computeLayoutSize / getMinHeight
 {
@@ -546,7 +546,7 @@ const statusExt = registered["minimax_h3_fast.status_ui"];
     const origFetch = globalThis.__MINIMAX_TEST_API__.fetchApi;
     const GIB = 1024 ** 3;
     globalThis.__MINIMAX_TEST_API__.fetchApi = async (url, opts) => {
-        if (url === "/minimax_h3_fast/ram_stats") {
+        if (url === "/shini_nodes/ram_stats") {
             return {
                 ok: true,
                 status: 200,
@@ -571,7 +571,7 @@ const statusExt = registered["minimax_h3_fast.status_ui"];
     globalThis.clearInterval = () => { cleared++; };
     try {
         await loadExt("ram_monitor_ui.js");
-        const ramExt = registered["minimax_h3_fast.ram_monitor_ui"];
+        const ramExt = registered["shini_nodes.ram_monitor_ui"];
         assert.ok(ramExt, "ram_monitor_ui registered");
         ramExt.setup();
         await new Promise((r) => setTimeout(r, 0));
@@ -588,7 +588,7 @@ const statusExt = registered["minimax_h3_fast.status_ui"];
         assert.equal(pill.children[5].textContent, "42.0G");
         assert.match(pill.title, /Page cache \(reclaimable\): 42\.0 GiB/);
         assert.match(pill.title, /RssAnon 15\.5/);
-        settingListeners["minimax_h3_fast.show_true_ram.change"]({ detail: { value: false } });
+        settingListeners["shini_nodes.show_true_ram.change"]({ detail: { value: false } });
         assert.equal(pill.hidden, true);
         assert.equal(cleared, 1);
 
@@ -602,10 +602,10 @@ const statusExt = registered["minimax_h3_fast.status_ui"];
                 });
                 resolvePending = resolve;
             });
-        settingListeners["minimax_h3_fast.show_true_ram.change"]({ detail: { value: true } });
+        settingListeners["shini_nodes.show_true_ram.change"]({ detail: { value: true } });
         assert.equal(pill.hidden, false);
         assert.ok(resolvePending, "expected in-flight fetch on re-enable");
-        settingListeners["minimax_h3_fast.show_true_ram.change"]({ detail: { value: false } });
+        settingListeners["shini_nodes.show_true_ram.change"]({ detail: { value: false } });
         assert.equal(aborted, true, "expected stop() to abort in-flight request");
         resolvePending({
             ok: true,
@@ -625,7 +625,7 @@ const statusExt = registered["minimax_h3_fast.status_ui"];
                 return { source: "cgroup_v2", real_bytes: 32 * GIB, cache_bytes: 10 * GIB, limit_bytes: 128 * GIB };
             },
         });
-        settingListeners["minimax_h3_fast.show_true_ram.change"]({ detail: { value: true } });
+        settingListeners["shini_nodes.show_true_ram.change"]({ detail: { value: true } });
         await new Promise((r) => setTimeout(r, 0));
         assert.equal(pill.children[2].textContent, "32.0/128G");
 
@@ -648,16 +648,16 @@ const statusExt = registered["minimax_h3_fast.status_ui"];
                 },
             });
         };
-        settingListeners["minimax_h3_fast.show_true_ram.change"]({ detail: { value: false } });
-        settingListeners["minimax_h3_fast.show_true_ram.change"]({ detail: { value: true } });
+        settingListeners["shini_nodes.show_true_ram.change"]({ detail: { value: false } });
+        settingListeners["shini_nodes.show_true_ram.change"]({ detail: { value: true } });
         resolveStaleRes({
             ok: true,
             status: 200,
             json: () => new Promise((resolve) => { resolveStaleJson = resolve; }),
         });
         await new Promise((r) => setTimeout(r, 0));
-        settingListeners["minimax_h3_fast.show_true_ram.change"]({ detail: { value: false } });
-        settingListeners["minimax_h3_fast.show_true_ram.change"]({ detail: { value: true } });
+        settingListeners["shini_nodes.show_true_ram.change"]({ detail: { value: false } });
+        settingListeners["shini_nodes.show_true_ram.change"]({ detail: { value: true } });
         assert.equal(callIdx, 2, "immediate re-enable must trigger a fresh poll rather than being dropped");
         await new Promise((r) => setTimeout(r, 0));
         resolveStaleJson({ source: "cgroup_v2", real_bytes: 99 * GIB, cache_bytes: 1 * GIB, limit_bytes: 128 * GIB });
@@ -668,8 +668,8 @@ const statusExt = registered["minimax_h3_fast.status_ui"];
         globalThis.__MINIMAX_TEST_API__.fetchApi = async () => {
             throw new Error("connection refused");
         };
-        settingListeners["minimax_h3_fast.show_true_ram.change"]({ detail: { value: false } });
-        settingListeners["minimax_h3_fast.show_true_ram.change"]({ detail: { value: true } });
+        settingListeners["shini_nodes.show_true_ram.change"]({ detail: { value: false } });
+        settingListeners["shini_nodes.show_true_ram.change"]({ detail: { value: true } });
         await new Promise((r) => setTimeout(r, 0));
         assert.equal(pill.dataset.stale, "true", "expected stale flag on network error");
         assert.match(pill.title, /stale \(reconnecting\.\.\.\)/);
@@ -681,8 +681,8 @@ const statusExt = registered["minimax_h3_fast.status_ui"];
                 return { source: "cgroup_v2", real_bytes: 20 * GIB, cache_bytes: 8 * GIB, limit_bytes: 128 * GIB };
             },
         });
-        settingListeners["minimax_h3_fast.show_true_ram.change"]({ detail: { value: false } });
-        settingListeners["minimax_h3_fast.show_true_ram.change"]({ detail: { value: true } });
+        settingListeners["shini_nodes.show_true_ram.change"]({ detail: { value: false } });
+        settingListeners["shini_nodes.show_true_ram.change"]({ detail: { value: true } });
         await new Promise((r) => setTimeout(r, 0));
         assert.equal(pill.dataset.stale, undefined, "expected stale flag cleared on recovery");
         assert.equal(pill.children[2].textContent, "20.0/128G");

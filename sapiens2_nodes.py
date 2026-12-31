@@ -789,7 +789,7 @@ class Sapiens2SegFast(io.ComfyNode):
         return io.Schema(
             node_id="Sapiens2SegFast",
             display_name="Sapiens2 Body-Part Seg (Fast)",
-            category="mask/minimax",
+            category="shini/mask",
             has_intermediate_output=True,
             search_aliases=["sapiens", "sapiens2", "body part", "clothes", "garment", "segment"],
             inputs=[

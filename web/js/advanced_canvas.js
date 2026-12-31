@@ -182,7 +182,7 @@ function applyAdvancedCanvas(node, advancedNames) {
 }
 
 app.registerExtension({
-    name: "minimax_h3_fast.advanced_canvas",
+    name: "shini_nodes.advanced_canvas",
     async beforeRegisterNodeDef(nodeType, nodeData) {
         if (!OUR_NODES.has(nodeData?.name)) return;
         const advancedNames = collectAdvancedNames(nodeData);

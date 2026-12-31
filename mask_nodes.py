@@ -1766,7 +1766,7 @@ class MaskPrepFast(io.ComfyNode):
         return io.Schema(
             node_id="MaskPrepFast",
             display_name="Prep Mask (Fast 1-ch)",
-            category="mask/minimax",
+            category="shini/mask",
             has_intermediate_output=True,
             inputs=[
                 io.AnyType.Input("mask", tooltip="Main edit mask to prepare (e.g. from Sapiens2)."),
@@ -2095,7 +2095,7 @@ class MaskVideoPreviewFast(io.ComfyNode):
         return io.Schema(
             node_id="MaskVideoPreviewFast",
             display_name="Mask Video Preview (Fast)",
-            category="mask/minimax",
+            category="shini/mask",
             is_output_node=True,
             inputs=[
                 io.Mask.Input("mask", optional=True, tooltip="Mask to preview as a colored overlay or black-and-white video (optional when mask_path is wired)."),

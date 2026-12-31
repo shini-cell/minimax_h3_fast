@@ -73,7 +73,7 @@ function notify(summary, detail, severity = "info") {
         toast.add({ severity, summary, detail, life: 4500 });
         return;
     }
-    console.info(`[minimax_h3_fast] ${summary}: ${detail}`);
+    console.info(`[shini_nodes] ${summary}: ${detail}`);
 }
 
 function collectGraphNodes(rootGraph, out = [], visited = new Set()) {
@@ -94,7 +94,7 @@ function collectGraphNodes(rootGraph, out = [], visited = new Set()) {
 
 async function clearMaskCache(scopeNodeName) {
     try {
-        const res = await api.fetchApi("/minimax_h3_fast/mask_cache/clear", {
+        const res = await api.fetchApi("/shini_nodes/mask_cache/clear", {
             method: "POST",
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({ node: scopeNodeName ?? null }),
@@ -125,7 +125,7 @@ async function clearMaskCache(scopeNodeName) {
 
 async function showMaskCacheInfo(nodeName) {
     try {
-        const res = await api.fetchApi("/minimax_h3_fast/mask_cache/stats");
+        const res = await api.fetchApi("/shini_nodes/mask_cache/stats");
         const data = await res.json().catch(() => ({}));
         if (!res.ok) {
             notify("Mask Cache Error", data?.error || `HTTP ${res.status}`, "error");
@@ -199,7 +199,7 @@ function canDrawInsideBottomRight(node, ctx, nw, nh, pillW, pillH) {
 }
 
 app.registerExtension({
-    name: "minimax_h3_fast.mask_cache_ui",
+    name: "shini_nodes.mask_cache_ui",
     async beforeRegisterNodeDef(nodeType, nodeData) {
         if (!CACHED_MASK_NODES.has(nodeData?.name)) return;
 

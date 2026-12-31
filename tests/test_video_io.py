@@ -279,7 +279,7 @@ def test_video_compare_node_execute_temp_output(
     schema = VideoCompareFilesFast.define_schema()
     assert schema.node_id == "VideoCompareFilesFast"
     assert schema.display_name == "Compare Video Files (Fast)"
-    assert schema.category == "video/minimax"
+    assert schema.category == "shini/video"
     assert schema.is_output_node is True
     assert [inp.id for inp in schema.inputs] == [
         "source_video_path",

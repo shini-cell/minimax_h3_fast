@@ -165,7 +165,7 @@ def register_ram_stats_routes() -> bool:
     if routes is None:
         return False
 
-    @routes.get("/minimax_h3_fast/ram_stats")
+    @routes.get("/shini_nodes/ram_stats")
     async def _minimax_ram_stats(request):
         return web.json_response(get_true_ram_stats())
 

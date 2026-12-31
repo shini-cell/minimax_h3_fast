@@ -789,7 +789,7 @@ class RFDetrAccessoryFast(io.ComfyNode):
         return io.Schema(
             node_id="RFDetrAccessoryFast",
             display_name="RF-DETR Accessory Protect (Fast)",
-            category="mask/minimax",
+            category="shini/mask",
             has_intermediate_output=True,
             search_aliases=["rfdetr", "rf-detr", "accessory", "glasses", "hat", "glove", "protect"],
             inputs=[

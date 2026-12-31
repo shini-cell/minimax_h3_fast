@@ -285,10 +285,10 @@ def test_sam3_schema_epoch_and_ram_cache_clear_hook(tmp_path):
     import importlib
     import sys
 
-    if "minimax_h3_fast" not in sys.modules:
-        pytest.skip("minimax_h3_fast package not loaded")
-    pkg = importlib.import_module("minimax_h3_fast")
-    pkg_cache = importlib.import_module("minimax_h3_fast._mask_cache")
+    if "shini_nodes" not in sys.modules:
+        pytest.skip("shini_nodes package not loaded")
+    pkg = importlib.import_module("shini_nodes")
+    pkg_cache = importlib.import_module("shini_nodes._mask_cache")
 
     cls = pkg.SAM3_DetectFast
     assert cls.define_schema().has_intermediate_output is True
@@ -482,7 +482,7 @@ def test_mask_cache_clear_route_empty_json_falls_back_to_query_node(monkeypatch)
         async def json(self):
             return {}
 
-    resp, status = asyncio.run(routes_map[("POST", "/minimax_h3_fast/mask_cache/clear")](_FakeReq()))
+    resp, status = asyncio.run(routes_map[("POST", "/shini_nodes/mask_cache/clear")](_FakeReq()))
     assert status == 200
     assert cleared == ["Sapiens2SegFast"]
     assert resp == {"cleared": "Sapiens2SegFast"}
@@ -517,7 +517,7 @@ def test_get_cache_root_uses_user_dir_not_temp(monkeypatch, tmp_path):
     temp_dir = tmp_path / "temp"
     monkeypatch.setattr(folder_paths, "get_user_directory", lambda: str(user_dir))
     monkeypatch.setattr(folder_paths, "get_temp_directory", lambda: str(temp_dir))
-    assert get_cache_root() == str(user_dir / "minimax_mask_cache")
+    assert get_cache_root() == str(user_dir / "shini_mask_cache")
 
 
 def test_pmk1_rejects_huge_or_negative_shape_and_u8_raw_target_frames(tmp_path):

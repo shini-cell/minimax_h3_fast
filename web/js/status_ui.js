@@ -200,7 +200,7 @@ function canDrawInsideBottomRight(node, ctx, nw, nh, pillW, pillH) {
 }
 
 app.registerExtension({
-    name: "minimax_h3_fast.status_ui",
+    name: "shini_nodes.status_ui",
     async beforeRegisterNodeDef(nodeType, nodeData) {
         const name = nodeData?.name;
         const isPill = PILL_STATUS_NODES.has(name);

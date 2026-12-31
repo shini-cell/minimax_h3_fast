@@ -604,7 +604,7 @@ function toggleAllPlaceholders(show) {
 }
 
 app.registerExtension({
-    name: "minimax_h3_fast.preview_toggle",
+    name: "shini_nodes.preview_toggle",
     async beforeRegisterNodeDef(nodeType, nodeData) {
         if (!PREVIEW_NODES.has(nodeData?.name)) return;
 

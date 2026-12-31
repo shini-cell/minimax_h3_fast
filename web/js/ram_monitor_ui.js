@@ -1,7 +1,7 @@
 import { app } from "../../../scripts/app.js";
 import { api } from "../../../scripts/api.js";
 
-const SETTING_ID = "minimax_h3_fast.show_true_ram";
+const SETTING_ID = "shini_nodes.show_true_ram";
 const STYLE_ID = "minimax-ram-monitor-css";
 const POLL_MS = 2000;
 const GIB = 1024 * 1024 * 1024;
@@ -113,7 +113,7 @@ function mountWidget(el) {
 }
 
 app.registerExtension({
-    name: "minimax_h3_fast.ram_monitor_ui",
+    name: "shini_nodes.ram_monitor_ui",
     settings: [
         {
             id: SETTING_ID,
@@ -156,7 +156,7 @@ app.registerExtension({
             const timeoutId = ctrl ? setTimeout(() => ctrl.abort(), 5000) : null;
             try {
                 const fetchOpts = ctrl ? { cache: "no-store", signal: ctrl.signal } : { cache: "no-store" };
-                const res = await api.fetchApi("/minimax_h3_fast/ram_stats", fetchOpts);
+                const res = await api.fetchApi("/shini_nodes/ram_stats", fetchOpts);
                 if (!enabled || myGen !== pollGen || ctrl?.signal.aborted) return;
                 if (!res.ok) {
                     markStale();

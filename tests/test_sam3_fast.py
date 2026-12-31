@@ -128,7 +128,7 @@ _install_fallback_stubs()
 
 def _load_plugin():
     _install_fallback_stubs()
-    pkg_name = "minimax_h3_fast"
+    pkg_name = "shini_nodes"
     if pkg_name in sys.modules and hasattr(sys.modules[pkg_name], "SAM3_DetectFast"):
         return sys.modules[pkg_name]
     spec = importlib.util.spec_from_file_location(
@@ -514,7 +514,7 @@ def test_sam3_fast_disk_cache(tmp_path, monkeypatch):
     assert called_frames == [0, 2, 3]
     assert len(gpu_loads) == 1
     assert out1.shape == (6, 64, 64)
-    assert list((tmp_path / "cache" / "minimax_mask_cache" / "SAM3_DetectFast").glob("*.pmk"))
+    assert list((tmp_path / "cache" / "shini_mask_cache" / "SAM3_DetectFast").glob("*.pmk"))
 
     # Warm hit across RAM-cache reset + different input res/batch_size
     called_frames.clear()

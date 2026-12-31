@@ -970,7 +970,7 @@ class MiniMaxH3StreamDecodeSave(io.ComfyNode):
         return io.Schema(
             node_id="MiniMaxH3StreamDecodeSave",
             display_name="MiniMax H3 Stream Decode & Save",
-            category="video/minimax",
+            category="shini/video",
             is_output_node=True,
             inputs=[
                 io.Latent.Input("samples", tooltip="Generated video latent to decode."),

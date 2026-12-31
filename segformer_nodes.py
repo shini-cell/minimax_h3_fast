@@ -497,7 +497,7 @@ class SegFormerClothesFast(io.ComfyNode):
         return io.Schema(
             node_id="SegFormerClothesFast",
             display_name="SegFormer Clothes (Fast)",
-            category="mask/minimax",
+            category="shini/mask",
             has_intermediate_output=True,
             search_aliases=["segformer", "clothes", "garment", "fashion", "segment"],
             inputs=[
