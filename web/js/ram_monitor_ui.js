@@ -28,6 +28,13 @@ function levelForPct(pct) {
     return "ok";
 }
 
+function supportsCache(data) {
+    if (!data) return false;
+    const src = data.source;
+    if (src === "cgroup_v2" || src === "cgroup_v1" || src === "proc_meminfo") return true;
+    return (Number(data.cache_bytes) || 0) > 0;
+}
+
 function buildTooltip(data) {
     const lines = [];
     const real = data.real_bytes || 0;
@@ -35,7 +42,9 @@ function buildTooltip(data) {
     const cache = data.cache_bytes || 0;
     const pct = lim > 0 ? ` (${Math.round((real / lim) * 100)}%)` : "";
     lines.push(`Real RAM: ${fmtGiB(real)} / ${fmtGiB(lim)} GiB${pct}`);
-    lines.push(`Page cache (reclaimable): ${fmtGiB(cache)} GiB`);
+    if (supportsCache(data)) {
+        lines.push(`Page cache (reclaimable): ${fmtGiB(cache)} GiB`);
+    }
     const b = data.breakdown;
     if (b) {
         if ("anon_bytes" in b) {
@@ -64,7 +73,7 @@ function appendMeterRow(parent, labelText, kind) {
     label.textContent = labelText;
 
     const track = document.createElement("span");
-    track.className = "mm-ram__track";
+    track.className = `mm-ram__track mm-ram__track--${kind}`;
     const fill = document.createElement("span");
     fill.className = `mm-ram__fill mm-ram__fill--${kind}`;
     track.appendChild(fill);
@@ -180,8 +189,14 @@ app.registerExtension({
                 ui.realRow.val.textContent =
                     lim > 0 ? `${fmtGiB(real)}/${fmtGiB(lim)}G` : `${fmtGiB(real)}G`;
 
-                ui.cacheRow.fill.style.transform = `scaleX(${cacheFrac.toFixed(4)})`;
-                ui.cacheRow.val.textContent = `${fmtGiB(cache)}G`;
+                const hasCache = supportsCache(data);
+                if (hasCache) {
+                    delete ui.wrap.dataset.noCache;
+                    ui.cacheRow.fill.style.transform = `scaleX(${cacheFrac.toFixed(4)})`;
+                    ui.cacheRow.val.textContent = `${fmtGiB(cache)}G`;
+                } else {
+                    ui.wrap.dataset.noCache = "true";
+                }
 
                 lastTooltip = buildTooltip(data);
                 ui.wrap.title = lastTooltip;

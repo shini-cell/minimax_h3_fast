@@ -1,4 +1,4 @@
-# shini_nodes (`v4.13.0`)
+# shini_nodes (`v4.13.1`)
 
 Fast, low-RAM ComfyUI custom nodes for **zero-prompt garment/accessory masking**, **streaming video I/O**, and **MiniMax H3 generation & inpainting**. Zero ComfyUI core edits required.
 

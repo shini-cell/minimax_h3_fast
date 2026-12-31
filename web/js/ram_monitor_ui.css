@@ -57,6 +57,12 @@
     display: none;
 }
 
+.mm-ram[data-no-cache="true"] .mm-ram__label--cache,
+.mm-ram[data-no-cache="true"] .mm-ram__track--cache,
+.mm-ram[data-no-cache="true"] .mm-ram__val--cache {
+    display: none;
+}
+
 .mm-ram.is-fixed {
     position: fixed;
     bottom: 8px;

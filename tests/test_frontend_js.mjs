@@ -685,8 +685,23 @@ const statusExt = registered["shini_nodes.status_ui"];
         settingListeners["shini_nodes.show_true_ram.change"]({ detail: { value: true } });
         await new Promise((r) => setTimeout(r, 0));
         assert.equal(pill.dataset.stale, undefined, "expected stale flag cleared on recovery");
+        assert.equal(pill.dataset.noCache, undefined, "expected cache row visible on Linux cgroup_v2");
         assert.equal(pill.children[2].textContent, "20.0/128G");
         assert.doesNotMatch(pill.title, /stale/);
+
+        // Windows psutil (cache_bytes=0) hides Cache row and omits Page cache tooltip line
+        globalThis.__MINIMAX_TEST_API__.fetchApi = async () => ({
+            ok: true,
+            status: 200,
+            async json() {
+                return { source: "psutil", real_bytes: 12 * GIB, cache_bytes: 0, limit_bytes: 32 * GIB };
+            },
+        });
+        settingListeners["shini_nodes.show_true_ram.change"]({ detail: { value: false } });
+        settingListeners["shini_nodes.show_true_ram.change"]({ detail: { value: true } });
+        await new Promise((r) => setTimeout(r, 0));
+        assert.equal(pill.dataset.noCache, "true", "expected cache row hidden on Windows psutil");
+        assert.doesNotMatch(pill.title, /Page cache/);
     } finally {
         globalThis.setInterval = origSetInterval;
         globalThis.clearInterval = origClearInterval;
