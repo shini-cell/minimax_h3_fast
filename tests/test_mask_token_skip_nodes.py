@@ -608,3 +608,61 @@ def test_compacted_layout_proxy_passed_and_restored():
         assert "minimax_h3_layout" not in to_absent
 
     mp.run_outer(_sample)
+
+
+def test_inplace_reconstruction_and_cooldown_skips_cache_write():
+    cur_delta = [1.0]
+    dm = _DummyDiffusionModel(num_blocks=6)
+    dm.blocks = nn.ModuleList([_RecordingBlock(delta_fn=lambda x, to: cur_delta[0]) for _ in range(6)])
+    mp = apply_mask_token_skip(
+        _DummyModelPatcher(dm),
+        enable=True,
+        warmup_steps=1,
+        cooldown_steps=1,
+        start_block=1,
+        end_block_offset=2,
+        dilate_patches=0,
+        min_seq_len=0,
+        max_active_ratio=0.90,
+    )
+    segments = [(0, 16, "text"), (16, 144, "video")]
+    layout = _DummyLayout(segments, (16, 2, 16, 16, 0))
+    mod_segments = [(0, 16, 1), (16, 144, 0)]
+    dm_mask = torch.zeros((1, 1, 2, 16, 16), dtype=torch.float32)
+    dm_mask[0, 0, 0, 0:4, 0:4] = 1.0
+    sigmas = torch.tensor([1.0, 0.8, 0.5, 0.0])  # 3 steps: 0=warmup, 1=pruned, 2=cooldown
+
+    def _sample():
+        h0 = torch.arange(144 * 8, dtype=torch.float32).reshape(144, 8) * 1e-3
+        # Step 0 (warmup, delta=1.0): populates res_cache with +3.0 middle residual
+        cur_delta[0] = 1.0
+        mp.run_step(h0, layout, mod_segments, denoise_mask=dm_mask, sigma_v=1.0, sample_sigmas=sigmas)
+        assert dm.blocks[2].seen_lens[-1] == 144
+
+        # Step 1 (pruned, delta=5.0): active & text get 6*5=30.0, frozen get prefix(5)+cached(3)+suffix(10)=18.0
+        cur_delta[0] = 5.0
+        out1 = mp.run_step(h0, layout, mod_segments, denoise_mask=dm_mask, sigma_v=0.8, sample_sigmas=sigmas)
+        assert dm.blocks[2].seen_lens[-1] == 64
+        assert torch.allclose(out1[:16] - h0[:16], torch.full((16, 8), 30.0))
+        vid_diff = out1[16:] - h0[16:]
+        # Exactly 48 active rows got +30.0, 80 frozen rows got +18.0
+        is_active = torch.isclose(vid_diff[:, 0], torch.tensor(30.0))
+        is_frozen = torch.isclose(vid_diff[:, 0], torch.tensor(18.0))
+        assert int(is_active.sum().item()) == 48
+        assert int(is_frozen.sum().item()) == 80
+
+        # Step 2 (cooldown, delta=100.0): runs full 144, skips cache write
+        cur_delta[0] = 100.0
+        out2 = mp.run_step(h0, layout, mod_segments, denoise_mask=dm_mask, sigma_v=0.5, sample_sigmas=sigmas)
+        assert dm.blocks[2].seen_lens[-1] == 144
+        assert torch.allclose(out2 - h0, torch.full((144, 8), 600.0))
+
+        # Verify cooldown did NOT overwrite cache: a hypothetical pruned step at step 1 sees cached +15.0 on
+        # previously-active rows and +3.0 on frozen rows (never +300.0 from cooldown).
+        cur_delta[0] = 2.0
+        out_check = mp.run_step(h0, layout, mod_segments, denoise_mask=dm_mask, sigma_v=0.8, sample_sigmas=sigmas)
+        assert dm.blocks[2].seen_lens[-1] == 64
+        frozen_diff = (out_check[16:] - h0[16:])[is_frozen]
+        assert torch.allclose(frozen_diff, torch.full_like(frozen_diff, 2.0 + 3.0 + 4.0))
+
+    mp.run_outer(_sample)

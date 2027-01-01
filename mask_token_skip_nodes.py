@@ -389,9 +389,10 @@ def apply_mask_token_skip(
         # so RefDrop meta_hi -> meta_low transitions within cond stay cache-hit while CFG>1 stays isolated.
         branch = tuple(transformer_options.get("cond_or_uncond", ()))
         vid_key = (branch, l_vid, latent_t, hp, wp)
+        is_cooldown = total_steps is not None and step_idx >= (total_steps - int(cooldown_steps))
         is_full_step = (
             step_idx < int(warmup_steps)
-            or step_idx >= (total_steps - int(cooldown_steps))
+            or is_cooldown
             or vid_key not in state.res_cache
         )
 
@@ -465,29 +466,32 @@ def apply_mask_token_skip(
             h = _exec_block(block, i, h, t_emb, mod_segments, rope_freqs, layout, transformer_options, blocks_replace)
 
         if is_full_step:
-            x_in_vid = h[va:vb].detach().clone()
-            x_in_refs: list[tuple[int, int, tuple, torch.Tensor]] = []
-            if prune_ref_video:
-                payload = state.minimax_payload or {}
-                for ref_i, (ra, rb, rhp, rwp) in enumerate(
-                    identify_ref_video_spans(layout.segments, payload.get("refs"), latent_t)
-                ):
-                    x_in_refs.append((ra, rb, (branch, ref_i, rb - ra, latent_t, rhp, rwp), h[ra:rb].detach().clone()))
+            if is_cooldown:
+                for i in range(s_blk, e_blk):
+                    block = dm.blocks[i]
+                    comfy.model_prefetch.prefetch_queue_pop(prefetch_queue, device, block, malloc_scope="block")
+                    h = _exec_block(block, i, h, t_emb, mod_segments, rope_freqs, layout, transformer_options, blocks_replace)
+            else:
+                x_in_vid = h[va:vb].detach().clone()
+                x_in_refs: list[tuple[int, int, tuple, torch.Tensor]] = []
+                if prune_ref_video:
+                    payload = state.minimax_payload or {}
+                    for ref_i, (ra, rb, rhp, rwp) in enumerate(
+                        identify_ref_video_spans(layout.segments, payload.get("refs"), latent_t)
+                    ):
+                        x_in_refs.append((ra, rb, (branch, ref_i, rb - ra, latent_t, rhp, rwp), h[ra:rb].detach().clone()))
 
-            for i in range(s_blk, e_blk):
-                block = dm.blocks[i]
-                comfy.model_prefetch.prefetch_queue_pop(prefetch_queue, device, block, malloc_scope="block")
-                h = _exec_block(block, i, h, t_emb, mod_segments, rope_freqs, layout, transformer_options, blocks_replace)
+                for i in range(s_blk, e_blk):
+                    block = dm.blocks[i]
+                    comfy.model_prefetch.prefetch_queue_pop(prefetch_queue, device, block, malloc_scope="block")
+                    h = _exec_block(block, i, h, t_emb, mod_segments, rope_freqs, layout, transformer_options, blocks_replace)
 
-            with _pause_malloc_graph():
-                state.res_cache[vid_key] = (h[va:vb] - x_in_vid).detach().to(torch.bfloat16)
-                for ra, rb, rkey, x_in_r in x_in_refs:
-                    state.ref_res_cache[rkey] = (h[ra:rb] - x_in_r).detach().to(torch.bfloat16)
-            del x_in_vid, x_in_refs
+                with _pause_malloc_graph():
+                    state.res_cache[vid_key] = (h[va:vb] - x_in_vid).detach().to(torch.bfloat16)
+                    for ra, rb, rkey, x_in_r in x_in_refs:
+                        state.ref_res_cache[rkey] = (h[ra:rb] - x_in_r).detach().to(torch.bfloat16)
+                del x_in_vid, x_in_refs
         else:
-            x0_vid = h[va:vb].detach().clone()
-            x0_refs = [(ra, rb, rkey, r_idx, h[ra:rb].detach().clone()) for ra, rb, rkey, r_idx in ref_meta]
-
             keep_idx, span_map = build_compaction_indices(layout.segments, pruned_spans, device)
             h_c = h.index_select(0, keep_idx)
             rope_c = rope_freqs.index_select(1, keep_idx)
@@ -517,42 +521,40 @@ def apply_mask_token_skip(
                 else:
                     transformer_options["minimax_h3_layout"] = prev_layout
 
-            h_full = torch.empty_like(h)
             for a, b, _kind in layout.segments:
                 if (a, b) not in pruned_spans:
                     ca, cb = span_map[(a, b)]
-                    h_full[a:b] = h_c[ca:cb]
+                    h[a:b].copy_(h_c[ca:cb])
 
-            # Reconstruct target video & refresh active rows in residual cache
+            # Refresh active residual rows against pre-middle h[va:vb], then reconstruct video in-place
             v_idx = pruned_spans[(va, vb)]
             vca, vcb = span_map[(va, vb)]
             prev_res_vid = state.res_cache[vid_key]
-            h_vid = x0_vid + prev_res_vid.to(h.dtype)
-            h_vid.index_copy_(0, v_idx, h_c[vca:vcb])
-            h_full[va:vb] = h_vid
+            h_vid = h[va:vb]
             with _pause_malloc_graph():
                 prev_res_vid.index_copy_(
                     0,
                     v_idx,
-                    (h_c[vca:vcb] - x0_vid.index_select(0, v_idx)).detach().to(prev_res_vid.dtype),
+                    (h_c[vca:vcb] - h_vid.index_select(0, v_idx)).detach().to(prev_res_vid.dtype),
                 )
+            h_vid.add_(prev_res_vid)
+            h_vid.index_copy_(0, v_idx, h_c[vca:vcb])
 
-            # Reconstruct pruned ref_video spans & refresh active rows
-            for ra, rb, rkey, r_idx, x0_r in x0_refs:
+            # Refresh active residual rows & reconstruct pruned ref_video spans in-place
+            for ra, rb, rkey, r_idx in ref_meta:
                 rca, rcb = span_map[(ra, rb)]
                 prev_res_r = state.ref_res_cache[rkey]
-                h_r = x0_r + prev_res_r.to(h.dtype)
-                h_r.index_copy_(0, r_idx, h_c[rca:rcb])
-                h_full[ra:rb] = h_r
+                h_r = h[ra:rb]
                 with _pause_malloc_graph():
                     prev_res_r.index_copy_(
                         0,
                         r_idx,
-                        (h_c[rca:rcb] - x0_r.index_select(0, r_idx)).detach().to(prev_res_r.dtype),
+                        (h_c[rca:rcb] - h_r.index_select(0, r_idx)).detach().to(prev_res_r.dtype),
                     )
+                h_r.add_(prev_res_r)
+                h_r.index_copy_(0, r_idx, h_c[rca:rcb])
 
-            h = h_full
-            del h_c, rope_c, x0_vid, x0_refs
+            del h_c, rope_c
 
         # Suffix blocks [e_blk .. num_blocks - 1]: always 100% tokens
         for i in range(e_blk, num_blocks):
