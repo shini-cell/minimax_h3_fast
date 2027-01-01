@@ -563,16 +563,16 @@ def vit16_seam_lift_torch(
 def vit_seam_lift_v2_torch(
     images: torch.Tensor,
     mask: torch.Tensor | None = None,
-    deadzone: float = 1.03,
-    full_excess_16: float = 1.25,
-    excess_span_32: float = 0.18,
+    deadzone: float = 1.08,
+    full_excess_16: float = 1.35,
+    excess_span_32: float = 0.14,
     radius16: int = 6,
     tau16: float = 0.055,
     passes16: int = 2,
     seam_smooth: float = 0.25,
     radius32: int = 8,
-    tau32: float = 0.075,
-    passes32: int = 1,
+    tau32: float = 0.09,
+    passes32: int = 2,
     min_active_boundary_px: int = 256,
 ) -> torch.Tensor:
     """Adaptive per-frame excess-gated, mask-scoped ViT-16 + DiT-32 seam lifter for [F, H, W, C]."""
@@ -729,6 +729,13 @@ def vit_seam_lift_v2_torch(
                 arr[:, :, 32 + d : last_b + d + 1 : 32, :].sub_(corr, alpha=weight)
             elif n_b > 1:
                 arr[:, :, 32 + d : last_b - 32 + d + 1 : 32, :].sub_(corr[:, :, :-1, :], alpha=weight)
+
+    # Pass B: re-measure 32px seams POST-Pass-A so residual 32px grid isn't masked by raw p=16 energy.
+    if passes32 > 0:
+        y_post = 0.299 * x[..., 0] + 0.587 * x[..., 1] + 0.114 * x[..., 2]
+        _, s32_x = _axis_gates(y_post, m_f32)
+        _, s32_y = _axis_gates(y_post.transpose(1, 2), m_t)
+        s32_x_max, s32_y_max = torch.stack([s32_x.max(), s32_y.max()]).tolist()
 
     for _ in range(max(0, int(passes32))):
         if s32_x_max > 0.0:
