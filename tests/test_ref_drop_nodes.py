@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+import pytest
 import torch
 
 from ref_drop_nodes import MiniMaxH3RefDropSchedule, schedule_ref_drop
@@ -68,9 +69,9 @@ def test_split_preserves_image_ref_and_does_not_mutate_input():
     out = schedule_ref_drop(cond, drop_at_percent=0.61, keep_ref_images=True)
     assert len(out) == 2
 
-    # High-noise entry keeps full refs
+    # High-noise entry keeps full refs (half-open split nudged by 1e-4 to avoid exact-boundary double-batching)
     assert out[0][1]["start_percent"] == 0.0
-    assert out[0][1]["end_percent"] == 0.61
+    assert out[0][1]["end_percent"] == pytest.approx(0.61 - 1e-4)
     assert [b["kind"] for b in out[0][1]["minimax_refs"]] == ["video", "image", "audio"]
 
     # Low-noise entry drops video ref, keeps image & audio refs
@@ -109,7 +110,8 @@ def test_intersects_existing_timestep_range():
     )
     out_mid = schedule_ref_drop(cond_mid, drop_at_percent=0.61)
     assert len(out_mid) == 2
-    assert (out_mid[0][1]["start_percent"], out_mid[0][1]["end_percent"]) == (0.2, 0.61)
+    assert out_mid[0][1]["start_percent"] == 0.2
+    assert out_mid[0][1]["end_percent"] == pytest.approx(0.61 - 1e-4)
     assert "minimax_refs" in out_mid[0][1]
     assert (out_mid[1][1]["start_percent"], out_mid[1][1]["end_percent"]) == (0.61, 0.8)
     assert "minimax_refs" not in out_mid[1][1]
@@ -168,3 +170,56 @@ def test_node_schema_and_execute():
     out = res[0]
     assert len(out) == 2
     assert [b["kind"] for b in out[1][1]["minimax_refs"]] == ["image", "audio"]
+
+
+def test_exact_boundary_matches_exactly_one_entry_under_discrete_flow():
+    """Verify ComfyUI ModelSamplingDiscreteFlow(shift=12.0) inclusive sigma bounds never double-batch."""
+    shift = 12.0
+    timesteps = 1000
+
+    def _time_snr_shift(alpha: float, t: float) -> float:
+        return alpha * t / (1.0 + (alpha - 1.0) * t)
+
+    def _percent_to_sigma(p: float) -> float:
+        if p <= 0.0:
+            return 1.0
+        if p >= 1.0:
+            return 0.0
+        return _time_snr_shift(shift, 1.0 - p)
+
+    # Discrete 1000-step flow sigma table (exact float32 match to ModelSamplingDiscreteFlow.set_parameters)
+    sigmas_table = _time_snr_shift(shift, torch.arange(1, timesteps + 1, dtype=torch.float32) / timesteps)
+
+    cond = _make_cond(_sample_refs())
+    for split in (0.25, 0.40, 0.50, 0.60, 0.75, 0.80):
+        scheduled = schedule_ref_drop(cond, drop_at_percent=split, keep_ref_images=True, enable=True)
+        assert len(scheduled) == 2
+        intervals = [
+            (_percent_to_sigma(entry[1]["start_percent"]), _percent_to_sigma(entry[1]["end_percent"]))
+            for entry in scheduled
+        ]
+        for steps in (4, 5, 6, 8, 10):
+            # 1. Exact uniform percent steps: p = k / steps (directly lands on 0.25, 0.40, 0.50, 0.60, 0.75, 0.80)
+            uniform_sigmas = torch.tensor([_percent_to_sigma(k / steps) for k in range(steps)], dtype=torch.float32)
+            # 2. ComfyUI simple_scheduler sigmas over 1000-step discrete float32 table
+            ss = len(sigmas_table) / steps
+            simple_sigmas = torch.stack([sigmas_table[-(1 + int(x * ss))] for x in range(steps)])
+
+            for label, step_sigmas in (("uniform", uniform_sigmas), ("simple", simple_sigmas)):
+                for step_i, sig in enumerate(step_sigmas):
+                    # ComfyUI get_area_and_mult inclusive test: timestep_end <= sigma <= timestep_start
+                    matched = [
+                        idx for idx, (t_start, t_end) in enumerate(intervals)
+                        if not (sig > t_start or sig < t_end)
+                    ]
+                    assert len(matched) == 1, (
+                        f"{label} steps={steps} split={split} step={step_i} sigma={sig.item()!r}: matched={matched}"
+                    )
+
+
+def test_degenerate_upstream_interval_passthrough():
+    for start_p, end_p in ((0.5, 0.5), (0.8, 0.3)):
+        cond = _make_cond(_sample_refs(), start_percent=start_p, end_percent=end_p)
+        out = schedule_ref_drop(cond, drop_at_percent=0.61, enable=True)
+        assert len(out) == 1
+        assert out[0] is cond[0]

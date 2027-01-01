@@ -53,9 +53,14 @@ def schedule_ref_drop(
 
         orig_start = float(meta.get("start_percent", 0.0))
         orig_end = float(meta.get("end_percent", 1.0))
+        if orig_start >= orig_end:
+            out.append(entry)
+            continue
 
         hi_start = orig_start
         hi_end = min(orig_end, split)
+        if hi_end == split:
+            hi_end = min(orig_end, split - 1e-4)
         if hi_start < hi_end:
             meta_hi = dict(meta)
             meta_hi["start_percent"] = hi_start
