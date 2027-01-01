@@ -330,7 +330,7 @@ def _exec_block(block, i, h, t_emb, mod_segments, rope_freqs, layout, transforme
 def apply_mask_token_skip(
     model,
     *,
-    enable: bool = False,
+    enable: bool = True,
     warmup_steps: int = 1,
     cooldown_steps: int = 1,
     start_block: int = 1,
@@ -609,7 +609,7 @@ class MiniMaxH3MaskTokenSkip(io.ComfyNode):
                 ),
                 io.Boolean.Input(
                     "enable",
-                    default=False,
+                    default=True,
                     tooltip="Enable mask-aware token skipping. False returns model untouched.",
                 ),
                 io.Int.Input(
@@ -617,6 +617,7 @@ class MiniMaxH3MaskTokenSkip(io.ComfyNode):
                     default=1,
                     min=1,
                     max=4,
+                    advanced=True,
                     tooltip="Full-token initial steps to populate the residual cache.",
                 ),
                 io.Int.Input(
@@ -624,6 +625,7 @@ class MiniMaxH3MaskTokenSkip(io.ComfyNode):
                     default=1,
                     min=0,
                     max=3,
+                    advanced=True,
                     tooltip="Full-token final steps for seam and detail refinement.",
                 ),
                 io.Int.Input(
@@ -631,6 +633,7 @@ class MiniMaxH3MaskTokenSkip(io.ComfyNode):
                     default=1,
                     min=0,
                     max=10,
+                    advanced=True,
                     tooltip="First DiT block eligible for compaction (blocks[0..start_block-1] stay 100%).",
                 ),
                 io.Int.Input(
@@ -638,6 +641,7 @@ class MiniMaxH3MaskTokenSkip(io.ComfyNode):
                     default=2,
                     min=0,
                     max=10,
+                    advanced=True,
                     tooltip="Trailing DiT blocks kept at 100% tokens (default 2 -> blocks[48, 49]).",
                 ),
                 io.Int.Input(
@@ -653,6 +657,7 @@ class MiniMaxH3MaskTokenSkip(io.ComfyNode):
                     min=0.0,
                     max=0.5,
                     step=0.01,
+                    advanced=True,
                     tooltip="Token is active when denoise_mask > threshold (0.0 preserves all soft feather edges).",
                 ),
                 io.Int.Input(
@@ -660,6 +665,7 @@ class MiniMaxH3MaskTokenSkip(io.ComfyNode):
                     default=0,
                     min=0,
                     max=8,
+                    advanced=True,
                     tooltip="Optional uniform background anchor stride (0 = off, 4 = ~6% sparse anchors).",
                 ),
                 io.Boolean.Input(
@@ -676,6 +682,7 @@ class MiniMaxH3MaskTokenSkip(io.ComfyNode):
                     min=0.20,
                     max=1.00,
                     step=0.05,
+                    advanced=True,
                     tooltip="Bypass pruning for the step when active video token ratio exceeds this value.",
                 ),
                 io.Int.Input(
@@ -684,6 +691,7 @@ class MiniMaxH3MaskTokenSkip(io.ComfyNode):
                     min=0,
                     max=65536,
                     step=64,
+                    advanced=True,
                     tooltip="Bypass pruning if S_full >= min_seq_len and compaction would drop S_pruned below it.",
                 ),
                 io.Mask.Input(
@@ -704,7 +712,7 @@ class MiniMaxH3MaskTokenSkip(io.ComfyNode):
     def execute(
         cls,
         model,
-        enable: bool = False,
+        enable: bool = True,
         warmup_steps: int = 1,
         cooldown_steps: int = 1,
         start_block: int = 1,

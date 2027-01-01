@@ -156,11 +156,14 @@ def test_node_schema_and_execute():
     input_ids = [inp.id for inp in schema.inputs]
     assert input_ids == ["conditioning", "enable", "drop_at_percent", "keep_ref_images"]
     defaults = {inp.id: getattr(inp, "default", None) for inp in schema.inputs}
-    assert defaults["enable"] is True
+    assert defaults["enable"] is False
     assert defaults["drop_at_percent"] == 0.61
     assert defaults["keep_ref_images"] is True
 
     cond = _make_cond(_sample_refs())
+    res_default = MiniMaxH3RefDropSchedule.execute(conditioning=cond)
+    assert res_default[0] is cond
+
     res = MiniMaxH3RefDropSchedule.execute(
         conditioning=cond,
         enable=True,

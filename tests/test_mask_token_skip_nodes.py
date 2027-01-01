@@ -367,7 +367,7 @@ def test_node_schema_and_execute():
     assert schema.node_id == "MiniMaxH3MaskTokenSkip"
     assert schema.category == "shini/minimax"
     defaults = {inp.id: getattr(inp, "default", None) for inp in schema.inputs}
-    assert defaults["enable"] is False
+    assert defaults["enable"] is True
     assert defaults["warmup_steps"] == 1
     assert defaults["cooldown_steps"] == 1
     assert defaults["start_block"] == 1
@@ -378,9 +378,24 @@ def test_node_schema_and_execute():
     assert defaults["prune_ref_video"] is True
     assert defaults["min_seq_len"] == 12228
 
+    advanced_ids = {inp.id for inp in schema.inputs if getattr(inp, "advanced", False)}
+    assert advanced_ids == {
+        "warmup_steps",
+        "cooldown_steps",
+        "start_block",
+        "end_block_offset",
+        "mask_threshold",
+        "anchor_stride",
+        "max_active_ratio",
+        "min_seq_len",
+    }
+
     mp = _DummyModelPatcher(_DummyDiffusionModel())
-    out = MiniMaxH3MaskTokenSkip.execute(model=mp, enable=False)
-    assert out[0] is mp
+    out_off = MiniMaxH3MaskTokenSkip.execute(model=mp, enable=False)
+    assert out_off[0] is mp
+    out_default = MiniMaxH3MaskTokenSkip.execute(model=mp)
+    assert out_default[0] is not mp
+    assert out_default[0].cloned is True
 
 
 @pytest.mark.parametrize(

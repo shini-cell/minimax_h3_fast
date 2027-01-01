@@ -103,7 +103,7 @@ class MiniMaxH3RefDropSchedule(io.ComfyNode):
                 ),
                 io.Boolean.Input(
                     "enable",
-                    default=True,
+                    default=False,
                     tooltip="Toggle ref-drop scheduling. False passes conditioning through bit-identically.",
                 ),
                 io.Float.Input(
@@ -136,7 +136,7 @@ class MiniMaxH3RefDropSchedule(io.ComfyNode):
     def execute(
         cls,
         conditioning: list,
-        enable: bool = True,
+        enable: bool = False,
         drop_at_percent: float = 0.61,
         keep_ref_images: bool = True,
     ) -> io.NodeOutput:
