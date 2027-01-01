@@ -18,6 +18,17 @@ _DIFFUSION_WRAPPER_KEY = "shini_mask_token_skip"
 _OUTER_WRAPPER_KEY = "shini_mask_token_skip_reset"
 _SPARK_BLOCK_ALIGN = 64
 _VIDEO_REF_KINDS = ("video", "video_audio")
+_AUTO_DILATE_PIXEL_THRESHOLD = 1_600_000
+_LATENT_SPATIAL_STRIDE = 16
+
+
+def resolve_dilate_patches(dilate_patches: int, lat_h: int, lat_w: int) -> int:
+    """Resolve dilate_patches (0 = auto: 1 for <=1.6MP, 2 for >1.6MP; >=1 = explicit)."""
+    d = int(dilate_patches)
+    if d >= 1:
+        return d
+    pixel_area = (int(lat_h) * _LATENT_SPATIAL_STRIDE) * (int(lat_w) * _LATENT_SPATIAL_STRIDE)
+    return 1 if pixel_area <= _AUTO_DILATE_PIXEL_THRESHOLD else 2
 
 
 def _pause_malloc_graph():
@@ -310,10 +321,10 @@ def apply_mask_token_skip(
     cooldown_steps: int = 1,
     start_block: int = 1,
     end_block_offset: int = 2,
-    dilate_patches: int = 1,
+    dilate_patches: int = 0,
     mask_threshold: float = 0.0,
     anchor_stride: int = 0,
-    prune_ref_video: bool = False,
+    prune_ref_video: bool = True,
     max_active_ratio: float = 0.80,
     min_seq_len: int = 12228,
     context_mask: torch.Tensor | None = None,
@@ -386,13 +397,14 @@ def apply_mask_token_skip(
         ref_meta: list[tuple[int, int, tuple, torch.Tensor]] = []
 
         if not is_full_step:
+            eff_dilate = resolve_dilate_patches(dilate_patches, lat_h, lat_w)
             active_3d = build_active_mask_3d(
                 state.denoise_mask,
                 latent_t,
                 lat_h,
                 lat_w,
                 mask_threshold=mask_threshold,
-                dilate_patches=dilate_patches,
+                dilate_patches=eff_dilate,
                 anchor_stride=anchor_stride,
                 context_mask=context_mask,
                 device=device,
@@ -586,10 +598,10 @@ class MiniMaxH3MaskTokenSkip(io.ComfyNode):
                 ),
                 io.Int.Input(
                     "dilate_patches",
-                    default=1,
+                    default=0,
                     min=0,
                     max=2,
-                    tooltip="2D spatial dilation in 32x32 px DiT patches (1 = 32 px seam halo).",
+                    tooltip="2D spatial dilation in 32x32 px DiT patches. 0 = auto (1 for <=1.6MP, 2 for >1.6MP); >=1 = explicit ring count.",
                 ),
                 io.Float.Input(
                     "mask_threshold",
@@ -608,7 +620,7 @@ class MiniMaxH3MaskTokenSkip(io.ComfyNode):
                 ),
                 io.Boolean.Input(
                     "prune_ref_video",
-                    default=False,
+                    default=True,
                     tooltip="Also skip background tokens in <Video 1> ref stream (never prunes <Picture 1>).",
                 ),
                 io.Float.Input(
@@ -650,10 +662,10 @@ class MiniMaxH3MaskTokenSkip(io.ComfyNode):
         cooldown_steps: int = 1,
         start_block: int = 1,
         end_block_offset: int = 2,
-        dilate_patches: int = 1,
+        dilate_patches: int = 0,
         mask_threshold: float = 0.0,
         anchor_stride: int = 0,
-        prune_ref_video: bool = False,
+        prune_ref_video: bool = True,
         max_active_ratio: float = 0.80,
         min_seq_len: int = 12228,
         context_mask: torch.Tensor | None = None,

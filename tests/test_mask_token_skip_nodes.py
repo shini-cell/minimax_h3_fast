@@ -14,6 +14,7 @@ from mask_token_skip_nodes import (
     build_active_mask_3d,
     compact_mod_segments,
     identify_ref_video_spans,
+    resolve_dilate_patches,
 )
 
 
@@ -322,11 +323,66 @@ def test_node_schema_and_execute():
     assert defaults["cooldown_steps"] == 1
     assert defaults["start_block"] == 1
     assert defaults["end_block_offset"] == 2
-    assert defaults["dilate_patches"] == 1
+    assert defaults["dilate_patches"] == 0
     assert defaults["mask_threshold"] == 0.0
-    assert defaults["prune_ref_video"] is False
+    assert defaults["anchor_stride"] == 0
+    assert defaults["prune_ref_video"] is True
     assert defaults["min_seq_len"] == 12228
 
     mp = _DummyModelPatcher(_DummyDiffusionModel())
     out = MiniMaxH3MaskTokenSkip.execute(model=mp, enable=False)
     assert out[0] is mp
+
+
+@pytest.mark.parametrize(
+    ("dilate_patches", "lat_h", "lat_w", "expected"),
+    [
+        (0, 58, 104, 1),   # 928x1664 = 1.54 MP -> auto 1
+        (0, 68, 120, 2),   # 1088x1920 = 2.09 MP -> auto 2
+        (1, 68, 120, 1),   # explicit 1 at 2.0 MP overrides auto
+        (2, 58, 104, 2),   # explicit 2 at 1.5 MP overrides auto
+    ],
+)
+def test_resolve_dilate_patches_auto_and_explicit(dilate_patches, lat_h, lat_w, expected):
+    assert resolve_dilate_patches(dilate_patches, lat_h, lat_w) == expected
+
+
+@pytest.mark.parametrize(
+    ("dilate_patches", "lat_h", "lat_w", "expected_pruned_len"),
+    [
+        (0, 58, 104, 64),   # 1.54 MP auto->1: 4x4 -> 6x6=36 + 16 text = 52 -> aligned 64
+        (0, 68, 120, 128),  # 2.09 MP auto->2: 4x4 -> 8x8=64 + 16 text = 80 -> aligned 128
+        (1, 68, 120, 64),   # 2.09 MP explicit 1 overrides auto -> aligned 64
+        (2, 58, 104, 128),  # 1.54 MP explicit 2 overrides auto -> aligned 128
+    ],
+)
+def test_apply_mask_token_skip_auto_dilate_end_to_end(dilate_patches, lat_h, lat_w, expected_pruned_len):
+    dm = _DummyDiffusionModel(num_blocks=6)
+    mp = apply_mask_token_skip(
+        _DummyModelPatcher(dm),
+        enable=True,
+        warmup_steps=1,
+        cooldown_steps=0,
+        start_block=1,
+        end_block_offset=2,
+        dilate_patches=dilate_patches,
+        min_seq_len=0,
+        max_active_ratio=0.90,
+    )
+    hp, wp = lat_h // 2, lat_w // 2
+    l_vid = hp * wp
+    s_full = 16 + l_vid
+    segments = [(0, 16, "text"), (16, s_full, "video")]
+    layout = _DummyLayout(segments, (16, 1, lat_h, lat_w, 0))
+    mod_segments = [(0, 16, 1), (16, s_full, 0)]
+    dm_mask = torch.zeros((1, 1, 1, lat_h, lat_w), dtype=torch.float32)
+    dm_mask[0, 0, 0, 20:28, 20:28] = 1.0  # 4x4 interior patches
+    sigmas = torch.tensor([1.0, 0.5, 0.0])
+
+    def _sample():
+        h0 = torch.zeros((s_full, 8), dtype=torch.float32)
+        mp.run_step(h0, layout, mod_segments, denoise_mask=dm_mask, sigma_v=1.0, sample_sigmas=sigmas)
+        mp.run_step(h0, layout, mod_segments, denoise_mask=dm_mask, sigma_v=0.5, sample_sigmas=sigmas)
+        assert dm.blocks[2].seen_lens[-1] == expected_pruned_len
+
+    mp.run_outer(_sample)
