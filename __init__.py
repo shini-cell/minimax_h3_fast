@@ -536,6 +536,7 @@ from .rfdetr_nodes import RFDetrAccessoryFast
 from .foreground_gate_nodes import ForegroundGateFast
 from .stream_decode import MiniMaxH3StreamDecodeSave
 from .inpaint_latent_nodes import MiniMaxH3InpaintLatentFast
+from .ref_drop_nodes import MiniMaxH3RefDropSchedule
 
 
 from ._ram_stats import register_ram_stats_routes
@@ -562,6 +563,7 @@ class MiniMaxH3FastExtension(ComfyExtension):
             ForegroundGateFast,
             MiniMaxH3StreamDecodeSave,
             MiniMaxH3InpaintLatentFast,
+            MiniMaxH3RefDropSchedule,
         ]
 
 
