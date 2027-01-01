@@ -1,4 +1,4 @@
-# shini_nodes (`v4.13.2`)
+# shini_nodes (`v4.17.1`)
 
 Fast, low-RAM ComfyUI custom nodes for **zero-prompt garment/accessory masking**, **streaming video I/O**, and **MiniMax H3 generation & inpainting**. Zero ComfyUI core edits required.
 
@@ -16,6 +16,10 @@ Measured on RTX 5090 & RTX 2060 Super (`1.5 MP` `928×1664`).
 | **Latent mask prep VRAM** (`MiniMaxH3InpaintLatentFast` vs `MVEx`) | `536.4 MiB` VRAM | **`12.6 MiB`** VRAM | **`42.5×` lower VRAM** |
 | **`RF-DETR` inference** (`81f`, batched `fp16` vs `fp32`, 2060S) | `3.39s` | **`1.63s`** | **`2.08×` faster** (`~0.33s` on 5090) |
 | **Foreground video decode RAM** (`1008px uint8` vs 4K `float32`) | Full 4K `float32` | Capped `1008px uint8` | **`~14.5×` less RAM** (`~4×` on 1080p) |
+| **`MiniMaxH3MaskTokenSkip`** (`1.5 MP`, `90f` / `209f` 2-win, `Spark 0.9`) | `56s` / `166s` | **`39s` / `100s`** | **`1.44×` / `1.66×` faster** (`SSIM 0.9131`) |
+| **`MiniMaxH3MaskTokenSkip`** (`2.0 MP`, `90f` / `209f` 2-win, `auto` dilate) | `74s` / `210s` | **`45s` / `127s`** | **`1.64×` / `1.65×` faster** (`28.4 GiB`, `ten_cloth +1.0%`) |
+| **`MiniMaxH3RefDropSchedule`** (`1.5 MP`, `4+2` / stacked w/ TokenSkip) | `56s` / `166s` | **`49s` / `151s`** (stacked: `32s` / `88s`) | **`1.14×` / `1.10×`** (stacked **`1.75×` / `1.89×`**) |
+| **`anti_brick_v2`** (`v2_adaptive` vs `v1`, `fast-motion clip` `1.5 MP crf=12`) | `b32 p95 1.402` / `46.0 dB` clean | **`b32 p95 1.219` / `67.5 dB` clean** | **`-0.183` `b32 p95`, `+21.5 dB` clean** (`2.1–2.9 ms/f`) |
 
 ### Repeat Runs & Tweaks (persistent cache vs re-running from scratch)
 
@@ -104,8 +108,17 @@ Single-node streaming replacement for `MVEx_MaskToLatentSpace` + `SetLatentNoise
 
 #### `MiniMaxH3StreamDecodeSave` — *MiniMax H3 Stream Decode & Save*
 Chunked VAE decoder, compositor, and `ffmpeg` encoder (`shini/video`) for Sol-VAE and stock MiniMax VAE.
-- Includes `pull_push` unmasked color matching and `flow_guided_linear_light` compositing (GPU Farnebäck optical flow + luminance deflicker) to prevent seam flicker and color drift.
+- Includes `pull_push` unmasked color matching, `flow_guided_linear_light` compositing (GPU Farnebäck optical flow + luminance deflicker), and adaptive mask-scoped `anti_brick_mode="v2_adaptive"` (`16px`+`32px` post-Pass-A seam lifting, zero-copy on clean frames; `v1` fallback).
 - Streams source video and `.rmk` masks from disk so full tensors aren't pinned during sampling.
+
+#### `MiniMaxH3MaskTokenSkip` — *MiniMax H3 Mask Token Skip*
+Residual-only mask-aware DiT token skipping (`shini/minimax`) that stacks with `H3SLAAttention` (`Spark 0.9`).
+- Drops frozen background tokens in middle DiT blocks (`blocks[1..47]`) across both target video and `<Video 1>` ref streams (never prunes `<Picture 1>`), keeping `noise_mask` garment-only.
+- Ships with verified `T3` defaults (`warmup=1`, `cooldown=1`, `prune_ref_video=True`, `anchor_stride=0`) and `dilate_patches=0` auto (`1` patch at `≤1.6 MP`, `2` patches at `>1.6 MP`).
+
+#### `MiniMaxH3RefDropSchedule` — *MiniMax H3 Ref Drop Schedule*
+Single-sampler `<Video 1>` reference-latent drop scheduler (`shini/minimax`).
+- Drops `<Video 1>` conditioning at `drop_at_percent` (e.g. `0.61` = 4+2 steps) while keeping `<Picture 1>` refs live; optionally stacks with `MiniMaxH3MaskTokenSkip` for maximum speed (`1.75×` / `1.89×`).
 
 </details>
 
@@ -146,8 +159,10 @@ Restart ComfyUI after cloning.
 - Optional: `rfdetr` (only for `RFDetrAccessoryFast`), `ultralytics` (only for `ForegroundGateFast`).
 
 <details>
-<summary><strong>Changelog Highlights (v3.0 – v4.13)</strong></summary>
+<summary><strong>Changelog Highlights (v3.0 – v4.17)</strong></summary>
 
+- **`v4.16.0`–`v4.17.1`:** Adaptive mask-scoped `anti_brick_v2` (`anti_brick_mode="v2_adaptive"`, post-Pass-A `s32` gate fix, `2.1–2.9 ms/f` on RTX 5090), auto-scaled `dilate_patches=0` (`1` @ `≤1.6 MP`, `2` @ `>1.6 MP`), and updated `T3` defaults on `MiniMaxH3MaskTokenSkip`.
+- **`v4.14.0`–`v4.15.0`:** Added `MiniMaxH3RefDropSchedule` (single-sampler `<Video 1>` ref drop) and `MiniMaxH3MaskTokenSkip` (residual-only mask-aware DiT token skipping stacking cleanly with `Spark 0.9`).
 - **`v4.13.0`:** Renamed package/repo/routes/caches from `minimax_h3_fast` to `shini_nodes` and organized categories under `shini/mask`, `shini/video`, `shini/minimax` (all `node_id`s unchanged for full workflow compatibility).
 - **`v4.12.0`:** Multi-person target lock in `ForegroundGateFast` (`other_people_mask`, `DINOv2-small` + torso-color ReID, newcomer probe, `sam3#661` empty-slot memory fix) and anti-bleed clamping in `MaskPrepFast`.
 - **`v4.11.0`–`v4.11.1`:** Top-bar Real RAM / Cache monitor and full RAM/VRAM lifecycle hardening.
