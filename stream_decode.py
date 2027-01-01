@@ -1278,7 +1278,7 @@ class MiniMaxH3StreamDecodeSave(io.ComfyNode):
                     default=True,
                     optional=True,
                     advanced=True,
-                    tooltip="Soften faint 16-pixel grid seams on fast motion before blending and encoding.",
+                    tooltip="Soften faint 16px/32px grid seams on fast motion before blending and encoding (mode set by anti_brick_mode).",
                 ),
                 io.Boolean.Input(
                     "use_gpu_codec",
