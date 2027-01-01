@@ -560,6 +560,187 @@ def vit16_seam_lift_torch(
     return x.clamp_(0.0, 1.0).to(images.dtype)
 
 
+def vit_seam_lift_v2_torch(
+    images: torch.Tensor,
+    mask: torch.Tensor | None = None,
+    deadzone: float = 1.03,
+    full_excess_16: float = 1.25,
+    excess_span_32: float = 0.18,
+    radius16: int = 6,
+    tau16: float = 0.055,
+    passes16: int = 2,
+    seam_smooth: float = 0.25,
+    radius32: int = 8,
+    tau32: float = 0.075,
+    passes32: int = 1,
+    min_active_boundary_px: int = 256,
+) -> torch.Tensor:
+    """Adaptive per-frame excess-gated, mask-scoped ViT-16 + DiT-32 seam lifter for [F, H, W, C]."""
+    if images.ndim != 4 or images.shape[0] == 0 or images.shape[1] < 32 or images.shape[2] < 32 or images.shape[3] < 3:
+        return images
+
+    img_f = images if images.dtype == torch.float32 else images.to(torch.float32)
+    y_f32 = 0.299 * img_f[..., 0] + 0.587 * img_f[..., 1] + 0.114 * img_f[..., 2]
+    m_f32 = mask.to(device=images.device, dtype=torch.float32) if mask is not None else None
+    m_t = m_f32.transpose(1, 2) if m_f32 is not None else None
+
+    d0 = float(deadzone)
+    span16 = max(1e-4, float(full_excess_16) - d0)
+    span32 = max(1e-4, float(excess_span_32))
+    min_px16 = float(min_active_boundary_px)
+    min_px32 = float(min_active_boundary_px // 2)
+
+    def _masked_mean(vals: torch.Tensor, m_sub: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        cnt = m_sub.sum(dim=(1, 2))
+        mean = (vals * m_sub).sum(dim=(1, 2)) / cnt.clamp_min(1.0)
+        return mean, cnt
+
+    def _axis_gates(y_arr: torch.Tensor, m_arr: torch.Tensor | None) -> tuple[torch.Tensor, torch.Tensor]:
+        w = int(y_arr.shape[2])
+        dy = (y_arr[:, :, 1:] - y_arr[:, :, :-1]).abs()
+        int_cols = (torch.arange(1, w, device=y_arr.device) % 16) != 0
+        dy_b16_all = dy[:, :, 15::16]
+        dy_b16_odd = dy[:, :, 15::32]
+        dy_b32 = dy[:, :, 31::32]
+        dy_int = dy[:, :, int_cols]
+        has_b32 = dy_b32.shape[2] > 0
+
+        if m_arr is not None:
+            m_pair = (torch.minimum(m_arr[:, :, :-1], m_arr[:, :, 1:]) > 0.5).to(y_arr.dtype)
+            mean_b16_all, cnt_b16_all = _masked_mean(dy_b16_all, m_pair[:, :, 15::16])
+            mean_b16_odd, _ = _masked_mean(dy_b16_odd, m_pair[:, :, 15::32])
+            mean_int, cnt_int = _masked_mean(dy_int, m_pair[:, :, int_cols])
+            if has_b32:
+                mean_b32, cnt_b32 = _masked_mean(dy_b32, m_pair[:, :, 31::32])
+            else:
+                mean_b32 = torch.zeros_like(mean_int)
+                cnt_b32 = torch.zeros_like(cnt_int)
+        else:
+            mean_b16_all = dy_b16_all.mean(dim=(1, 2))
+            mean_b16_odd = dy_b16_odd.mean(dim=(1, 2))
+            mean_int = dy_int.mean(dim=(1, 2))
+            mean_b32 = dy_b32.mean(dim=(1, 2)) if has_b32 else torch.zeros_like(mean_int)
+
+        denom = mean_int.clamp_min(1e-4)
+        r16_all = mean_b16_all / denom
+        r16_odd = mean_b16_odd / denom
+        r32 = (mean_b32 / denom) if has_b32 else torch.zeros_like(denom)
+
+        s16 = ((r16_all - d0) / span16).clamp(0.0, 1.0)
+        s32 = ((r32 - torch.maximum(r16_odd, torch.full_like(r16_odd, d0))) / span32).clamp(0.0, 1.0)
+
+        if m_arr is not None:
+            active16 = (cnt_b16_all >= min_px16) & (cnt_int > 0)
+            active32 = active16 & (cnt_b32 >= min_px32)
+            zeros = torch.zeros_like(s16)
+            s16 = torch.where(active16, s16, zeros)
+            s32 = torch.where(active32, s32, zeros)
+
+        return s16.view(-1, 1, 1, 1), s32.view(-1, 1, 1, 1)
+
+    s16_x, s32_x = _axis_gates(y_f32, m_f32)
+    s16_y, s32_y = _axis_gates(y_f32.transpose(1, 2), m_t)
+    s16_x_max, s32_x_max, s16_y_max, s32_y_max = (
+        torch.stack([s16_x.max(), s32_x.max(), s16_y.max(), s32_y.max()]).tolist()
+    )
+    if max(s16_x_max, s32_x_max, s16_y_max, s32_y_max) == 0.0:
+        return images
+
+    x = img_f.clone()
+    x_t = x.transpose(1, 2)
+
+    r16 = max(1, min(8, int(radius16)))
+    ramp16 = [1.0 - d / float(r16) for d in range(r16)]
+    inv_tau16_2 = 1.0 / max(1e-8, float(tau16) ** 2)
+    smooth_w = float(seam_smooth)
+
+    def _lift16_w(arr: torch.Tensor, s16: torch.Tensor, m_arr: torch.Tensor | None, is_pass2: bool) -> None:
+        w = int(arr.shape[2])
+        n_b = (w - 2) // 16
+        if n_b <= 0:
+            return
+        s16_eff = s16 * (s16 >= 0.5).to(arr.dtype) if is_pass2 else s16
+        last_b = n_b * 16
+        pl2 = arr[:, :, 14 : last_b - 1 : 16, :]
+        pl1 = arr[:, :, 15 : last_b : 16, :]
+        pr1 = arr[:, :, 16 : last_b + 1 : 16, :]
+        pr2 = arr[:, :, 17 : last_b + 2 : 16, :]
+        step = pr1 - pl1
+        excess = step - 0.5 * ((pl1 - pl2) + (pr2 - pr1))
+        gate = torch.exp(-step.abs().amax(dim=-1, keepdim=True).square() * inv_tau16_2)
+        corr = 0.5 * s16_eff * gate * excess
+        seam_active: torch.Tensor | None = None
+        if m_arr is not None:
+            seam_active = (
+                torch.maximum(m_arr[:, :, 15:last_b:16], m_arr[:, :, 16 : last_b + 1 : 16]) > 0.05
+            ).unsqueeze(-1).to(arr.dtype)
+            corr = corr * seam_active
+        for d, weight in enumerate(ramp16):
+            arr[:, :, 15 - d : last_b - d : 16, :].add_(corr, alpha=weight)
+            if last_b + d < w:
+                arr[:, :, 16 + d : last_b + d + 1 : 16, :].sub_(corr, alpha=weight)
+            elif n_b > 1:
+                arr[:, :, 16 + d : last_b - 16 + d + 1 : 16, :].sub_(corr[:, :, :-1, :], alpha=weight)
+        if smooth_w > 0.0:
+            sl = 0.25 * pl2 + 0.50 * pl1 + 0.25 * pr1
+            sr = 0.25 * pl1 + 0.50 * pr1 + 0.25 * pr2
+            alpha = smooth_w * s16_eff * (s16 >= 0.25).to(arr.dtype) * gate
+            if seam_active is not None:
+                alpha = alpha * seam_active
+            pl1.add_(alpha * (sl - pl1))
+            pr1.add_(alpha * (sr - pr1))
+
+    for p_idx in range(max(0, int(passes16))):
+        is_p2 = p_idx > 0
+        if s16_x_max > 0.0:
+            _lift16_w(x, s16_x, m_f32, is_pass2=is_p2)
+        if s16_y_max > 0.0:
+            _lift16_w(x_t, s16_y, m_t, is_pass2=is_p2)
+
+    # Pass B: wide-stencil 32px DiT seam lift (known ceiling: tau32=0.075 clips extreme steps >0.10;
+    # upgrade path is secondary HEVC beta/tC flatness gate).
+    r32 = max(1, min(16, int(radius32)))
+    ramp32 = [1.0 - d / float(r32) for d in range(r32)]
+    inv_tau32_2 = 1.0 / max(1e-8, float(tau32) ** 2)
+
+    def _lift32_w(arr: torch.Tensor, s32: torch.Tensor, m_arr: torch.Tensor | None) -> None:
+        w = int(arr.shape[2])
+        n_b = (w - 5) // 32
+        if n_b <= 0:
+            return
+        last_b = n_b * 32
+        slope_l = (arr[:, :, 30 : last_b - 1 : 32, :] - arr[:, :, 27 : last_b - 4 : 32, :]) / 3.0
+        slope_r = (arr[:, :, 36 : last_b + 5 : 32, :] - arr[:, :, 33 : last_b + 2 : 32, :]) / 3.0
+        expected = 0.5 * (slope_l + slope_r)
+        avg_l2 = 0.5 * (arr[:, :, 30 : last_b - 1 : 32, :] + arr[:, :, 31 : last_b : 32, :])
+        avg_r2 = 0.5 * (arr[:, :, 32 : last_b + 1 : 32, :] + arr[:, :, 33 : last_b + 2 : 32, :])
+        step_wide = avg_r2 - avg_l2
+        excess = step_wide - 2.0 * expected
+        gate = torch.exp(-step_wide.abs().amax(dim=-1, keepdim=True).square() * inv_tau32_2)
+        corr = 0.5 * s32 * gate * excess
+        if m_arr is not None:
+            seam_active_32 = (
+                torch.maximum(m_arr[:, :, 31:last_b:32], m_arr[:, :, 32 : last_b + 1 : 32]) > 0.05
+            ).unsqueeze(-1).to(arr.dtype)
+            corr = corr * seam_active_32
+        for d, weight in enumerate(ramp32):
+            arr[:, :, 31 - d : last_b - d : 32, :].add_(corr, alpha=weight)
+            if last_b + d < w:
+                arr[:, :, 32 + d : last_b + d + 1 : 32, :].sub_(corr, alpha=weight)
+            elif n_b > 1:
+                arr[:, :, 32 + d : last_b - 32 + d + 1 : 32, :].sub_(corr[:, :, :-1, :], alpha=weight)
+
+    for _ in range(max(0, int(passes32))):
+        if s32_x_max > 0.0:
+            _lift32_w(x, s32_x, m_f32)
+        if s32_y_max > 0.0:
+            _lift32_w(x_t, s32_y, m_t)
+
+    if m_f32 is not None:
+        x = torch.where((m_f32 > 0.05).unsqueeze(-1), x, img_f)
+    return x.clamp_(0.0, 1.0).to(images.dtype)
+
+
 def stream_decode_composite_save(
     vae,
     samples,
@@ -586,6 +767,7 @@ def stream_decode_composite_save(
     blend_mode: str = "laplacian_2band",
     blend_band_radius: int = 32,
     blend_hf_sharpness: float = 4.0,
+    anti_brick_mode: str = "v2_adaptive",
 ) -> tuple[str, int]:
     """Stream VAE decode blocks, optionally composite over source_video/source_video_path, and encode/mux MP4."""
     if codec not in ("h265-10bit", "h264-8bit"):
@@ -594,6 +776,8 @@ def stream_decode_composite_save(
         raise ValueError(f"Unsupported color_match_mode: {color_match_mode!r}")
     if blend_mode not in ("linear", "laplacian_2band", "flow_guided_linear_light"):
         raise ValueError(f"Unsupported blend_mode: {blend_mode!r}")
+    if anti_brick_mode not in ("v2_adaptive", "v1"):
+        raise ValueError(f"Unsupported anti_brick_mode: {anti_brick_mode!r}")
 
     latent = _unwrap_video_latent(samples)
     use_src_path = bool(source_video_path and str(source_video_path).strip())
@@ -658,6 +842,11 @@ def stream_decode_composite_save(
     t_total0 = time.perf_counter()
     t_dec = t_src = t_comp = t_enc = t_mux = 0.0
     out_w = out_h = 0
+
+    def _apply_anti_brick(blk: torch.Tensor, m_ab: torch.Tensor | None) -> torch.Tensor:
+        if anti_brick_mode == "v1":
+            return vit16_seam_lift_torch(blk)
+        return vit_seam_lift_v2_torch(blk, mask=m_ab)
 
     def _write_frames(out_blk: torch.Tensor) -> bool:
         nonlocal first_frame_u8, written, t_enc
@@ -810,10 +999,6 @@ def stream_decode_composite_save(
                         cnt = e - s
                         f0, f1 = decoded + s, decoded + e
                         blk_sub = block[s:e]
-                        if anti_brick:
-                            t_c0 = time.perf_counter()
-                            blk_sub = vit16_seam_lift_torch(blk_sub)
-                            t_comp += time.perf_counter() - t_c0
 
                         if do_composite:
                             t_s0 = time.perf_counter()
@@ -853,6 +1038,10 @@ def stream_decode_composite_save(
                                 ).squeeze(1)
 
                             m_clamped = m.clamp(0.0, 1.0)
+                            if anti_brick:
+                                t_c0 = time.perf_counter()
+                                blk_sub = _apply_anti_brick(blk_sub, m_clamped)
+                                t_comp += time.perf_counter() - t_c0
                             if use_flow:
                                 if flow_window is None:
                                     flow_window = StreamingFlowWindow()
@@ -865,9 +1054,14 @@ def stream_decode_composite_save(
                             elif not _composite_and_write(blk_sub, src, m_clamped):
                                 broken_pipe = True
                                 break
-                        elif not _write_frames(blk_sub):
-                            broken_pipe = True
-                            break
+                        else:
+                            if anti_brick:
+                                t_c0 = time.perf_counter()
+                                blk_sub = _apply_anti_brick(blk_sub, None)
+                                t_comp += time.perf_counter() - t_c0
+                            if not _write_frames(blk_sub):
+                                broken_pipe = True
+                                break
 
                     if broken_pipe:
                         break
@@ -1128,6 +1322,14 @@ class MiniMaxH3StreamDecodeSave(io.ComfyNode):
                     advanced=True,
                     tooltip="How tightly laplacian_2band switches high-frequency detail across the mask midpoint (higher = less ghosting).",
                 ),
+                io.Combo.Input(
+                    "anti_brick_mode",
+                    options=["v2_adaptive", "v1"],
+                    default="v2_adaptive",
+                    optional=True,
+                    advanced=True,
+                    tooltip="v2_adaptive gates 16px+32px seam lifting per frame and scopes to the edit mask (zero-copy on clean frames); v1 applies the unconditional 16px lifter.",
+                ),
             ],
             hidden=[io.Hidden.prompt, io.Hidden.extra_pnginfo],
             outputs=[io.String.Output(display_name="video_path", tooltip="Path to the saved MP4 video.")],
@@ -1160,6 +1362,7 @@ class MiniMaxH3StreamDecodeSave(io.ComfyNode):
         blend_mode: str = "flow_guided_linear_light",
         blend_band_radius: int = 32,
         blend_hf_sharpness: float = 4.0,
+        anti_brick_mode: str = "v2_adaptive",
     ) -> io.NodeOutput:
         t0 = time.perf_counter()
         latent = _unwrap_video_latent(samples)
@@ -1213,6 +1416,7 @@ class MiniMaxH3StreamDecodeSave(io.ComfyNode):
             blend_mode=blend_mode,
             blend_band_radius=blend_band_radius,
             blend_hf_sharpness=blend_hf_sharpness,
+            anti_brick_mode=anti_brick_mode,
         )
         dur = format_duration_short(time.perf_counter() - t0)
         sz = format_bytes_short(file_size_safe(out_path))

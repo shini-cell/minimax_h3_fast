@@ -22,6 +22,7 @@ from stream_decode import (
     iter_vae_decode_blocks,
     stream_decode_composite_save,
     vit16_seam_lift_torch,
+    vit_seam_lift_v2_torch,
 )
 
 
@@ -1410,7 +1411,7 @@ def test_stream_decode_closes_block_iter_early_and_on_error(tmp_path: Path, monk
     def _boom_write(*args, **kwargs):
         raise RuntimeError("pipe boom")
 
-    monkeypatch.setattr(sd, "vit16_seam_lift_torch", _boom_write)
+    monkeypatch.setattr(sd, "vit_seam_lift_v2_torch", _boom_write)
     with pytest.raises(RuntimeError, match="pipe boom"):
         stream_decode_composite_save(
             vae=vae,
@@ -1460,3 +1461,243 @@ def test_poly_kernel_cache_bounded_and_clears_on_global_hook(tmp_path: Path):
         assert len(fc._POLY_KERNEL_CACHE) == 0
     finally:
         fc._clear_poly_kernel_cache()
+
+
+def _luma_seam_ratios(t: torch.Tensor) -> tuple[float, float]:
+    """Return (r16_all, r32) averaged over x and y axes on luma."""
+    y = 0.299 * t[..., 0] + 0.587 * t[..., 1] + 0.114 * t[..., 2]
+
+    def _axis(a: torch.Tensor) -> tuple[float, float]:
+        w = a.shape[2]
+        dy = (a[:, :, 1:] - a[:, :, :-1]).abs()
+        int_cols = (torch.arange(1, w, device=a.device) % 16) != 0
+        denom = float(dy[:, :, int_cols].mean().clamp_min(1e-6))
+        r16 = float(dy[:, :, 15::16].mean()) / denom
+        r32 = float(dy[:, :, 31::32].mean()) / denom
+        return r16, r32
+
+    r16_x, r32_x = _axis(y)
+    r16_y, r32_y = _axis(y.transpose(1, 2))
+    return 0.5 * (r16_x + r16_y), 0.5 * (r32_x + r32_y)
+
+
+def _make_clean_frame(h: int = 128, w: int = 128, seed: int = 42) -> torch.Tensor:
+    g = torch.Generator().manual_seed(seed)
+    yy = torch.linspace(0.2, 0.7, h).view(1, h, 1, 1)
+    xx = torch.linspace(0.15, 0.65, w).view(1, 1, w, 1)
+    base = 0.5 * (yy + xx).expand(1, h, w, 3).clone()
+    # Natural smooth non-grid texture + subtle noise (b16 ≈ 1.00, b32 ≈ 1.00)
+    gx = torch.arange(w, dtype=torch.float32).view(1, 1, w, 1)
+    gy = torch.arange(h, dtype=torch.float32).view(1, h, 1, 1)
+    tex = 0.04 * torch.sin(gx * 0.27 + gy * 0.19) + 0.015 * torch.randn((1, h, w, 3), generator=g)
+    return (base + tex).clamp(0.0, 1.0)
+
+
+def _make_bricked_frame(h: int = 128, w: int = 128) -> torch.Tensor:
+    """Synthetic frame with 16px unpatchify steps + 2px-blurred 32px DiT jumps (r32 > r16_odd)."""
+    x = _make_clean_frame(h, w, seed=7)
+    # 16px crisp unpatchify steps
+    for b in range(16, w, 16):
+        x[:, :, b:, :] += 0.014
+    for b in range(16, h, 16):
+        x[:, b:, :, :] += 0.014
+    # 32px DiT 2x2-latent jumps blurred over 2px across the seam
+    for b in range(32, w, 32):
+        s = 0.044
+        x[:, :, b - 1, :] += 0.25 * s
+        x[:, :, b, :] += 0.75 * s
+        x[:, :, b + 1 :, :] += s
+    for b in range(32, h, 32):
+        s = 0.044
+        x[:, b - 1, :, :] += 0.25 * s
+        x[:, b, :, :] += 0.75 * s
+        x[:, b + 1 :, :, :] += s
+    return x.clamp(0.0, 1.0)
+
+
+def test_vit_seam_lift_v2_clean_frame_exact_identity():
+    x = _make_clean_frame(128, 128)
+    out = vit_seam_lift_v2_torch(x)
+    assert out is x or torch.equal(out, x)
+
+
+def test_vit_seam_lift_v2_reduces_16px_and_blurred_32px_grid():
+    x = _make_bricked_frame(128, 128)
+    r16_before, r32_before = _luma_seam_ratios(x)
+    out_v1 = vit16_seam_lift_torch(x)
+    out_v2 = vit_seam_lift_v2_torch(x)
+    r16_v1, r32_v1 = _luma_seam_ratios(out_v1)
+    r16_v2, r32_v2 = _luma_seam_ratios(out_v2)
+
+    assert out_v2.shape == x.shape and out_v2.dtype == x.dtype
+    assert torch.isfinite(out_v2).all() and out_v2.min() >= 0.0 and out_v2.max() <= 1.0
+    assert r32_v2 < r32_v1, f"Expected v2 to beat v1 on 32px seams: before={r32_before:.3f}, v1={r32_v1:.3f}, v2={r32_v2:.3f}"
+    assert r16_v2 <= r16_v1 + 0.02, f"Expected v2 to match/beat v1 on 16px seams: before={r16_before:.3f}, v1={r16_v1:.3f}, v2={r16_v2:.3f}"
+    assert r16_v2 < r16_before * 0.75
+
+
+def test_vit_seam_lift_v2_per_frame_isolation_in_batch():
+    clean = _make_clean_frame(128, 128)
+    bricked = _make_bricked_frame(128, 128)
+    batch = torch.cat([clean, bricked], dim=0)
+
+    out = vit_seam_lift_v2_torch(batch)
+    assert torch.equal(out[0], batch[0]), "Clean frame in mixed batch must be bit-identical"
+    r16_b, r32_b = _luma_seam_ratios(batch[1:2])
+    r16_a, r32_a = _luma_seam_ratios(out[1:2])
+    assert r16_a < r16_b * 0.75 and r32_a < r32_b * 0.75
+
+
+def test_vit_seam_lift_v2_mask_scoping_and_empty_mask_skip():
+    x = _make_bricked_frame(128, 128)
+    # Left 96px masked (m=1 -> >= 256 active B16_all px), right 32px unmasked (m=0)
+    mask = torch.zeros((1, 128, 128), dtype=torch.float32)
+    mask[:, :, :96] = 1.0
+
+    out = vit_seam_lift_v2_torch(x, mask=mask)
+    unmasked = mask <= 0.05
+    assert torch.equal(out[unmasked], x[unmasked]), "Unmasked pixels (m <= 0.05) must be bit-identical"
+    # Masked interior must be de-bricked
+    r16_before, r32_before = _luma_seam_ratios(x[:, :, :96, :])
+    r16_after, r32_after = _luma_seam_ratios(out[:, :, :96, :])
+    assert r16_after < r16_before * 0.75 and r32_after < r32_before * 0.75
+
+    # All-zero mask returns exact input tensor (zero copy)
+    zero_mask = torch.zeros_like(mask)
+    out_zero = vit_seam_lift_v2_torch(x, mask=zero_mask)
+    assert out_zero is x
+
+
+def test_vit_seam_lift_v2_unaligned_and_tiny_dims():
+    devices = [torch.device("cpu")]
+    if torch.cuda.is_available():
+        devices.append(torch.device("cuda"))
+    for dev in devices:
+        for h, w in [(16, 16), (32, 32), (34, 35), (37, 37), (66, 70), (70, 74)]:
+            x = torch.linspace(0.2, 0.8, w, device=dev).view(1, 1, w, 1).expand(2, h, w, 3).clone()
+            for b in range(16, w, 16):
+                x[:, :, b:, :] += 0.03
+            for b in range(32, w, 32):
+                x[:, :, b:, :] += 0.03
+            x = x.clamp(0.0, 1.0)
+            out = vit_seam_lift_v2_torch(x)
+            assert out.shape == x.shape and out.dtype == x.dtype and out.device == x.device
+            assert torch.isfinite(out).all() and float(out.min()) >= 0.0 and float(out.max()) <= 1.0
+
+
+def test_vit_seam_lift_v2_linear_ramp_zero_bias_at_32px():
+    # Pure linear horizontal ramp g*x with a small 32px step only in the top half so s32 fires,
+    # while the bottom half is a pure linear ramp across b=32 and b=64 -> zero excess bias there.
+    h, w = 128, 128
+    xx = torch.linspace(0.1, 0.7, w, dtype=torch.float32).view(1, 1, w, 1).expand(1, h, w, 3).clone()
+    x = xx.clone()
+    # Inject strong 32px step ONLY in top half (rows 0..63) so s32_x > 0
+    x[:, :64, 32:, :] += 0.06
+    x[:, :64, 64:, :] += 0.06
+    x = x.clamp(0.0, 1.0)
+
+    out = vit_seam_lift_v2_torch(x, passes16=0, passes32=1, excess_span_32=0.05)
+    # Bottom half (rows 72..120) is a pure linear ramp across b=32 and b=64 -> must be unchanged
+    diff_bottom = (out[:, 72:120, :, :] - x[:, 72:120, :, :]).abs().max().item()
+    assert diff_bottom < 1e-5, f"Linear ramp at 32px seam had non-zero bias: {diff_bottom}"
+
+
+def test_stream_decode_anti_brick_mode_schema_and_forwarding(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    import stream_decode as sd
+
+    schema = MiniMaxH3StreamDecodeSave.define_schema()
+    inputs = {inp.id: inp for inp in schema.inputs}
+    assert "anti_brick_mode" in inputs
+    assert inputs["anti_brick_mode"].default == "v2_adaptive"
+    assert getattr(inputs["anti_brick_mode"], "advanced", False) is True
+    assert getattr(inputs["anti_brick_mode"], "optional", False) is True
+
+    captured: dict = {}
+
+    def _fake_composite(**kwargs):
+        captured.update(kwargs)
+        return str(tmp_path / "out.mp4"), 0
+
+    monkeypatch.setattr(sd, "stream_decode_composite_save", _fake_composite)
+    monkeypatch.setattr(
+        MiniMaxH3StreamDecodeSave, "hidden", SimpleNamespace(prompt=None, extra_pnginfo=None)
+    )
+    fake_vae = SimpleNamespace(upscale_ratio=16)
+    MiniMaxH3StreamDecodeSave.execute(
+        samples={"samples": torch.zeros((1, 24, 2, 2, 2))},
+        vae=fake_vae,
+        fps=24.0,
+        anti_brick_mode="v1",
+    )
+    assert captured["anti_brick_mode"] == "v1"
+
+    vae, _ = _make_fake_sol_vae((0.5, 0.5, 0.5), block_frames=(4,))
+    with pytest.raises(ValueError, match="anti_brick_mode"):
+        stream_decode_composite_save(
+            vae=vae,
+            samples={"samples": torch.zeros((1, 24, 2, 2, 2))},
+            out_path=str(tmp_path / "bad_mode.mp4"),
+            fps=24.0,
+            anti_brick_mode="v99",
+        )
+
+
+def test_stream_decode_passes_clamped_mask_to_v2_before_composite(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    import stream_decode as sd
+
+    seen_masks: list[torch.Tensor | None] = []
+
+    def _spy_v2(images: torch.Tensor, mask: torch.Tensor | None = None, **kwargs):
+        seen_masks.append(None if mask is None else mask.detach().clone())
+        return images
+
+    monkeypatch.setattr(sd, "vit_seam_lift_v2_torch", _spy_v2)
+
+    vae, _ = _make_fake_sol_vae((0.6, 0.4, 0.5), block_frames=(4,))
+    z_vid = torch.zeros((1, 24, 2, 4, 4), dtype=torch.float32)  # 64x64, 4 frames
+    src = torch.full((4, 64, 64, 3), 0.3, dtype=torch.float32)
+    # Out-of-range mask values to verify clamping to [0, 1] before v2
+    raw_mask = torch.full((4, 64, 64), 1.5, dtype=torch.float32)
+    raw_mask[:, :, 32:] = -0.25
+
+    stream_decode_composite_save(
+        vae=vae,
+        samples={"samples": z_vid},
+        out_path=str(tmp_path / "comp_v2.mp4"),
+        fps=24.0,
+        codec="h264-8bit",
+        orig_frames=4,
+        source_video=src,
+        mask=raw_mask,
+        color_match=False,
+        anti_brick=True,
+        anti_brick_mode="v2_adaptive",
+        save_metadata=False,
+    )
+    assert len(seen_masks) == 1
+    m_passed = seen_masks[0]
+    assert m_passed is not None
+    assert tuple(m_passed.shape) == (4, 64, 64)
+    assert float(m_passed.min()) >= 0.0 and float(m_passed.max()) <= 1.0
+    assert float(m_passed[:, :, :32].mean()) == pytest.approx(1.0)
+    assert float(m_passed[:, :, 32:].mean()) == pytest.approx(0.0)
+
+    seen_masks.clear()
+    stream_decode_composite_save(
+        vae=vae,
+        samples={"samples": z_vid},
+        out_path=str(tmp_path / "raw_v2.mp4"),
+        fps=24.0,
+        codec="h264-8bit",
+        orig_frames=4,
+        source_video=None,
+        mask=None,
+        anti_brick=True,
+        anti_brick_mode="v2_adaptive",
+        save_metadata=False,
+    )
+    assert seen_masks == [None]
