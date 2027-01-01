@@ -9,6 +9,7 @@ import torch.nn as nn
 import comfy.patcher_extension
 from mask_token_skip_nodes import (
     MiniMaxH3MaskTokenSkip,
+    _pool_context_mask_to_grid,
     align_active_indices_to_block,
     apply_mask_token_skip,
     build_active_mask_3d,
@@ -218,7 +219,7 @@ def test_pruned_step_residual_reconstruction_and_double_block_replace():
     layout = _DummyLayout(segments, (16, 2, 16, 16, 0))
     mod_segments = [(0, 16, 1), (16, 144, torch.arange(128, dtype=torch.long))]
     dm_mask = torch.zeros((1, 1, 2, 16, 16), dtype=torch.float32)
-    dm_mask[0, 0, 0, 0:4, 0:4] = 1.0  # 4 active patches -> aligned with 16 text to 64 total (48 vid)
+    dm_mask[0, 0, 0, 0:4, 0:4] = 1.0  # 4 active patches -> dilate_patches=0 auto-dilates to 1 (9 active) -> aligned with 16 text to 64 total (48 vid)
     sigmas = torch.tensor([1.0, 0.8, 0.5, 0.0])
 
     replaced_lens: list[int] = []
@@ -332,6 +333,33 @@ def test_bypass_high_coverage_short_seq_and_outer_sample_cleanup():
 
     with pytest.raises(RuntimeError, match="simulated interrupt"):
         mp.run_outer(_sample_abort)
+
+    # Confirm finally: cleared res_cache (calling run_step directly past warmup without run_outer must run full)
+    mp.run_step(torch.zeros((144, 8)), layout, mod_segments, denoise_mask=dm_mask, sigma_v=0.5, sample_sigmas=sigmas)
+    assert dm.blocks[2].seen_lens[-1] == 144
+
+    # High active coverage bypasses pruning via max_active_ratio
+    dm_hi = _DummyDiffusionModel(num_blocks=6)
+    mp_hi = apply_mask_token_skip(
+        _DummyModelPatcher(dm_hi),
+        enable=True,
+        warmup_steps=1,
+        cooldown_steps=0,
+        start_block=1,
+        end_block_offset=2,
+        dilate_patches=1,
+        min_seq_len=0,
+        max_active_ratio=0.50,
+    )
+    dm_mask_big = torch.zeros((1, 1, 2, 16, 16), dtype=torch.float32)
+    dm_mask_big[0, 0, :, :12, :] = 1.0  # >75% active (> 0.50 max_active_ratio)
+
+    def _sample_big():
+        mp_hi.run_step(torch.zeros((144, 8)), layout, mod_segments, denoise_mask=dm_mask_big, sigma_v=1.0, sample_sigmas=sigmas)
+        mp_hi.run_step(torch.zeros((144, 8)), layout, mod_segments, denoise_mask=dm_mask_big, sigma_v=0.5, sample_sigmas=sigmas)
+        assert dm_hi.blocks[2].seen_lens[-1] == 144
+
+    mp_hi.run_outer(_sample_big)
 
 
 def test_node_schema_and_execute():
@@ -666,3 +694,71 @@ def test_inplace_reconstruction_and_cooldown_skips_cache_write():
         assert torch.allclose(frozen_diff, torch.full_like(frozen_diff, 2.0 + 3.0 + 4.0))
 
     mp.run_outer(_sample)
+
+
+def test_pool_context_mask_4d_layouts():
+    # latent_t=2 corresponds to 5 pixel frames (FRAME_PER_TOKEN = 1 + 4)
+    base = torch.zeros((5, 16, 16), dtype=torch.float32)
+    base[0, 0:4, 0:4] = 1.0
+    base[4, 12:16, 12:16] = 1.0
+    ref = _pool_context_mask_to_grid(base, latent_t=2, hp=8, wp=8, device=torch.device("cpu"))
+    assert ref is not None and tuple(ref.shape) == (2, 8, 8)
+
+    # [1, T, H, W], [T, 1, H, W], [T, H, W, 1], [T, H, W, 3]
+    for variant in (
+        base.unsqueeze(0),
+        base.unsqueeze(1),
+        base.unsqueeze(-1),
+        base.unsqueeze(-1).expand(5, 16, 16, 3),
+    ):
+        pooled = _pool_context_mask_to_grid(variant, latent_t=2, hp=8, wp=8, device=torch.device("cpu"))
+        assert pooled is not None
+        assert torch.equal(pooled, ref)
+
+    # Single-frame [1, H, W, 1] (latent_t=1) must use channel-last before batch-0
+    f1 = torch.zeros((1, 16, 16, 1), dtype=torch.float32)
+    f1[0, 0:4, 0:4, 0] = 1.0
+    pooled_f1 = _pool_context_mask_to_grid(f1, latent_t=1, hp=8, wp=8, device=torch.device("cpu"))
+    assert pooled_f1 is not None and tuple(pooled_f1.shape) == (1, 8, 8)
+    assert int(pooled_f1.sum().item()) == 4
+
+    # Ambiguous 4D shape returns None
+    assert _pool_context_mask_to_grid(torch.zeros((2, 3, 16, 16)), 2, 8, 8, torch.device("cpu")) is None
+
+
+def test_missing_sample_sigmas_still_prunes_with_cooldown():
+    dm = _DummyDiffusionModel(num_blocks=6)
+    mp = apply_mask_token_skip(
+        _DummyModelPatcher(dm),
+        enable=True,
+        warmup_steps=1,
+        cooldown_steps=1,
+        start_block=1,
+        end_block_offset=2,
+        dilate_patches=0,
+        min_seq_len=0,
+        max_active_ratio=0.90,
+    )
+    segments = [(0, 16, "text"), (16, 144, "video")]
+    layout = _DummyLayout(segments, (16, 2, 16, 16, 0))
+    mod_segments = [(0, 16, 1), (16, 144, 0)]
+    dm_mask = torch.zeros((1, 1, 2, 16, 16), dtype=torch.float32)
+    dm_mask[0, 0, 0, 0:4, 0:4] = 1.0
+
+    def _sample():
+        h0 = torch.zeros((144, 8), dtype=torch.float32)
+        mp.run_step(h0, layout, mod_segments, denoise_mask=dm_mask, sigma_v=1.0, sample_sigmas=None)
+        assert dm.blocks[2].seen_lens[-1] == 144
+        mp.run_step(h0, layout, mod_segments, denoise_mask=dm_mask, sigma_v=0.8, sample_sigmas=None)
+        assert dm.blocks[2].seen_lens[-1] == 64
+
+    mp.run_outer(_sample)
+
+
+def test_non_minimax_h3_model_raises_clear_value_error():
+    class _OtherDiffusionModel:
+        pass
+
+    mp = _DummyModelPatcher(_OtherDiffusionModel())
+    with pytest.raises(ValueError, match="MiniMaxH3MaskTokenSkip requires a MiniMax H3 model"):
+        apply_mask_token_skip(mp, enable=True)

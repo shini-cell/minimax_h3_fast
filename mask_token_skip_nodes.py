@@ -42,13 +42,13 @@ def _resolve_step_index(
     transformer_options: dict,
     sigma_v: float | None,
     fallback_counter: int,
-) -> tuple[int, int]:
+) -> tuple[int, int | None]:
     sample_sigmas = transformer_options.get("sample_sigmas")
     if sample_sigmas is not None and isinstance(sample_sigmas, torch.Tensor) and sample_sigmas.numel() >= 2 and sigma_v is not None:
         total_steps = int(sample_sigmas.numel()) - 1
         step_idx = int((sample_sigmas[:-1].float() - float(sigma_v)).abs().argmin().item())
         return step_idx, total_steps
-    return fallback_counter, max(fallback_counter + 1, 1)
+    return fallback_counter, None
 
 
 def _pool_context_mask_to_grid(
@@ -58,10 +58,17 @@ def _pool_context_mask_to_grid(
     wp: int,
     device: torch.device,
 ) -> torch.Tensor | None:
-    """Pool pixel-space MASK [T, H, W] (or [1, T, H, W]) causally to [latent_t, hp, wp] bool."""
+    """Pool pixel-space MASK [T, H, W] (or 4D [1,T,H,W] / [T,1,H,W] / [T,H,W,C]) causally to [latent_t, hp, wp] bool."""
     m = context_mask
     if m.ndim == 4:
-        m = m[0]
+        if m.shape[-1] in (1, 3, 4):
+            m = m[..., 0]
+        elif m.shape[0] == 1:
+            m = m[0]
+        elif m.shape[1] == 1:
+            m = m[:, 0]
+        else:
+            return None
     if m.ndim == 2:
         m = m.unsqueeze(0)
     if m.ndim != 3:
@@ -145,13 +152,19 @@ def align_active_indices_to_block(
     if need > n_inactive:
         return None
 
+    def _pick_uniform(cand: torch.Tensor, count: int) -> torch.Tensor:
+        n = int(cand.numel())
+        if n == count:
+            return cand
+        idx = (torch.arange(count, device=device) * (n - 1)) // max(1, count - 1)
+        return cand.index_select(0, idx)
+
     # Prefer 1-ring spatial neighbors of active tokens first for seam stability, then uniform strided fill.
     dil1 = F.max_pool2d(active_3d.float().unsqueeze(1), kernel_size=3, stride=1, padding=1).squeeze(1) > 0.5
     ring_candidates = torch.nonzero((dil1 & (~active_3d)).reshape(-1), as_tuple=False).reshape(-1)
     chosen: list[torch.Tensor] = []
     if ring_candidates.numel() >= need:
-        step = torch.linspace(0, ring_candidates.numel() - 1, steps=need, device=device).long()
-        chosen.append(ring_candidates.index_select(0, step))
+        chosen.append(_pick_uniform(ring_candidates, need))
     else:
         if ring_candidates.numel() > 0:
             chosen.append(ring_candidates)
@@ -162,8 +175,7 @@ def align_active_indices_to_block(
         other_candidates = torch.nonzero(other_mask, as_tuple=False).reshape(-1)
         if other_candidates.numel() < rem_need:
             return None
-        step = torch.linspace(0, other_candidates.numel() - 1, steps=rem_need, device=device).long()
-        chosen.append(other_candidates.index_select(0, step))
+        chosen.append(_pick_uniform(other_candidates, rem_need))
 
     merged = torch.cat([active_idx, *chosen], dim=0)
     merged, _ = torch.sort(merged)
@@ -337,7 +349,9 @@ def apply_mask_token_skip(
 
     m = model.clone()
     dm = m.get_model_object("diffusion_model")
-    orig_run_blocks = dm._run_blocks
+    orig_run_blocks = getattr(dm, "_run_blocks", None)
+    if orig_run_blocks is None:
+        raise ValueError("MiniMaxH3MaskTokenSkip requires a MiniMax H3 model")
     state = _TokenSkipState()
 
     def outer_sample_wrapper(executor, *args, **kwargs):
