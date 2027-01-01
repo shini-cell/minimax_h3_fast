@@ -280,13 +280,44 @@ def _install_comfy_stubs() -> None:
 
         for mod_name in (
             "comfy.audio",
-            "comfy.model_prefetch",
             "comfy.nested_tensor",
             "comfy.quant_ops",
         ):
             _ensure_mod(mod_name)
 
+        mp_mod = _ensure_mod("comfy.model_prefetch")
+        from contextlib import nullcontext as _nullcontext
+        mp_mod.pause_malloc_graph = lambda sync=False: _nullcontext()
+        mp_mod.make_prefetch_queue = lambda blocks, device, transformer_options: None
+        mp_mod.prefetch_queue_pop = lambda q, device, block, malloc_scope="block": None
+
+        pe_mod = _ensure_mod("comfy.patcher_extension")
+
+        class _WrappersMP:
+            OUTER_SAMPLE = ("outer_sample",)
+            DIFFUSION_MODEL = ("diffusion_model",)
+
+        pe_mod.WrappersMP = _WrappersMP
+
         _ensure_pkg("comfy.ldm")
+        _ensure_pkg("comfy.ldm.minimax")
+        mm_h3 = _ensure_mod("comfy.ldm.minimax.model")
+        mm_h3.FRAME_PER_TOKEN = (1, 4, 4, 4, 4)
+
+        def _mask_row_values(mask, latent_t, lat_h, lat_w):
+            m = torch.nn.functional.pad(
+                mask, (0, lat_w - mask.shape[-1], 0, lat_h - mask.shape[-2]), mode="replicate"
+            )
+            m = m.reshape(latent_t, lat_h // 2, 2, lat_w // 2, 2).amax(dim=(2, 4))
+            values = m.reshape(-1)
+            if bool((values >= 1.0 - 1e-3).all()):
+                return None
+            return values
+
+        mm_h3.mask_row_values = _mask_row_values
+        mm_h3.rope_rotation_table = lambda angles, dtype: torch.zeros(
+            (1, angles.shape[0], 1, 48, 2, 2), dtype=dtype, device=angles.device
+        )
         _ensure_pkg("comfy.ldm.sam3")
         det = _ensure_mod("comfy.ldm.sam3.detector")
         det.box_cxcywh_to_xyxy = lambda x: x
