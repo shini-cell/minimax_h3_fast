@@ -1536,6 +1536,48 @@ def test_vit_seam_lift_v2_reduces_16px_and_blurred_32px_grid():
     assert r16_v2 < r16_before * 0.75
 
 
+def test_vit_seam_lift_v2_post_pass_a_s32_remeasure_fires():
+    """When r16_odd >= r32 > deadzone before Pass A (initial s32 == 0), post-Pass-A re-measure still triggers Pass B."""
+    h, w = 128, 128
+    x = _make_clean_frame(h, w, seed=11)
+    # Strong crisp 16px steps at odd boundaries (16, 48, 80, 112) so initial r16_odd >= r32
+    for b in range(16, w, 32):
+        x[:, :, b:, :] += 0.036
+    for b in range(16, h, 32):
+        x[:, b:, :, :] += 0.036
+    # Blurred 32px DiT steps at even boundaries (32, 64, 96): 1-px jump is 0.5*s = 0.022 < 0.036
+    for b in range(32, w, 32):
+        s = 0.044
+        x[:, :, b - 1, :] += 0.25 * s
+        x[:, :, b, :] += 0.75 * s
+        x[:, :, b + 1 :, :] += s
+    for b in range(32, h, 32):
+        s = 0.044
+        x[:, b - 1, :, :] += 0.25 * s
+        x[:, b, :, :] += 0.75 * s
+        x[:, b + 1 :, :, :] += s
+    x = x.clamp(0.0, 1.0)
+
+    # Confirm precondition: r16_odd >= r32 > deadzone (1.08) on both axes -> initial s32 == 0
+    y = 0.299 * x[..., 0] + 0.587 * x[..., 1] + 0.114 * x[..., 2]
+    for arr in (y, y.transpose(1, 2)):
+        dy = (arr[:, :, 1:] - arr[:, :, :-1]).abs()
+        int_cols = (torch.arange(1, arr.shape[2]) % 16) != 0
+        denom = float(dy[:, :, int_cols].mean().clamp_min(1e-6))
+        r16_odd = float(dy[:, :, 15::32].mean()) / denom
+        r32 = float(dy[:, :, 31::32].mean()) / denom
+        assert r16_odd >= r32 > 1.08, f"Precondition failed: r16_odd={r16_odd:.3f}, r32={r32:.3f}"
+
+    out_pass_a_only = vit_seam_lift_v2_torch(x, passes32=0)
+    out_full = vit_seam_lift_v2_torch(x)
+
+    _, r32_a_only = _luma_seam_ratios(out_pass_a_only)
+    _, r32_full = _luma_seam_ratios(out_full)
+    assert r32_full < r32_a_only - 0.05, (
+        f"Expected Pass B to fire post-Pass-A and reduce 32px seams: pass_a_only={r32_a_only:.3f}, full={r32_full:.3f}"
+    )
+
+
 def test_vit_seam_lift_v2_per_frame_isolation_in_batch():
     clean = _make_clean_frame(128, 128)
     bricked = _make_bricked_frame(128, 128)

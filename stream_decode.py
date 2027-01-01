@@ -697,7 +697,7 @@ def vit_seam_lift_v2_torch(
         if s16_y_max > 0.0:
             _lift16_w(x_t, s16_y, m_t, is_pass2=is_p2)
 
-    # Pass B: wide-stencil 32px DiT seam lift (known ceiling: tau32=0.075 clips extreme steps >0.10;
+    # Pass B: wide-stencil 32px DiT seam lift (known ceiling: tau32=0.09 clips extreme steps >0.10;
     # upgrade path is secondary HEVC beta/tC flatness gate).
     r32 = max(1, min(16, int(radius32)))
     ramp32 = [1.0 - d / float(r32) for d in range(r32)]
@@ -731,7 +731,7 @@ def vit_seam_lift_v2_torch(
                 arr[:, :, 32 + d : last_b - 32 + d + 1 : 32, :].sub_(corr[:, :, :-1, :], alpha=weight)
 
     # Pass B: re-measure 32px seams POST-Pass-A so residual 32px grid isn't masked by raw p=16 energy.
-    if passes32 > 0:
+    if passes32 > 0 and passes16 > 0 and (s16_x_max > 0.0 or s16_y_max > 0.0):
         y_post = 0.299 * x[..., 0] + 0.587 * x[..., 1] + 0.114 * x[..., 2]
         _, s32_x = _axis_gates(y_post, m_f32)
         _, s32_y = _axis_gates(y_post.transpose(1, 2), m_t)
