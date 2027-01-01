@@ -27,13 +27,16 @@ class _DummyLayout:
 
 
 class _RecordingBlock(nn.Module):
-    def __init__(self, delta: float):
+    def __init__(self, delta: float = 1.0, delta_fn=None):
         super().__init__()
         self.delta = delta
+        self.delta_fn = delta_fn
         self.seen_lens: list[int] = []
+        self.seen_layouts: list = []
 
     def forward(self, x, t_emb, mod_segments, rope_freqs, transformer_options=None, attention=None):
         self.seen_lens.append(int(x.shape[0]))
+        self.seen_layouts.append(None if transformer_options is None else transformer_options.get("minimax_h3_layout"))
         assert rope_freqs.shape[1] == x.shape[0]
         # Verify mod_segments cover [0, S) contiguously
         cursor = 0
@@ -43,6 +46,8 @@ class _RecordingBlock(nn.Module):
                 assert row.shape[0] == b - a
             cursor = b
         assert cursor == x.shape[0]
+        if self.delta_fn is not None:
+            return x + self.delta_fn(x, transformer_options)
         return x + self.delta
 
 
@@ -90,12 +95,28 @@ class _DummyModelPatcher:
         outer = next(iter(self.wrappers[comfy.patcher_extension.WrappersMP.OUTER_SAMPLE].values()))
         return outer(fn)
 
-    def run_step(self, h, layout, mod_segments, *, denoise_mask, sigma_v, sample_sigmas, minimax_payload=None, patches_replace=None):
+    def run_step(
+        self,
+        h,
+        layout,
+        mod_segments,
+        *,
+        denoise_mask,
+        sigma_v,
+        sample_sigmas,
+        minimax_payload=None,
+        patches_replace=None,
+        extra_to: dict | None = None,
+    ):
         diff_wrap = next(iter(self.wrappers[comfy.patcher_extension.WrappersMP.DIFFUSION_MODEL].values()))
         run_blocks = self.object_patches["diffusion_model._run_blocks"]
-        to = {"sample_sigmas": sample_sigmas}
+        to = {}
+        if sample_sigmas is not None:
+            to["sample_sigmas"] = sample_sigmas
         if patches_replace is not None:
             to["patches_replace"] = patches_replace
+        if extra_to is not None:
+            to.update(extra_to)
 
         def _exec(_x, _ts, _ctx, _to, **_kw):
             return run_blocks(h, torch.zeros((2, 8)), mod_segments, layout, _to)
@@ -384,5 +405,206 @@ def test_apply_mask_token_skip_auto_dilate_end_to_end(dilate_patches, lat_h, lat
         mp.run_step(h0, layout, mod_segments, denoise_mask=dm_mask, sigma_v=1.0, sample_sigmas=sigmas)
         mp.run_step(h0, layout, mod_segments, denoise_mask=dm_mask, sigma_v=0.5, sample_sigmas=sigmas)
         assert dm.blocks[2].seen_lens[-1] == expected_pruned_len
+
+    mp.run_outer(_sample)
+
+
+def test_cfg_cond_uncond_residual_cache_isolation():
+    def _branch_delta(x, to):
+        branch = tuple((to or {}).get("cond_or_uncond", ()))
+        return 10.0 if branch == (1,) else 1.0
+
+    dm = _DummyDiffusionModel(num_blocks=6)
+    dm.blocks = nn.ModuleList([_RecordingBlock(delta_fn=_branch_delta) for _ in range(6)])
+    mp = apply_mask_token_skip(
+        _DummyModelPatcher(dm),
+        enable=True,
+        warmup_steps=1,
+        cooldown_steps=0,
+        start_block=1,
+        end_block_offset=2,
+        dilate_patches=0,
+        min_seq_len=0,
+        max_active_ratio=0.90,
+    )
+    segments = [(0, 16, "text"), (16, 144, "video")]
+    layout = _DummyLayout(segments, (16, 2, 16, 16, 0))
+    mod_segments = [(0, 16, 1), (16, 144, 0)]
+    dm_mask = torch.zeros((1, 1, 2, 16, 16), dtype=torch.float32)
+    dm_mask[0, 0, 0, 0:4, 0:4] = 1.0
+    sigmas = torch.tensor([1.0, 0.8, 0.5, 0.0])
+
+    def _sample():
+        h0 = torch.zeros((144, 8), dtype=torch.float32)
+        # Step 0 (warmup): populate separate caches for cond [0] (+1/block) and uncond [1] (+10/block)
+        out_c0 = mp.run_step(
+            h0, layout, mod_segments, denoise_mask=dm_mask, sigma_v=1.0, sample_sigmas=sigmas,
+            extra_to={"cond_or_uncond": [0], "uuids": ["cond-hi"]},
+        )
+        out_u0 = mp.run_step(
+            h0, layout, mod_segments, denoise_mask=dm_mask, sigma_v=1.0, sample_sigmas=sigmas,
+            extra_to={"cond_or_uncond": [1], "uuids": ["uncond-hi"]},
+        )
+        assert dm.blocks[2].seen_lens[-2:] == [144, 144]
+        assert torch.allclose(out_c0[16:], torch.full((128, 8), 6.0))
+        assert torch.allclose(out_u0[16:], torch.full((128, 8), 60.0))
+
+        # Step 1 (pruned): cond and uncond use their own isolated caches; changing uuids still cache-hits
+        out_c1 = mp.run_step(
+            h0, layout, mod_segments, denoise_mask=dm_mask, sigma_v=0.8, sample_sigmas=sigmas,
+            extra_to={"cond_or_uncond": [0], "uuids": ["cond-low"]},
+        )
+        out_u1 = mp.run_step(
+            h0, layout, mod_segments, denoise_mask=dm_mask, sigma_v=0.8, sample_sigmas=sigmas,
+            extra_to={"cond_or_uncond": [1], "uuids": ["uncond-low"]},
+        )
+        assert dm.blocks[2].seen_lens[-2:] == [64, 64]
+        # Cond frozen rows: prefix(1) + cached middle(3) + suffix(2) = 6.0
+        assert torch.allclose(out_c1[16:], torch.full((128, 8), 6.0))
+        # Uncond frozen rows: prefix(10) + cached middle(30) + suffix(20) = 60.0
+        assert torch.allclose(out_u1[16:], torch.full((128, 8), 60.0))
+
+    mp.run_outer(_sample)
+
+
+def test_multi_ref_video_cache_key_isolation():
+    def _span_delta(x, to):
+        # Differentiate ref0 vs ref1 by their segment position in layout
+        ly = to["minimax_h3_layout"]
+        d = torch.ones_like(x)
+        ref_seen = 0
+        for a, b, k in ly.segments:
+            if k == "ref_img":
+                d[a:b] = 2.0 if ref_seen == 0 else 7.0
+                ref_seen += 1
+        return d
+
+    dm = _DummyDiffusionModel(num_blocks=6)
+    dm.blocks = nn.ModuleList([_RecordingBlock(delta_fn=_span_delta) for _ in range(6)])
+    mp = apply_mask_token_skip(
+        _DummyModelPatcher(dm),
+        enable=True,
+        warmup_steps=1,
+        cooldown_steps=0,
+        start_block=1,
+        end_block_offset=2,
+        dilate_patches=0,
+        prune_ref_video=True,
+        min_seq_len=0,
+        max_active_ratio=0.90,
+    )
+    # Two identical-shape ref_video spans: [16..80) and [80..144)
+    segments = [(0, 16, "text"), (16, 80, "ref_img"), (80, 144, "ref_img"), (144, 272, "video")]
+    layout = _DummyLayout(segments, (16, 2, 16, 16, 0))
+    mod_segments = [(0, 16, 1), (16, 80, 0), (80, 144, 0), (144, 272, 0)]
+    payload = {
+        "refs": [
+            {"kind": "video", "latent_t": 2, "latent_h": 8, "latent_w": 16, "ref_audio_t": 0},
+            {"kind": "video", "latent_t": 2, "latent_h": 8, "latent_w": 16, "ref_audio_t": 0},
+        ]
+    }
+    dm_mask = torch.zeros((1, 1, 2, 16, 16), dtype=torch.float32)
+    dm_mask[0, 0, 0, 0:4, 0:4] = 1.0
+    sigmas = torch.tensor([1.0, 0.5, 0.0])
+
+    def _sample():
+        h0 = torch.zeros((272, 8), dtype=torch.float32)
+        out0 = mp.run_step(
+            h0, layout, mod_segments, denoise_mask=dm_mask, sigma_v=1.0, sample_sigmas=sigmas,
+            minimax_payload=payload, extra_to={"minimax_h3_layout": layout},
+        )
+        assert torch.allclose(out0[16:80], torch.full((64, 8), 12.0))
+        assert torch.allclose(out0[80:144], torch.full((64, 8), 42.0))
+
+        out1 = mp.run_step(
+            h0, layout, mod_segments, denoise_mask=dm_mask, sigma_v=0.5, sample_sigmas=sigmas,
+            minimax_payload=payload, extra_to={"minimax_h3_layout": layout},
+        )
+        assert dm.blocks[2].seen_lens[-1] < 272
+        assert dm.blocks[2].seen_lens[-1] % 64 == 0
+        # Ref 0 frozen rows stay +12.0 (2*6), Ref 1 frozen rows stay +42.0 (7*6) — no key collision
+        assert torch.allclose(out1[16:80], torch.full((64, 8), 12.0))
+        assert torch.allclose(out1[80:144], torch.full((64, 8), 42.0))
+
+    mp.run_outer(_sample)
+
+
+def test_compacted_layout_proxy_passed_and_restored():
+    dm = _DummyDiffusionModel(num_blocks=6)
+    mp = apply_mask_token_skip(
+        _DummyModelPatcher(dm),
+        enable=True,
+        warmup_steps=1,
+        cooldown_steps=0,
+        start_block=1,
+        end_block_offset=2,
+        dilate_patches=0,
+        min_seq_len=0,
+        max_active_ratio=0.90,
+    )
+    segments = [(0, 16, "text"), (16, 144, "video")]
+    layout = _DummyLayout(segments, (16, 2, 16, 16, 0))
+    mod_segments = [(0, 16, 1), (16, 144, 0)]
+    dm_mask = torch.zeros((1, 1, 2, 16, 16), dtype=torch.float32)
+    dm_mask[0, 0, 0, 0:4, 0:4] = 1.0
+    sigmas = torch.tensor([1.0, 0.8, 0.5, 0.0])
+
+    hook_layouts = []
+
+    def _double_block_hook(args, extra):
+        hook_layouts.append((args["layout"], args["transformer_options"].get("minimax_h3_layout")))
+        return extra["original_block"](args)
+
+    patches_replace = {"dit": {("double_block", 2): _double_block_hook}}
+    to_with_layout = {"minimax_h3_layout": layout}
+
+    def _sample():
+        h0 = torch.zeros((144, 8), dtype=torch.float32)
+        mp.run_step(
+            h0, layout, mod_segments, denoise_mask=dm_mask, sigma_v=1.0, sample_sigmas=sigmas,
+            patches_replace=patches_replace, extra_to=to_with_layout,
+        )
+        # Step 1 (pruned): verify middle blocks get compacted layout and prefix/suffix keep original
+        diff_wrap = next(iter(mp.wrappers[comfy.patcher_extension.WrappersMP.DIFFUSION_MODEL].values()))
+        run_blocks = mp.object_patches["diffusion_model._run_blocks"]
+        to_live = {"sample_sigmas": sigmas, "patches_replace": patches_replace, "minimax_h3_layout": layout}
+
+        def _exec(_x, _ts, _ctx, _to, **_kw):
+            return run_blocks(h0, torch.zeros((2, 8)), mod_segments, layout, _to)
+
+        diff_wrap(_exec, None, torch.tensor([800.0]), None, to_live, denoise_mask=dm_mask)
+        assert to_live["minimax_h3_layout"] is layout
+        assert dm.blocks[0].seen_layouts[-1] is layout
+        mid_layout = dm.blocks[2].seen_layouts[-1]
+        assert mid_layout is not layout
+        assert mid_layout.seq_len == 64
+        assert mid_layout.segments == [(0, 16, "text"), (16, 64, "video")]
+        assert mid_layout.signature == layout.signature
+        assert hook_layouts[-1][0] is mid_layout and hook_layouts[-1][1] is mid_layout
+        assert dm.blocks[4].seen_layouts[-1] is layout
+        assert dm.blocks[5].seen_layouts[-1] is layout
+
+        # Exception inside middle block must still restore transformer_options["minimax_h3_layout"]
+        def _boom_hook(args, extra):
+            assert args["transformer_options"]["minimax_h3_layout"].seq_len == 64
+            raise RuntimeError("mid-block boom")
+
+        to_err = {
+            "sample_sigmas": sigmas,
+            "patches_replace": {"dit": {("double_block", 2): _boom_hook}},
+            "minimax_h3_layout": layout,
+        }
+        with pytest.raises(RuntimeError, match="mid-block boom"):
+            diff_wrap(_exec, None, torch.tensor([500.0]), None, to_err, denoise_mask=dm_mask)
+        assert to_err["minimax_h3_layout"] is layout
+
+        # Also when minimax_h3_layout was initially absent, it is removed on exit/error
+        to_absent = {
+            "sample_sigmas": sigmas,
+            "patches_replace": {"dit": {("double_block", 2): _boom_hook}},
+        }
+        with pytest.raises(RuntimeError, match="mid-block boom"):
+            diff_wrap(_exec, None, torch.tensor([500.0]), None, to_absent, denoise_mask=dm_mask)
+        assert "minimax_h3_layout" not in to_absent
 
     mp.run_outer(_sample)

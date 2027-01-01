@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from contextlib import nullcontext
 import logging
+from types import SimpleNamespace
 import torch
 import torch.nn.functional as F
 
@@ -20,6 +21,7 @@ _SPARK_BLOCK_ALIGN = 64
 _VIDEO_REF_KINDS = ("video", "video_audio")
 _AUTO_DILATE_PIXEL_THRESHOLD = 1_600_000
 _LATENT_SPATIAL_STRIDE = 16
+_MISSING = object()
 
 
 def resolve_dilate_patches(dilate_patches: int, lat_h: int, lat_w: int) -> int:
@@ -383,8 +385,10 @@ def apply_mask_token_skip(
         step_idx, total_steps = _resolve_step_index(transformer_options, state.sigma_v, state.fallback_step)
         state.fallback_step += 1
 
-        # Key video residual cache ONLY on target video shape so RefDrop va/seq_len shifts stay cache-hit.
-        vid_key = (l_vid, latent_t, hp, wp)
+        # Key video residual cache on CFG branch + target video shape (never uuids)
+        # so RefDrop meta_hi -> meta_low transitions within cond stay cache-hit while CFG>1 stays isolated.
+        branch = tuple(transformer_options.get("cond_or_uncond", ()))
+        vid_key = (branch, l_vid, latent_t, hp, wp)
         is_full_step = (
             step_idx < int(warmup_steps)
             or step_idx >= (total_steps - int(cooldown_steps))
@@ -418,8 +422,10 @@ def apply_mask_token_skip(
             ref_total_tokens = 0
             if prune_ref_video:
                 payload = state.minimax_payload or {}
-                for ra, rb, rhp, rwp in identify_ref_video_spans(layout.segments, payload.get("refs"), latent_t):
-                    rkey = (rb - ra, latent_t, rhp, rwp)
+                for ref_i, (ra, rb, rhp, rwp) in enumerate(
+                    identify_ref_video_spans(layout.segments, payload.get("refs"), latent_t)
+                ):
+                    rkey = (branch, ref_i, rb - ra, latent_t, rhp, rwp)
                     if rkey not in state.ref_res_cache:
                         continue
                     ref_act = F.adaptive_max_pool2d(active_3d.float().unsqueeze(1), (rhp, rwp)).squeeze(1) > 0.5
@@ -463,8 +469,10 @@ def apply_mask_token_skip(
             x_in_refs: list[tuple[int, int, tuple, torch.Tensor]] = []
             if prune_ref_video:
                 payload = state.minimax_payload or {}
-                for ra, rb, rhp, rwp in identify_ref_video_spans(layout.segments, payload.get("refs"), latent_t):
-                    x_in_refs.append((ra, rb, (rb - ra, latent_t, rhp, rwp), h[ra:rb].detach().clone()))
+                for ref_i, (ra, rb, rhp, rwp) in enumerate(
+                    identify_ref_video_spans(layout.segments, payload.get("refs"), latent_t)
+                ):
+                    x_in_refs.append((ra, rb, (branch, ref_i, rb - ra, latent_t, rhp, rwp), h[ra:rb].detach().clone()))
 
             for i in range(s_blk, e_blk):
                 block = dm.blocks[i]
@@ -484,11 +492,30 @@ def apply_mask_token_skip(
             h_c = h.index_select(0, keep_idx)
             rope_c = rope_freqs.index_select(1, keep_idx)
             mod_c = compact_mod_segments(mod_segments, pruned_spans)
+            compacted_layout = SimpleNamespace(
+                segments=[
+                    (span_map[(a, b)][0], span_map[(a, b)][1], k)
+                    for a, b, k in layout.segments
+                    if (a, b) in span_map
+                ],
+                seq_len=int(keep_idx.numel()),
+                signature=layout.signature,
+            )
 
-            for i in range(s_blk, e_blk):
-                block = dm.blocks[i]
-                comfy.model_prefetch.prefetch_queue_pop(prefetch_queue, device, block, malloc_scope="block")
-                h_c = _exec_block(block, i, h_c, t_emb, mod_c, rope_c, layout, transformer_options, blocks_replace)
+            prev_layout = transformer_options.get("minimax_h3_layout", _MISSING)
+            transformer_options["minimax_h3_layout"] = compacted_layout
+            try:
+                for i in range(s_blk, e_blk):
+                    block = dm.blocks[i]
+                    comfy.model_prefetch.prefetch_queue_pop(prefetch_queue, device, block, malloc_scope="block")
+                    h_c = _exec_block(
+                        block, i, h_c, t_emb, mod_c, rope_c, compacted_layout, transformer_options, blocks_replace
+                    )
+            finally:
+                if prev_layout is _MISSING:
+                    transformer_options.pop("minimax_h3_layout", None)
+                else:
+                    transformer_options["minimax_h3_layout"] = prev_layout
 
             h_full = torch.empty_like(h)
             for a, b, _kind in layout.segments:
@@ -555,7 +582,8 @@ class MiniMaxH3MaskTokenSkip(io.ComfyNode):
             category="shini/minimax",
             description=(
                 "Skips frozen background tokens inside middle MiniMax H3 DiT blocks (blocks[1..47]) "
-                "using 1-bank bf16 residual caching. Wire after H3SLAAttention and before MiniMaxH3V2V."
+                "using 1-bank bf16 residual caching. Wire after H3SLAAttention and before MiniMaxH3V2V. "
+                "When prune_ref_video=True with H3SLAAttention, requires protect_audio=False and reference_protection='Off'."
             ),
             search_aliases=["minimax", "token skip", "mask skip", "speedup", "h3", "inpaint"],
             inputs=[
@@ -621,7 +649,10 @@ class MiniMaxH3MaskTokenSkip(io.ComfyNode):
                 io.Boolean.Input(
                     "prune_ref_video",
                     default=True,
-                    tooltip="Also skip background tokens in <Video 1> ref stream (never prunes <Picture 1>).",
+                    tooltip=(
+                        "Also skip background tokens in <Video 1> ref stream (never prunes <Picture 1>). "
+                        "With H3SLAAttention, requires protect_audio=False and reference_protection='Off'."
+                    ),
                 ),
                 io.Float.Input(
                     "max_active_ratio",
