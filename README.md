@@ -1,4 +1,4 @@
-# shini_nodes (`v4.17.1`)
+# shini_nodes (`v4.17.2`)
 
 Fast, low-RAM ComfyUI custom nodes for **zero-prompt garment/accessory masking**, **streaming video I/O**, and **MiniMax H3 generation & inpainting**. Zero ComfyUI core edits required.
 
@@ -114,11 +114,12 @@ Chunked VAE decoder, compositor, and `ffmpeg` encoder (`shini/video`) for Sol-VA
 #### `MiniMaxH3MaskTokenSkip` — *MiniMax H3 Mask Token Skip*
 Residual-only mask-aware DiT token skipping (`shini/minimax`) that stacks with `H3SLAAttention` (`Spark 0.9`).
 - Drops frozen background tokens in middle DiT blocks (`blocks[1..47]`) across both target video and `<Video 1>` ref streams (never prunes `<Picture 1>`), keeping `noise_mask` garment-only.
-- Ships with verified `T3` defaults (`warmup=1`, `cooldown=1`, `prune_ref_video=True`, `anchor_stride=0`) and `dilate_patches=0` auto (`1` patch at `≤1.6 MP`, `2` patches at `>1.6 MP`).
+- **Recommended quality-to-speed balance (default `enable=True`):** verified `T3` auto defaults (`warmup_steps=1`, `cooldown_steps=1`, `start_block=1`, `end_block_offset=2`, `dilate_patches=0` auto: `1` at `≤1.6 MP`, `2` at `>1.6 MP`, `prune_ref_video=True`, `anchor_stride=0`) delivering **`1.44×–1.65×`** speedup on RTX 5090 (pair with `anti_brick_mode="v2_adaptive"` on `MiniMaxH3StreamDecodeSave`). Tuning knobs are tucked under **Show Advanced**.
+- **`H3SLAAttention` compatibility:** when `prune_ref_video=True`, set `protect_audio=False` and `reference_protection="Off"` on `H3SLAAttention`.
 
 #### `MiniMaxH3RefDropSchedule` — *MiniMax H3 Ref Drop Schedule*
 Single-sampler `<Video 1>` reference-latent drop scheduler (`shini/minimax`).
-- Drops `<Video 1>` conditioning at `drop_at_percent` (e.g. `0.61` = 4+2 steps) while keeping `<Picture 1>` refs live; optionally stacks with `MiniMaxH3MaskTokenSkip` for maximum speed (`1.75×` / `1.89×`).
+- **Default `enable=False`** (bit-identical passthrough) for maximum fidelity; optionally enable and stack with `MiniMaxH3MaskTokenSkip` at `drop_at_percent=0.61` (4+2 steps) for an extra **`~1.10×–1.14×`** speedup (total **`1.75×–1.89×`** stacked) while keeping `<Picture 1>` refs live.
 
 </details>
 
@@ -161,6 +162,7 @@ Restart ComfyUI after cloning.
 <details>
 <summary><strong>Changelog Highlights (v3.0 – v4.17)</strong></summary>
 
+- **`v4.17.2`:** Hardened `MiniMaxH3MaskTokenSkip` (CFG-branch & multi-ref cache isolation, compacted `minimax_h3_layout` proxy, in-place `h` reconstruction + cooldown clone skip, 4D `context_mask` layouts, missing `sample_sigmas` fallback, non-H3 guard), fixed `MiniMaxH3RefDropSchedule` exact-boundary half-open split, guarded redundant post-Pass-A `s32` re-measure, folded 8 TokenSkip tuning inputs into `advanced=True`, and aligned defaults (`MaskTokenSkip` ON, `RefDropSchedule` OFF).
 - **`v4.16.0`–`v4.17.1`:** Adaptive mask-scoped `anti_brick_v2` (`anti_brick_mode="v2_adaptive"`, post-Pass-A `s32` gate fix, `2.1–2.9 ms/f` on RTX 5090), auto-scaled `dilate_patches=0` (`1` @ `≤1.6 MP`, `2` @ `>1.6 MP`), and updated `T3` defaults on `MiniMaxH3MaskTokenSkip`.
 - **`v4.14.0`–`v4.15.0`:** Added `MiniMaxH3RefDropSchedule` (single-sampler `<Video 1>` ref drop) and `MiniMaxH3MaskTokenSkip` (residual-only mask-aware DiT token skipping stacking cleanly with `Spark 0.9`).
 - **`v4.13.0`:** Renamed package/repo/routes/caches from `minimax_h3_fast` to `shini_nodes` and organized categories under `shini/mask`, `shini/video`, `shini/minimax` (all `node_id`s unchanged for full workflow compatibility).
