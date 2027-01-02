@@ -966,7 +966,11 @@ const statusExt = registered["shini_nodes.status_ui"];
     const w = node.widgets.find((x) => x.name === "minimax_ab_compare");
     const ab = w._abCompare;
 
-    // preview_toggle must NOT overwrite vidA/vidB 50% width in Side-by-Side mode, yet still pause on hidePreview
+    // preview_toggle must NOT wipe display:flex on video_compare_ui root (hide -> show OR unhidden pass)
+    ab.root.style.display = "flex";
+    const optsInit = [];
+    node.getExtraMenuOptions(null, optsInit);
+    assert.equal(ab.root.style.display, "flex");
     ab.setMode("side");
     assert.equal(ab.vidA.style.width, "50%");
     assert.equal(ab.vidB.style.width, "50%");
@@ -975,9 +979,11 @@ const statusExt = registered["shini_nodes.status_ui"];
     ab.vidB.paused = false;
     opts[0].callback(); // Hide preview -> pauses videos
     assert.equal(ab.vidB.paused, true);
+    assert.equal(ab.root.style.display, "none");
     const opts2 = [];
     node.getExtraMenuOptions(null, opts2);
-    opts2[0].callback(); // Show preview -> must NOT clobber 50% side-by-side width!
+    opts2[0].callback(); // Show preview -> must preserve display:flex AND 50% side-by-side width!
+    assert.equal(ab.root.style.display, "flex");
     assert.equal(ab.vidA.style.width, "50%");
     assert.equal(ab.vidB.style.width, "50%");
 

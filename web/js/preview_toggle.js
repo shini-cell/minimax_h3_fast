@@ -592,6 +592,7 @@ function hasPlaceholder(node) {
 
 function applyWidgetSizing(w, hidden, node) {
     if (!w) return;
+    let restoreDisplay = null;
     if (hidden) {
         if (!savedWidgetSizing.has(w)) {
             savedWidgetSizing.set(w, {
@@ -599,6 +600,7 @@ function applyWidgetSizing(w, hidden, node) {
                 computeSize: w.computeSize,
                 hasGetMinHeight: Boolean(w.options && Object.prototype.hasOwnProperty.call(w.options, "getMinHeight")),
                 getMinHeight: w.options?.getMinHeight,
+                display: w.element?.style?.display ?? "",
             });
         }
         w.computeSize = () => [0, -4];
@@ -612,6 +614,7 @@ function applyWidgetSizing(w, hidden, node) {
             w.hidden = false;
         }
         if (saved) {
+            restoreDisplay = saved.display;
             if (saved.hasComputeSize) {
                 w.computeSize = saved.computeSize;
             } else {
@@ -628,8 +631,17 @@ function applyWidgetSizing(w, hidden, node) {
         }
     }
     if (w.element) {
-        w.element.hidden = hidden;
-        w.element.style.display = hidden ? "none" : "";
+        if (hidden) {
+            w.element.hidden = true;
+            w.element.style.display = "none";
+        } else {
+            w.element.hidden = false;
+            if (restoreDisplay !== null && restoreDisplay !== undefined) {
+                w.element.style.display = restoreDisplay;
+            } else if (w.element.style.display === "none") {
+                w.element.style.display = "";
+            }
+        }
         w.element.style.overflow = "hidden";
         observePreviewVolume(w.element, w, node);
         const isCompareWidget = w.name === "minimax_ab_compare";
