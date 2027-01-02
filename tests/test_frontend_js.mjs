@@ -915,6 +915,19 @@ const statusExt = registered["shini_nodes.status_ui"];
     ab.root.dispatch("keydown", { key: " ", code: "Space" });
     assert.equal(ab.vidB.paused, true);
 
+    // Regression: stage absorbs full remaining height inside node on afterResize (bar stays docked at bottom)
+    assert.match(ab.stage.style.cssText, /flex:\s*1 1 0%/);
+    node.size = [600, 540];
+    w.last_y = 160;
+    w.options.afterResize();
+    assert.equal(ab.root.style.height, "364px");
+    // Hidden preview must not be forced open by afterResize
+    w.hidden = true;
+    ab.root.style.height = "100%";
+    w.options.afterResize();
+    assert.equal(ab.root.style.height, "100%");
+    w.hidden = false;
+
     // Switching to save_output=True removes A/B widget cleanly (tears down src + canvases exactly once)
     const offA = ab.state.offA;
     const offB = ab.state.offB;

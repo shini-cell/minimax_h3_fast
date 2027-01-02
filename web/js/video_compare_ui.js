@@ -34,7 +34,7 @@ function createCompareWidget(node) {
     const stage = document.createElement("div");
     stage.className = "mm-ab__stage";
     stage.style.cssText =
-        "position:relative;flex:1 1 auto;min-height:120px;background:#0d0f12;" +
+        "position:relative;flex:1 1 0%;min-height:120px;background:#0d0f12;" +
         "overflow:hidden;display:flex;align-items:center;justify-content:center;cursor:ew-resize;";
 
     const vidB = document.createElement("video");
@@ -112,7 +112,7 @@ function createCompareWidget(node) {
     const bar = document.createElement("div");
     bar.className = "mm-ab__bar";
     bar.style.cssText =
-        "display:flex;flex-wrap:wrap;align-items:center;gap:4px;padding:5px 7px;" +
+        "display:flex;flex-wrap:wrap;flex-shrink:0;align-items:center;gap:4px;padding:5px 7px;" +
         "background:#1e2024;border-top:1px solid #303540;font-size:11px;";
 
     const btnCss =
@@ -584,6 +584,18 @@ function createCompareWidget(node) {
     });
     vidB.addEventListener?.("error", () => showCodecError("B"));
 
+    let widget = null;
+    const syncWidgetHeight = () => {
+        if (!widget || widget.hidden || root.hidden) return;
+        const nodeH = Number(node?.size?.[1]) || 0;
+        const topY = Number.isFinite(widget.last_y)
+            ? widget.last_y
+            : (Number.isFinite(widget.y) ? widget.y : 0);
+        if (nodeH <= 0 || topY <= 0) return;
+        const avail = Math.max(180, Math.round(nodeH - topY - 16));
+        root.style.height = `${avail}px`;
+    };
+
     const loadPayload = (payload) => {
         state.destroyed = false;
         stopLoop();
@@ -611,6 +623,10 @@ function createCompareWidget(node) {
         syncAToB(true);
         applyLayout();
         updateReadout();
+        syncWidgetHeight();
+        if (typeof globalThis.requestAnimationFrame === "function") {
+            globalThis.requestAnimationFrame(syncWidgetHeight);
+        }
     };
 
     const destroy = () => {
@@ -662,13 +678,15 @@ function createCompareWidget(node) {
         destroy,
     };
 
-    const widget = node.addDOMWidget(COMPARE_WIDGET_NAME, "preview", root, {
+    widget = node.addDOMWidget(COMPARE_WIDGET_NAME, "preview", root, {
         serialize: false,
         hideOnZoom: false,
         getMinHeight: () => 220,
+        afterResize: syncWidgetHeight,
     });
     widget.serialize = false;
     widget._abCompare = apiHandle;
+    syncWidgetHeight();
     const origOnRemove = widget.onRemove;
     widget.onRemove = function (...args) {
         destroy();
