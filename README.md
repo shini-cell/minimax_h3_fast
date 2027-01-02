@@ -1,4 +1,4 @@
-# shini_nodes (`v4.17.2`)
+# shini_nodes (`v4.18.0`)
 
 Fast, low-RAM ComfyUI custom nodes for **zero-prompt garment/accessory masking**, **streaming video I/O**, and **MiniMax H3 generation & inpainting**. Zero ComfyUI core edits required.
 
@@ -77,6 +77,7 @@ All-in-one GPU/CPU mask post-processor (`shini/mask`) matching the recommended g
 #### `LoadVideoFast` — *Load Video (Fast)*
 Fast `ffmpeg` video loader (`shini/video`) with rotation-aware resizing, `17k + 5` frame padding, `skip_first_frames` / `frame_load_cap`, and audio extraction.
 - Supports `decode_images=False` for disk-streaming workflows (returns exact metadata/audio with near-zero RAM).
+- Includes an interactive visual trim bar on the preview (`f142 / 311`, `←`/`→` 1-frame stepping, and undo-safe `[In]`/`[Out]` buttons writing directly to `skip_first_frames` and `frame_load_cap`).
 
 #### `MaskVideoPreviewFast` — *Mask Video Preview (Fast)*
 GPU-accelerated mask overlay or B&W mask video preview (`shini/mask`) streaming directly to `ffmpeg`.
@@ -86,7 +87,8 @@ GPU-accelerated mask overlay or B&W mask video preview (`shini/mask`) streaming 
 Streaming `ffmpeg` video saver (`shini/video`) supporting `h264-8bit` / `h265-10bit`, optional NVENC GPU encoding, audio muxing, and embedded workflow metadata.
 
 #### `VideoCompareFilesFast` — *Compare Video Files (Fast)*
-Disk-to-disk side-by-side (`hstack`) video comparison (`shini/video`) with automatic resolution/fps/rotation normalization and zero tensor RAM.
+Instant zero-encode interactive A/B video comparison (`shini/video`) when `save_output=False` (draggable wipe slider, synced side-by-side, hold-to-flick, amplified `|A - B| * gain` diff, `←`/`→` 1-frame step, `Space` play/pause, automatic `skip_first_frames` offset).
+- Set `save_output=True` to encode and save a normalized `ffmpeg` side-by-side (`hstack`) MP4 to `output/`.
 
 </details>
 
@@ -121,6 +123,15 @@ Residual-only mask-aware DiT token skipping (`shini/minimax`) that stacks with `
 Single-sampler `<Video 1>` reference-latent drop scheduler (`shini/minimax`).
 - **Default `enable=False`** (bit-identical passthrough) for maximum fidelity; optionally enable and stack with `MiniMaxH3MaskTokenSkip` at `drop_at_percent=0.61` (4+2 steps) for an extra **`~1.10×–1.14×`** speedup (total **`1.75×–1.89×`** stacked) while keeping `<Picture 1>` refs live.
 
+#### `MiniMaxH3FusedModulation` — *MiniMax H3 Fused Modulation*
+Standalone `MODEL -> MODEL` bit-exact Triton AdaLN modulation fusion (`shini/minimax`).
+- Replaces eager `_mod_scale_shift` and `_mod_gate` gathers in MiniMax H3 DiT blocks with register-indexed Triton kernels (`torch.equal` bit-exact on BF16/FP16/FP32; auto-falls back to eager when Triton/CUDA is unavailable).
+- Eliminates 300 full-sequence `[L_vid, 5376]` temporary allocations per step (`-2.0` to `-3.8 GiB` peak VRAM on `1.5–2.0 MP` `209f` runs) and handles scalar rows, per-token `LongTensor` video rows, and `MiniMaxH3MaskTokenSkip` compacted segments.
+
+#### `RefSheetPrepFast` — *Ref Sheet Prep (Fast)*
+Zero-shot `<Picture 1>` reference image and multi-angle sheet preprocessor (`shini/minimax`, `0 MiB` VRAM).
+- Independent toggles for `auto_crop_margin` (trim dead solid borders), `neutralize_solid_bg` (default `False`, edge-guarded border-only flood-fill converting solid white/black studio backdrops to `#808080` mid-grey), `mask_secondary_faces` (default `False`, soft neutral `#808080` disc over smaller secondary faces using bundled OpenCV cascades), and crisp `target_long_edge` Lanczos/Area resizing.
+
 </details>
 
 ## Caching
@@ -138,7 +149,9 @@ Up to **`4 GiB`** persistent disk cache (`2 GiB` masks + `2 GiB` VAE latents) st
 
 ## UI Extras
 
-- **Top-bar Real RAM / Cache monitor:** Compact pill separating real working-set RAM from reclaimable page cache (toggle in Settings: `shini_nodes.show_true_ram`, ON by default).
+- **Unified top-bar RAM + GPU / VRAM / Temp / Power monitor:** Compact instrument-dark telemetry bar showing cgroup-aware Real RAM / Page Cache alongside cached-NVML GPU% · VRAM (used/peak) · Temp · Watts (independently toggled in Settings: `shini_nodes.show_true_ram` and `shini_nodes.show_gpu_stats`, piggybacked on a single 2 s poll with zero background threads or NVML queries when disabled/backgrounded).
+- **Frontend execution profiler:** Easy-Use-style per-node timing pill above every executed node's title bar (including stock/3rd-party nodes & subgraph totals) plus a compact 1-line end-of-run stage breakdown (`Mask | Qwen+VAE | Sample | Decode`), toggled via `shini_nodes.show_node_timings` (`0 ms` GPU overhead).
+- **Interactive zero-encode A/B video compare & visual trim bar:** Wipe / Side / Flick / Diff compare widget on `VideoCompareFilesFast` (`save_output=False`) and live frame readout + `[In]`/`[Out]` trim overlay on `LoadVideoFast`.
 - **Cache & status pills:** Shows cache hit/miss timing, mask coverage %, QA alerts (empty/full frames or sudden jumps), and right-click cache clear/stats menus.
 - **Classic canvas `Show Advanced`:** Collapses unlinked advanced widgets cleanly while keeping wired sockets visible.
 - **Video preview controls:** Hide/show preview, free drag-resize, 15% default volume, one-click reset-to-0 buttons on `LoadVideoFast`, and aspect-fitted layout placeholders.
@@ -160,8 +173,9 @@ Restart ComfyUI after cloning.
 - Optional: `rfdetr` (only for `RFDetrAccessoryFast`), `ultralytics` (only for `ForegroundGateFast`).
 
 <details>
-<summary><strong>Changelog Highlights (v3.0 – v4.17)</strong></summary>
+<summary><strong>Changelog Highlights (v3.0 – v4.18)</strong></summary>
 
+- **`v4.18.0`:** Added `MiniMaxH3FusedModulation` (bit-exact Triton AdaLN fusion eliminating 300 full-sequence gathers/step) and `RefSheetPrepFast` (zero-shot `<Picture 1>` backdrop/crop/secondary-face/resize prep); upgraded `VideoCompareFilesFast` with instant zero-encode interactive A/B compare (`save_output=False`), `LoadVideoFast` with a visual `[In]`/`[Out]` frame trim bar, the top-bar monitor with minimal-overhead cached-NVML GPU/VRAM/Temp/Power telemetry (retiring `ComfyUI-Crystools`), and added `profiler_ui.js` for Easy-Use-style per-node execution timings & run stage breakdown (retiring `ComfyUI-Easy-Use`).
 - **`v4.17.2`:** Hardened `MiniMaxH3MaskTokenSkip` (CFG-branch & multi-ref cache isolation, compacted `minimax_h3_layout` proxy, in-place `h` reconstruction + cooldown clone skip, 4D `context_mask` layouts, missing `sample_sigmas` fallback, non-H3 guard), fixed `MiniMaxH3RefDropSchedule` exact-boundary half-open split, guarded redundant post-Pass-A `s32` re-measure, folded 8 TokenSkip tuning inputs into `advanced=True`, and aligned defaults (`MaskTokenSkip` ON, `RefDropSchedule` OFF).
 - **`v4.16.0`–`v4.17.1`:** Adaptive mask-scoped `anti_brick_v2` (`anti_brick_mode="v2_adaptive"`, post-Pass-A `s32` gate fix, `2.1–2.9 ms/f` on RTX 5090), auto-scaled `dilate_patches=0` (`1` @ `≤1.6 MP`, `2` @ `>1.6 MP`), and updated `T3` defaults on `MiniMaxH3MaskTokenSkip`.
 - **`v4.14.0`–`v4.15.0`:** Added `MiniMaxH3RefDropSchedule` (single-sampler `<Video 1>` ref drop) and `MiniMaxH3MaskTokenSkip` (residual-only mask-aware DiT token skipping stacking cleanly with `Spark 0.9`).
