@@ -105,6 +105,14 @@ function makeFakeElement(tag = "div") {
             return all.filter((n) => matchSel(n, sel));
         },
         setAttribute(k, v) { attrs[k] = v; },
+        getAttribute(k) { return k in attrs ? attrs[k] : (k === "src" ? el.src || null : null); },
+        removeAttribute(k) {
+            delete attrs[k];
+            if (k === "src") {
+                el.src = "";
+                el._removedSrcCount = (el._removedSrcCount || 0) + 1;
+            }
+        },
         addEventListener(ev, cb) { (listeners[ev] ||= []).push(cb); },
         removeEventListener(ev, cb) {
             if (!listeners[ev]) return;
@@ -116,9 +124,25 @@ function makeFakeElement(tag = "div") {
         },
         pause() { el.paused = true; },
         play() { el.paused = false; return Promise.resolve(); },
-        load() {},
+        load() { el._loadCount = (el._loadCount || 0) + 1; },
         focus() {},
         getBoundingClientRect() { return { left: 0, top: 0, width: 400, height: 300 }; },
+        getContext() {
+            if (el.tagName !== "CANVAS") return null;
+            el._ctx ||= {
+                drawCalls: 0,
+                createImageDataCalls: 0,
+                putImageDataCalls: 0,
+                drawImage() { this.drawCalls++; },
+                getImageData(_x, _y, w, h) { return { width: w, height: h, data: new Uint8ClampedArray(w * h * 4) }; },
+                createImageData(w, h) {
+                    this.createImageDataCalls++;
+                    return { width: w, height: h, data: new Uint8ClampedArray(w * h * 4) };
+                },
+                putImageData() { this.putImageDataCalls++; },
+            };
+            return el._ctx;
+        },
     };
     return el;
 }
@@ -891,9 +915,117 @@ const statusExt = registered["shini_nodes.status_ui"];
     ab.root.dispatch("keydown", { key: " ", code: "Space" });
     assert.equal(ab.vidB.paused, true);
 
-    // Switching to save_output=True removes A/B widget cleanly
+    // Switching to save_output=True removes A/B widget cleanly (tears down src + canvases exactly once)
+    const offA = ab.state.offA;
+    const offB = ab.state.offB;
+    const loadBeforeA = ab.vidA._loadCount || 0;
     node.onExecuted({ images: [{ filename: "saved.mp4", type: "output", subfolder: "" }] });
     assert.equal(node.widgets.find((x) => x.name === "minimax_ab_compare"), undefined);
+    assert.equal(ab.vidA._removedSrcCount, 1, "expected destroy() to run exactly once (no duplicate destroy)");
+    assert.equal(ab.vidA._loadCount, loadBeforeA + 1, "expected load() after removeAttribute('src')");
+    assert.equal(ab.diffCanvas.width, 0);
+    assert.equal(ab.diffCanvas.height, 0);
+    assert.equal(offA.width, 0);
+    assert.equal(offB.height, 0);
+}
+
+// #11b: video_compare_ui hardening (preview_toggle Side preservation, uniform Diff scaling & ImageData cache,
+//       padded-tail seek clamp without thrashing, visibility-hidden Diff + vidA/vidB seeked/loadeddata, codec error & play.catch)
+{
+    const cmpExt = registered["shini_nodes.video_compare_ui"];
+    const NT = makeNodeType("VideoCompareFilesFast");
+    await previewExt.beforeRegisterNodeDef(NT, { name: "VideoCompareFilesFast" });
+    await cmpExt.beforeRegisterNodeDef(NT, { name: "VideoCompareFilesFast" });
+    const node = new NT();
+    node.onExecuted({
+        minimax_compare: [{
+            source: { filename: "src.mp4", subfolder: "", type: "input" },
+            output: { filename: "out.mp4", subfolder: "", type: "output" },
+            skip_first_frames: 0,
+            fps: 24,
+            width: 768,
+            height: 1344,
+            output_frames: 120,
+            source_frames: 100,
+        }],
+    });
+    await Promise.resolve();
+    const w = node.widgets.find((x) => x.name === "minimax_ab_compare");
+    const ab = w._abCompare;
+
+    // preview_toggle must NOT overwrite vidA/vidB 50% width in Side-by-Side mode, yet still pause on hidePreview
+    ab.setMode("side");
+    assert.equal(ab.vidA.style.width, "50%");
+    assert.equal(ab.vidB.style.width, "50%");
+    const opts = [];
+    node.getExtraMenuOptions(null, opts);
+    ab.vidB.paused = false;
+    opts[0].callback(); // Hide preview -> pauses videos
+    assert.equal(ab.vidB.paused, true);
+    const opts2 = [];
+    node.getExtraMenuOptions(null, opts2);
+    opts2[0].callback(); // Show preview -> must NOT clobber 50% side-by-side width!
+    assert.equal(ab.vidA.style.width, "50%");
+    assert.equal(ab.vidB.style.width, "50%");
+
+    // Uniform Diff canvas scaling for 768x1344 -> 366x640 (preserves aspect ratio, no 1:1 squashing)
+    ab.setMode("diff");
+    assert.equal(ab.diffCanvas.width, 366);
+    assert.equal(ab.diffCanvas.height, 640);
+    // Diff mode hides videos via visibility/opacity (not display:none) so Chromium keeps decoding
+    assert.equal(ab.vidA.style.display, "");
+    assert.equal(ab.vidB.style.display, "");
+    assert.equal(ab.vidA.style.visibility, "hidden");
+    assert.equal(ab.vidB.style.visibility, "hidden");
+    assert.equal(ab.vidA.style.opacity, "0");
+    assert.equal(ab.vidB.style.opacity, "0");
+    // ImageData cached across frames; both vidA & vidB seeked/loadeddata trigger renderDiffFrame
+    const outCtx = ab.diffCanvas.getContext("2d");
+    const puts0 = outCtx.putImageDataCalls;
+    assert.equal(outCtx.createImageDataCalls, 1);
+    ab.vidA.dispatch("seeked");
+    ab.vidA.dispatch("loadeddata");
+    ab.vidB.dispatch("loadeddata");
+    assert.equal(outCtx.putImageDataCalls, puts0 + 3);
+    assert.equal(outCtx.createImageDataCalls, 1, "expected state.diffImg reused across frames");
+
+    // Padded tail: vidA.loop is false, pauses & clamps to durA - 1e-3 without re-seeking on subsequent ticks
+    assert.equal(ab.vidA.loop, false);
+    ab.vidA.duration = 4.0;
+    ab.vidB.duration = 5.0;
+    ab.vidB.paused = false;
+    ab.vidA.paused = false;
+    ab.vidB.currentTime = 4.5; // past durA
+    let seekWrites = 0;
+    let curA = 3.9;
+    Object.defineProperty(ab.vidA, "currentTime", {
+        get() { return curA; },
+        set(v) { seekWrites++; curA = v; },
+        configurable: true,
+    });
+    ab.syncAToB(false);
+    assert.equal(ab.vidA.paused, true);
+    assert.ok(Math.abs(curA - (4.0 - 1e-3)) < 1e-6);
+    assert.equal(seekWrites, 1);
+    // Repeated 60Hz ticks during padded tail must NOT re-seek vidA
+    ab.syncAToB(false);
+    ab.syncAToB(false);
+    assert.equal(seekWrites, 1, "expected zero seek thrashing while parked in padded tail");
+    // When vidB loops back to 0, vidA resumes playback
+    ab.vidB.currentTime = 0.0;
+    ab.syncAToB(false);
+    assert.equal(ab.vidA.paused, false);
+    assert.equal(curA, 0.0);
+
+    // Codec error shows actionable hint; play().catch resets playBtn text
+    ab.vidA.dispatch("error");
+    assert.equal(ab.errorHint.style.display, "");
+    assert.match(ab.errorHint.textContent, /Unsupported codec/);
+    ab.vidB.paused = true;
+    ab.vidB.play = () => Promise.reject(new Error("NotSupportedError"));
+    ab.togglePlay();
+    await new Promise((r) => setTimeout(r, 0));
+    assert.equal(ab.playBtn.textContent, "▶");
 }
 
 // #12: #5a LoadVideoFast visual trim bar (frame readout, step, [In]/[Out] undo-safe widget writes)

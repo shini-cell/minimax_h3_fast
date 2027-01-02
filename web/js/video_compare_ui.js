@@ -50,7 +50,7 @@ function createCompareWidget(node) {
     const vidA = document.createElement("video");
     vidA.className = "mm-ab__vid mm-ab__vid--a";
     vidA.playsInline = true;
-    vidA.loop = true;
+    vidA.loop = false;
     vidA.muted = true;
     vidA.preload = "auto";
     vidA.dataset.minimaxVolumeInit = "1";
@@ -93,12 +93,20 @@ function createCompareWidget(node) {
         "background:rgba(20,22,26,0.78);border:1px solid rgba(96,165,250,0.45);" +
         "color:#dbeafe;font:600 10px/1.2 monospace;pointer-events:none;";
 
+    const errorHint = document.createElement("div");
+    errorHint.className = "mm-ab__error";
+    errorHint.style.cssText =
+        "position:absolute;left:8px;right:8px;bottom:8px;padding:6px 8px;border-radius:4px;" +
+        "background:rgba(127,29,29,0.92);border:1px solid #f87171;color:#fee2e2;" +
+        "font:500 11px/1.35 system-ui,sans-serif;text-align:center;display:none;pointer-events:none;z-index:5;";
+
     stage.appendChild(vidB);
     stage.appendChild(vidA);
     stage.appendChild(diffCanvas);
     stage.appendChild(divider);
     stage.appendChild(badgeA);
     stage.appendChild(badgeB);
+    stage.appendChild(errorHint);
 
     // Controls bar
     const bar = document.createElement("div");
@@ -176,9 +184,11 @@ function createCompareWidget(node) {
         width: 0,
         height: 0,
         dragging: false,
+        destroyed: false,
         rafId: null,
         offA: null,
         offB: null,
+        diffImg: null,
     };
 
     const offsetSec = () => Math.max(0, state.skipFirstFrames) / Math.max(1e-3, state.fps);
@@ -186,13 +196,30 @@ function createCompareWidget(node) {
     const syncAToB = (force = false) => {
         const target = Math.max(0, (Number(vidB.currentTime) || 0) + offsetSec());
         const durA = Number(vidA.duration);
-        const clamped = Number.isFinite(durA) && durA > 0 ? Math.min(durA, target) : target;
+        const hasDurA = Number.isFinite(durA) && durA > 0;
+        const maxT = hasDurA ? Math.max(0, durA - 1e-3) : target;
+        const pastEnd = hasDurA && target >= durA;
+        const clamped = pastEnd ? maxT : (hasDurA ? Math.min(maxT, target) : target);
+        if (pastEnd) {
+            if (!vidA.paused) vidA.pause?.();
+            if (force || Math.abs((Number(vidA.currentTime) || 0) - clamped) > 0.04) {
+                try {
+                    vidA.currentTime = clamped;
+                } catch {
+                    // ignore seek before metadata
+                }
+            }
+            return;
+        }
         if (force || Math.abs((Number(vidA.currentTime) || 0) - clamped) > 0.04) {
             try {
                 vidA.currentTime = clamped;
             } catch {
                 // ignore seek before metadata
             }
+        }
+        if (!vidB.paused && vidA.paused) {
+            vidA.play?.().catch?.(() => {});
         }
     };
 
@@ -217,9 +244,12 @@ function createCompareWidget(node) {
 
     const renderDiffFrame = () => {
         if (state.mode !== "diff") return;
-        const cw = Math.min(640, state.width || vidB.videoWidth || 320);
-        const ch = Math.min(640, state.height || vidB.videoHeight || 240);
-        if (cw <= 0 || ch <= 0) return;
+        const w0 = state.width || vidB.videoWidth || 320;
+        const h0 = state.height || vidB.videoHeight || 240;
+        if (w0 <= 0 || h0 <= 0) return;
+        const s = Math.min(1, 640 / Math.max(w0, h0));
+        const cw = Math.max(2, Math.round(w0 * s));
+        const ch = Math.max(2, Math.round(h0 * s));
         if (!state.offA) state.offA = document.createElement("canvas");
         if (!state.offB) state.offB = document.createElement("canvas");
         if (diffCanvas.width !== cw || diffCanvas.height !== ch) {
@@ -229,6 +259,7 @@ function createCompareWidget(node) {
             state.offA.height = ch;
             state.offB.width = cw;
             state.offB.height = ch;
+            state.diffImg = null;
         }
         const ctxA = state.offA.getContext?.("2d", { willReadFrequently: true });
         const ctxB = state.offB.getContext?.("2d", { willReadFrequently: true });
@@ -239,7 +270,10 @@ function createCompareWidget(node) {
             ctxB.drawImage(vidB, 0, 0, cw, ch);
             const imgA = ctxA.getImageData(0, 0, cw, ch).data;
             const imgB = ctxB.getImageData(0, 0, cw, ch).data;
-            const outImg = ctxOut.createImageData(cw, ch);
+            if (!state.diffImg || state.diffImg.width !== cw || state.diffImg.height !== ch) {
+                state.diffImg = ctxOut.createImageData(cw, ch);
+            }
+            const outImg = state.diffImg;
             const dst = outImg.data;
             const gain = DIFF_GAINS[state.gainIdx] || 4;
             for (let i = 0; i < dst.length; i += 4) {
@@ -295,6 +329,10 @@ function createCompareWidget(node) {
             stage.style.cursor = "ew-resize";
             vidA.style.display = "";
             vidB.style.display = "";
+            vidA.style.visibility = "";
+            vidB.style.visibility = "";
+            vidA.style.opacity = "";
+            vidB.style.opacity = "";
             vidA.style.position = "absolute";
             vidB.style.position = "absolute";
             vidA.style.width = "100%";
@@ -314,6 +352,10 @@ function createCompareWidget(node) {
             stage.style.cursor = "default";
             vidA.style.display = "";
             vidB.style.display = "";
+            vidA.style.visibility = "";
+            vidB.style.visibility = "";
+            vidA.style.opacity = "";
+            vidB.style.opacity = "";
             vidA.style.position = "absolute";
             vidB.style.position = "absolute";
             vidA.style.width = "50%";
@@ -331,6 +373,10 @@ function createCompareWidget(node) {
             badgeB.textContent = "B · Output";
         } else if (state.mode === "flick") {
             stage.style.cursor = "pointer";
+            vidA.style.visibility = "";
+            vidB.style.visibility = "";
+            vidA.style.opacity = "";
+            vidB.style.opacity = "";
             vidA.style.position = "absolute";
             vidB.style.position = "absolute";
             vidA.style.width = "100%";
@@ -349,8 +395,15 @@ function createCompareWidget(node) {
             badgeB.textContent = "B · Output (hold for A)";
         } else if (state.mode === "diff") {
             stage.style.cursor = "default";
-            vidA.style.display = "none";
-            vidB.style.display = "none";
+            // Keep display active so Chromium does not suspend video frame decoding while rendering diffCanvas.
+            vidA.style.display = "";
+            vidB.style.display = "";
+            vidA.style.visibility = "hidden";
+            vidB.style.visibility = "hidden";
+            vidA.style.opacity = "0";
+            vidB.style.opacity = "0";
+            vidA.style.pointerEvents = "none";
+            vidB.style.pointerEvents = "none";
             diffCanvas.style.display = "";
             divider.style.display = "none";
             badgeA.style.display = "";
@@ -368,10 +421,28 @@ function createCompareWidget(node) {
 
     const togglePlay = () => {
         if (vidB.paused) {
-            syncAToB(true);
-            vidB.play?.().catch?.(() => {});
-            vidA.play?.().catch?.(() => {});
             playBtn.textContent = "⏸";
+            syncAToB(true);
+            const pB = vidB.play?.();
+            if (pB && typeof pB.catch === "function") {
+                pB.catch(() => {
+                    vidB.pause?.();
+                    vidA.pause?.();
+                    playBtn.textContent = "▶";
+                    stopLoop();
+                });
+            }
+            const target = Math.max(0, (Number(vidB.currentTime) || 0) + offsetSec());
+            const durA = Number(vidA.duration);
+            const pastEnd = Number.isFinite(durA) && durA > 0 && target >= durA;
+            if (!pastEnd) {
+                const pA = vidA.play?.();
+                if (pA && typeof pA.catch === "function") {
+                    pA.catch(() => {
+                        if (vidB.paused) playBtn.textContent = "▶";
+                    });
+                }
+            }
             stopLoop();
             state.rafId = requestAnimationFrame(tickLoop);
         } else {
@@ -474,8 +545,32 @@ function createCompareWidget(node) {
         }
     });
 
+    const showCodecError = (which) => {
+        if (state.destroyed) return;
+        const vid = which === "A" ? vidA : vidB;
+        if (!vid.src && !vid.getAttribute?.("src")) return;
+        errorHint.textContent = `${which}: Unsupported codec — set save_output=True or h264-8bit`;
+        errorHint.style.display = "";
+    };
+
+    vidA.addEventListener?.("loadedmetadata", () => {
+        syncAToB(true);
+        if (state.mode === "diff") renderDiffFrame();
+    });
+    vidA.addEventListener?.("loadeddata", () => {
+        if (state.mode === "diff") renderDiffFrame();
+    });
+    vidA.addEventListener?.("seeked", () => {
+        if (state.mode === "diff") renderDiffFrame();
+    });
+    vidA.addEventListener?.("error", () => showCodecError("A"));
+
     vidB.addEventListener?.("loadedmetadata", () => {
         syncAToB(true);
+        updateReadout();
+        if (state.mode === "diff") renderDiffFrame();
+    });
+    vidB.addEventListener?.("loadeddata", () => {
         updateReadout();
         if (state.mode === "diff") renderDiffFrame();
     });
@@ -487,12 +582,16 @@ function createCompareWidget(node) {
         updateReadout();
         if (state.mode === "diff") renderDiffFrame();
     });
+    vidB.addEventListener?.("error", () => showCodecError("B"));
 
     const loadPayload = (payload) => {
+        state.destroyed = false;
         stopLoop();
         vidB.pause?.();
         vidA.pause?.();
         playBtn.textContent = "▶";
+        errorHint.style.display = "none";
+        errorHint.textContent = "";
 
         state.fps = Math.max(1e-3, Number(payload.fps) || 24);
         state.skipFirstFrames = Math.max(0, Math.round(Number(payload.skip_first_frames) || 0));
@@ -515,13 +614,27 @@ function createCompareWidget(node) {
     };
 
     const destroy = () => {
+        state.destroyed = true;
         stopLoop();
         vidA.pause?.();
         vidB.pause?.();
-        vidA.src = "";
-        vidB.src = "";
-        state.offA = null;
-        state.offB = null;
+        vidA.removeAttribute?.("src");
+        vidB.removeAttribute?.("src");
+        vidA.load?.();
+        vidB.load?.();
+        diffCanvas.width = 0;
+        diffCanvas.height = 0;
+        if (state.offA) {
+            state.offA.width = 0;
+            state.offA.height = 0;
+            state.offA = null;
+        }
+        if (state.offB) {
+            state.offB.width = 0;
+            state.offB.height = 0;
+            state.offB = null;
+        }
+        state.diffImg = null;
     };
 
     applyLayout();
@@ -535,6 +648,8 @@ function createCompareWidget(node) {
         divider,
         readout,
         scrubber,
+        playBtn,
+        errorHint,
         state,
         loadPayload,
         setMode,
@@ -542,6 +657,7 @@ function createCompareWidget(node) {
         seekToFrame,
         togglePlay,
         syncAToB,
+        renderDiffFrame,
         updateSplitFromClientX,
         destroy,
     };
@@ -566,7 +682,6 @@ function removeCompareWidget(node) {
     const idx = node.widgets.findIndex((w) => w?.name === COMPARE_WIDGET_NAME);
     if (idx !== -1) {
         const [w] = node.widgets.splice(idx, 1);
-        w._abCompare?.destroy?.();
         w.onRemove?.();
         w.element?.remove?.();
     }

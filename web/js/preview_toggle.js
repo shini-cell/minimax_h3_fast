@@ -589,12 +589,15 @@ function applyWidgetSizing(w, hidden, node) {
         w.element.style.display = hidden ? "none" : "";
         w.element.style.overflow = "hidden";
         observePreviewVolume(w.element, w, node);
+        const isCompareWidget = w.name === "minimax_ab_compare";
         for (const media of w.element.querySelectorAll?.("video, img") || []) {
-            media.style.width = "100%";
-            media.style.height = "100%";
-            media.style.maxWidth = "100%";
-            media.style.maxHeight = "100%";
-            media.style.objectFit = "contain";
+            if (!isCompareWidget) {
+                media.style.width = "100%";
+                media.style.height = "100%";
+                media.style.maxWidth = "100%";
+                media.style.maxHeight = "100%";
+                media.style.objectFit = "contain";
+            }
             if (hidden && media.tagName === "VIDEO") {
                 media.pause?.();
             }
