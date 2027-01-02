@@ -539,6 +539,7 @@ from .inpaint_latent_nodes import MiniMaxH3InpaintLatentFast
 from .ref_drop_nodes import MiniMaxH3RefDropSchedule
 from .mask_token_skip_nodes import MiniMaxH3MaskTokenSkip
 from .fused_modulation_nodes import MiniMaxH3FusedModulation
+from .ref_sheet_prep_nodes import RefSheetPrepFast
 
 
 from ._ram_stats import register_ram_stats_routes
@@ -568,6 +569,7 @@ class MiniMaxH3FastExtension(ComfyExtension):
             MiniMaxH3RefDropSchedule,
             MiniMaxH3MaskTokenSkip,
             MiniMaxH3FusedModulation,
+            RefSheetPrepFast,
         ]
 
 
