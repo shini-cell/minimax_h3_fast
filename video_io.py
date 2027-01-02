@@ -497,16 +497,17 @@ class LoadVideoFast(io.ComfyNode):
     ) -> io.NodeOutput:
         video_path = folder_paths.get_annotated_filepath(video)
         stream_tag = ""
+        source_probe: dict | None = None
         if not decode_images and not as_mask:
             check_interrupted()
-            probe = probe_video(video_path)
-            width, height = compute_target_size(probe["width"], probe["height"], megapixels, resolution_steps)
-            fps = float(force_rate) if force_rate and force_rate > 0 else float(probe["fps"] or 24.0)
-            orig_frames = probe_exact_frame_count(video_path, probe, fps, skip_first_frames, frame_load_cap)
+            source_probe = probe_video(video_path)
+            width, height = compute_target_size(source_probe["width"], source_probe["height"], megapixels, resolution_steps)
+            fps = float(force_rate) if force_rate and force_rate > 0 else float(source_probe["fps"] or 24.0)
+            orig_frames = probe_exact_frame_count(video_path, source_probe, fps, skip_first_frames, frame_load_cap)
             padded_frames = pad_17k5(orig_frames) if pad_to_17k5 else orig_frames
             audio = (
                 _extract_audio(video_path, fps, skip_first_frames, orig_frames, padded_frames)
-                if probe["has_audio"]
+                if source_probe["has_audio"]
                 else None
             )
             images = make_probe_image()
@@ -553,6 +554,33 @@ class LoadVideoFast(io.ComfyNode):
             f"{width}\u00d7{height} \u2022 {padded_frames}f{pad_str} \u2022 {fps:g}fps{stream_tag}",
             "info",
         )
+        if source_probe is not None:
+            source_frames = _estimate_frame_count(source_probe, fps, 0, 0)
+        elif frame_load_cap and frame_load_cap > 0:
+            try:
+                source_frames = _estimate_frame_count(probe_video(video_path), fps, 0, 0)
+            except Exception:
+                source_frames = orig_frames + max(0, int(skip_first_frames))
+        else:
+            source_frames = orig_frames + max(0, int(skip_first_frames))
+
+        _orig_pv_as_dict = preview.as_dict
+        _video_meta = [
+            {
+                "fps": float(fps),
+                "orig_frames": int(orig_frames),
+                "source_frames": int(max(orig_frames, source_frames)),
+                "skip_first_frames": int(skip_first_frames),
+                "frame_load_cap": int(frame_load_cap),
+            }
+        ]
+
+        def _pv_as_dict_with_meta():
+            d = dict(_orig_pv_as_dict())
+            d["minimax_video_meta"] = _video_meta
+            return d
+
+        preview.as_dict = _pv_as_dict_with_meta
 
         return io.NodeOutput(
             images,

@@ -12,12 +12,15 @@ const PLACEHOLDER_WIDGET = "minimax_layout_placeholder";
 const MIN_PREVIEW_HEIGHT = 60;
 const DEFAULT_VIDEO_VOLUME = 0.15;
 const RESET_ZERO_WIDGETS = new Set(["frame_load_cap", "skip_first_frames"]);
+const TRIM_BAR_TOOLTIP =
+    "Visual trim bar (exact on CFR; approx ±1f on VFR). [In] writes skip_first_frames; [Out] writes frame_load_cap.";
 
 const savedWidgetSizing = new WeakMap();
 const previewObservers = new WeakMap();
 const nodeObservedElements = new WeakMap();
 const hookedRemoveWidgets = new WeakSet();
 const hookedRemovedNodes = new WeakSet();
+const trimBarCleanups = new WeakMap();
 
 function parseStrictInt(val) {
     if (val == null) return null;
@@ -34,6 +37,25 @@ function clampIntWidget(widget, val) {
     if (min != null && n < min) n = min;
     if (max != null && n > max) n = max;
     return n;
+}
+
+function commitIntWidgetValue(widget, targetNode, nextVal, pos = [0, 0], event = null, canvas = null) {
+    if (!widget || !targetNode) return false;
+    const parsed = parseStrictInt(nextVal);
+    if (parsed === null) return false;
+    const clamped = clampIntWidget(widget, parsed);
+    if (clamped !== widget.value) {
+        const prevVal = widget.value;
+        targetNode.graph?.beforeChange?.();
+        widget.value = clamped;
+        widget.callback?.(widget.value, canvas ?? app.canvas, targetNode, pos, event);
+        targetNode.onWidgetChanged?.(widget.name, widget.value, prevVal, widget);
+        targetNode.graph?.incrementVersion?.();
+        targetNode.graph?.afterChange?.();
+        targetNode.setDirtyCanvas?.(true, true);
+        return true;
+    }
+    return false;
 }
 
 function isWidgetConvertedOrHidden(node, w) {
@@ -75,19 +97,7 @@ function decorateResetToZeroWidget(node, w) {
         Math.max(1, Math.round((widget.options?.step2 ?? widget.options?.step ?? 10) / 10));
 
     const commitValue = (widget, targetNode, nextVal, pos, event, canvas) => {
-        const parsed = parseStrictInt(nextVal);
-        if (parsed === null) return;
-        const clamped = clampIntWidget(widget, parsed);
-        if (clamped !== widget.value) {
-            const prevVal = widget.value;
-            targetNode.graph?.beforeChange?.();
-            widget.value = clamped;
-            widget.callback?.(widget.value, canvas ?? app.canvas, targetNode, pos, event);
-            targetNode.onWidgetChanged?.(widget.name, widget.value, prevVal, widget);
-            targetNode.graph?.incrementVersion?.();
-            targetNode.graph?.afterChange?.();
-            targetNode.setDirtyCanvas?.(true, true);
-        }
+        commitIntWidgetValue(widget, targetNode, nextVal, pos, event, canvas);
     };
 
     w.callback = function (v, canvas, targetNode, pos, event) {
@@ -295,8 +305,159 @@ function applyDefaultVideoVolume(root) {
     }
 }
 
+function cleanupTrimBar(element) {
+    if (!element) return;
+    const cleanup = trimBarCleanups.get(element);
+    if (cleanup) {
+        cleanup();
+        trimBarCleanups.delete(element);
+    }
+}
+
+function ensureLoadVideoTrimBar(element, node) {
+    const cls = node?.comfyClass || node?.type;
+    if (cls !== "LoadVideoFast" || !element) return;
+    const video = element.querySelector?.("video");
+    if (!video) return;
+
+    const existing = element.querySelector?.(".mm-trim-bar");
+    if (existing && trimBarCleanups.has(element)) {
+        existing._mmRefresh?.();
+        return;
+    }
+
+    if (!element.style.position) {
+        element.style.position = "relative";
+    }
+
+    const bar = document.createElement("div");
+    bar.className = "mm-trim-bar";
+    bar.title = TRIM_BAR_TOOLTIP;
+    bar.style.cssText =
+        "position:absolute;left:6px;right:6px;bottom:34px;z-index:8;" +
+        "display:flex;align-items:center;gap:4px;padding:3px 6px;border-radius:4px;" +
+        "background:rgba(24,26,31,0.88);border:1px solid #3a3f4b;" +
+        "font-family:system-ui,-apple-system,'Segoe UI',sans-serif;color:#f4f5f7;" +
+        "box-sizing:border-box;user-select:none;";
+
+    const btnCss =
+        "padding:1px 6px;border-radius:3px;border:1px solid #454b59;background:#262a33;" +
+        "color:#e5e7eb;font:600 10px/1.4 monospace;cursor:pointer;";
+
+    const makeBtn = (text, title) => {
+        const b = document.createElement("button");
+        b.type = "button";
+        b.textContent = text;
+        b.title = title;
+        b.style.cssText = btnCss;
+        return b;
+    };
+
+    const prevBtn = makeBtn("←", `Step -1 frame (${TRIM_BAR_TOOLTIP})`);
+    const nextBtn = makeBtn("→", `Step +1 frame (${TRIM_BAR_TOOLTIP})`);
+    const readout = document.createElement("span");
+    readout.className = "mm-trim-bar__readout";
+    readout.textContent = "f0 / 0";
+    readout.style.cssText =
+        "flex:1 1 auto;text-align:center;font:600 10px/1.2 monospace;color:#dbeafe;" +
+        "font-variant-numeric:tabular-nums;white-space:nowrap;";
+    const inBtn = makeBtn("[In]", "Set skip_first_frames to current frame (exact on CFR; approx ±1f on VFR)");
+    const outBtn = makeBtn("[Out]", "Set frame_load_cap to end at current frame (exact on CFR; approx ±1f on VFR)");
+
+    bar.appendChild(prevBtn);
+    bar.appendChild(nextBtn);
+    bar.appendChild(readout);
+    bar.appendChild(inBtn);
+    bar.appendChild(outBtn);
+    element.appendChild(bar);
+
+    const resolveFps = () => {
+        const metaFps = Number(node._minimaxVideoMeta?.fps);
+        if (Number.isFinite(metaFps) && metaFps > 0) return metaFps;
+        const rateW = node.widgets?.find((w) => w?.name === "force_rate");
+        const wFps = Number(rateW?.value);
+        if (Number.isFinite(wFps) && wFps > 0) return wFps;
+        return 24;
+    };
+
+    const resolveTotalFrames = (fps) => {
+        const metaTotal = Number(node._minimaxVideoMeta?.source_frames);
+        if (Number.isFinite(metaTotal) && metaTotal > 0) return Math.round(metaTotal);
+        const dur = Number(video.duration);
+        if (Number.isFinite(dur) && dur > 0) return Math.max(1, Math.round(dur * fps));
+        return 0;
+    };
+
+    const currentFrame = () => {
+        const fps = resolveFps();
+        return Math.max(0, Math.round((Number(video.currentTime) || 0) * fps));
+    };
+
+    const refresh = () => {
+        const fps = resolveFps();
+        const f = Math.max(0, Math.round((Number(video.currentTime) || 0) * fps));
+        const tot = resolveTotalFrames(fps);
+        readout.textContent = tot > 0 ? `f${f} / ${tot}` : `f${f}`;
+    };
+
+    const step = (delta) => {
+        video.pause?.();
+        const fps = resolveFps();
+        const tot = resolveTotalFrames(fps);
+        const cur = Math.max(0, Math.round((Number(video.currentTime) || 0) * fps));
+        const maxFrame = tot > 0 ? tot - 1 : Math.max(0, cur + delta);
+        const nextF = Math.min(maxFrame, Math.max(0, cur + delta));
+        const dur = Number(video.duration);
+        const nextTime = nextF / fps;
+        try {
+            video.currentTime = Number.isFinite(dur) && dur > 0 ? Math.min(dur, nextTime) : nextTime;
+        } catch {
+            // ignore before metadata
+        }
+        refresh();
+    };
+
+    const setInPoint = () => {
+        const skipW = node.widgets?.find((w) => w?.name === "skip_first_frames");
+        if (!skipW) return;
+        commitIntWidgetValue(skipW, node, currentFrame());
+        refresh();
+    };
+
+    const setOutPoint = () => {
+        const capW = node.widgets?.find((w) => w?.name === "frame_load_cap");
+        if (!capW) return;
+        const skipW = node.widgets?.find((w) => w?.name === "skip_first_frames");
+        const skip = Math.max(0, parseStrictInt(skipW?.value) ?? 0);
+        const cur = currentFrame();
+        const cap = Math.max(1, cur - skip + 1);
+        commitIntWidgetValue(capW, node, cap);
+        refresh();
+    };
+
+    prevBtn.addEventListener?.("click", () => step(-1));
+    nextBtn.addEventListener?.("click", () => step(1));
+    inBtn.addEventListener?.("click", setInPoint);
+    outBtn.addEventListener?.("click", setOutPoint);
+    video.addEventListener?.("timeupdate", refresh);
+    video.addEventListener?.("seeked", refresh);
+    video.addEventListener?.("loadedmetadata", refresh);
+
+    bar._mmRefresh = refresh;
+    bar._mmApi = { step, setInPoint, setOutPoint, refresh, readout, prevBtn, nextBtn, inBtn, outBtn };
+    refresh();
+
+    trimBarCleanups.set(element, () => {
+        video.removeEventListener?.("timeupdate", refresh);
+        video.removeEventListener?.("seeked", refresh);
+        video.removeEventListener?.("loadedmetadata", refresh);
+        bar.remove?.();
+    });
+}
+
 function disconnectPreviewObserver(element) {
     if (!element) return;
+    cleanupTrimBar(element);
     const obs = previewObservers.get(element);
     if (obs) {
         obs.disconnect();
@@ -309,12 +470,16 @@ function disconnectPreviewObserver(element) {
 
 function observePreviewVolume(element, widget, node) {
     applyDefaultVideoVolume(element);
+    ensureLoadVideoTrimBar(element, node);
     if (!element || typeof MutationObserver !== "function") return;
     if (!previewObservers.has(element)) {
         if (element.dataset) {
             element.dataset.minimaxVolObserved = "1";
         }
-        const obs = new MutationObserver(() => applyDefaultVideoVolume(element));
+        const obs = new MutationObserver(() => {
+            applyDefaultVideoVolume(element);
+            ensureLoadVideoTrimBar(element, node);
+        });
         obs.observe(element, {
             childList: true,
             subtree: true,
@@ -650,9 +815,13 @@ app.registerExtension({
         };
 
         const origOnExecuted = nodeType.prototype.onExecuted;
-        nodeType.prototype.onExecuted = function (...args) {
+        nodeType.prototype.onExecuted = function (output, ...rest) {
             removePlaceholder(this, false);
-            const res = origOnExecuted?.apply(this, args);
+            const meta = output?.minimax_video_meta?.[0];
+            if (meta && typeof meta === "object") {
+                this._minimaxVideoMeta = meta;
+            }
+            const res = origOnExecuted?.apply(this, [output, ...rest]);
             requestAnimationFrame(() => applyPreviewVisibility(this, Boolean(this.properties?.hidePreview)));
             return res;
         };

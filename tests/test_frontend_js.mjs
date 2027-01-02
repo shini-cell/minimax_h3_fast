@@ -896,5 +896,55 @@ const statusExt = registered["shini_nodes.status_ui"];
     assert.equal(node.widgets.find((x) => x.name === "minimax_ab_compare"), undefined);
 }
 
+// #12: #5a LoadVideoFast visual trim bar (frame readout, step, [In]/[Out] undo-safe widget writes)
+{
+    const NT = makeNodeType("LoadVideoFast");
+    await previewExt.beforeRegisterNodeDef(NT, { name: "LoadVideoFast" });
+    const node = new NT();
+    const rateW = makeBaseWidget("force_rate", "number", 24, { min: 0, max: 240 });
+    const capW = makeBaseWidget("frame_load_cap", "number", 0, { min: 0, max: 100000 });
+    const skipW = makeBaseWidget("skip_first_frames", "number", 0, { min: 0, max: 100000 });
+    node.widgets.push(rateW, capW, skipW);
+
+    const prevEl = makeFakeElement("div");
+    const vid = makeFakeElement("video");
+    vid.duration = 311 / 24;
+    vid.currentTime = 142 / 24;
+    prevEl.appendChild(vid);
+    const pw = node.addDOMWidget("video-preview", "preview", prevEl);
+    node.onNodeCreated();
+    await Promise.resolve();
+    node.onExecuted({
+        minimax_video_meta: [{ fps: 24, orig_frames: 311, source_frames: 311, skip_first_frames: 0, frame_load_cap: 0 }],
+    });
+
+    const bar = prevEl.querySelector(".mm-trim-bar");
+    assert.ok(bar && bar._mmApi, "expected trim bar attached to LoadVideoFast preview");
+    assert.match(bar.title, /VFR/);
+    assert.equal(bar._mmApi.readout.textContent, "f142 / 311");
+
+    // Step +1 frame -> f143
+    bar._mmApi.nextBtn.dispatch("click");
+    assert.equal(bar._mmApi.readout.textContent, "f143 / 311");
+
+    // Click [In] -> sets skip_first_frames=143 with undo hooks
+    bar._mmApi.inBtn.dispatch("click");
+    assert.equal(skipW.value, 143);
+    assert.equal(node.graph.beforeCalls, 1);
+    assert.equal(node.graph.afterCalls, 1);
+
+    // Seek to f200 and click [Out] -> frame_load_cap = 200 - 143 + 1 = 58
+    vid.currentTime = 200 / 24;
+    vid.dispatch("seeked");
+    assert.equal(bar._mmApi.readout.textContent, "f200 / 311");
+    bar._mmApi.outBtn.dispatch("click");
+    assert.equal(capW.value, 58);
+    assert.equal(node.graph.beforeCalls, 2);
+
+    // Removing widget cleans up trim bar
+    pw.onRemove();
+    assert.equal(prevEl.querySelector(".mm-trim-bar"), null);
+}
+
 
 console.log("test_frontend_js.mjs: ALL PASSED");

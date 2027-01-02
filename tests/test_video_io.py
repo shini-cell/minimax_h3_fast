@@ -115,6 +115,10 @@ def test_load_video_as_mask_returns_3d_gray(rotated_mp4: Path, monkeypatch: pyte
     assert out_path == str(rotated_mp4)
     assert out_skip == 0
     assert res.ui.as_dict()["images"][0]["filename"] == rotated_mp4.name
+    meta = res.ui.as_dict()["minimax_video_meta"][0]
+    assert meta["fps"] == pytest.approx(24.0)
+    assert meta["orig_frames"] == orig_frames
+    assert meta["source_frames"] >= orig_frames
 
 
 def test_load_video_vfr_extra_frames_no_overflow(sample_mp4: Path, monkeypatch: pytest.MonkeyPatch):
