@@ -322,8 +322,13 @@ function ensureLoadVideoTrimBar(element, node) {
 
     const existing = element.querySelector?.(".mm-trim-bar");
     if (existing && trimBarCleanups.has(element)) {
-        existing._mmRefresh?.();
-        return;
+        if (existing._mmVideo === video) {
+            existing._mmRefresh?.();
+            return;
+        }
+        cleanupTrimBar(element);
+    } else if (existing) {
+        existing.remove?.();
     }
 
     if (!element.style.position) {
@@ -334,11 +339,17 @@ function ensureLoadVideoTrimBar(element, node) {
     bar.className = "mm-trim-bar";
     bar.title = TRIM_BAR_TOOLTIP;
     bar.style.cssText =
-        "position:absolute;left:6px;right:6px;bottom:34px;z-index:8;" +
+        "position:absolute;left:6px;right:6px;top:6px;z-index:8;" +
         "display:flex;align-items:center;gap:4px;padding:3px 6px;border-radius:4px;" +
         "background:rgba(24,26,31,0.88);border:1px solid #3a3f4b;" +
         "font-family:system-ui,-apple-system,'Segoe UI',sans-serif;color:#f4f5f7;" +
         "box-sizing:border-box;user-select:none;";
+
+    const stopProp = (e) => {
+        e?.stopPropagation?.();
+    };
+    bar.addEventListener?.("pointerdown", stopProp);
+    bar.addEventListener?.("mousedown", stopProp);
 
     const btnCss =
         "padding:1px 6px;border-radius:3px;border:1px solid #454b59;background:#262a33;" +
@@ -372,11 +383,11 @@ function ensureLoadVideoTrimBar(element, node) {
     element.appendChild(bar);
 
     const resolveFps = () => {
-        const metaFps = Number(node._minimaxVideoMeta?.fps);
-        if (Number.isFinite(metaFps) && metaFps > 0) return metaFps;
         const rateW = node.widgets?.find((w) => w?.name === "force_rate");
         const wFps = Number(rateW?.value);
         if (Number.isFinite(wFps) && wFps > 0) return wFps;
+        const metaFps = Number(node._minimaxVideoMeta?.fps);
+        if (Number.isFinite(metaFps) && metaFps > 0) return metaFps;
         return 24;
     };
 
@@ -430,8 +441,15 @@ function ensureLoadVideoTrimBar(element, node) {
         const skipW = node.widgets?.find((w) => w?.name === "skip_first_frames");
         const skip = Math.max(0, parseStrictInt(skipW?.value) ?? 0);
         const cur = currentFrame();
-        const cap = Math.max(1, cur - skip + 1);
-        commitIntWidgetValue(capW, node, cap);
+        if (cur < skip) {
+            if (skipW) {
+                commitIntWidgetValue(skipW, node, cur);
+            }
+            commitIntWidgetValue(capW, node, 1);
+        } else {
+            const cap = Math.max(1, cur - skip + 1);
+            commitIntWidgetValue(capW, node, cap);
+        }
         refresh();
     };
 
@@ -443,6 +461,7 @@ function ensureLoadVideoTrimBar(element, node) {
     video.addEventListener?.("seeked", refresh);
     video.addEventListener?.("loadedmetadata", refresh);
 
+    bar._mmVideo = video;
     bar._mmRefresh = refresh;
     bar._mmApi = { step, setInPoint, setOutPoint, refresh, readout, prevBtn, nextBtn, inBtn, outBtn };
     refresh();

@@ -1073,6 +1073,44 @@ const statusExt = registered["shini_nodes.status_ui"];
     assert.equal(capW.value, 58);
     assert.equal(node.graph.beforeCalls, 2);
 
+    // [UI] Trim bar sits at top:6px (clears native controls) and stops pointerdown/mousedown propagation
+    assert.match(bar.style.cssText, /top:6px/);
+    let propStopped = 0;
+    bar.dispatch("pointerdown", { stopPropagation() { propStopped++; } });
+    bar.dispatch("mousedown", { stopPropagation() { propStopped++; } });
+    assert.equal(propStopped, 2);
+
+    // [Out] when curFrame < skip_first_frames clamps skip down to cur and sets frame_load_cap = 1
+    vid.currentTime = 40 / 24;
+    vid.dispatch("seeked");
+    bar._mmApi.outBtn.dispatch("click");
+    assert.equal(skipW.value, 40);
+    assert.equal(capW.value, 1);
+
+    // resolveFps prefers live force_rate > 0 over stale _minimaxVideoMeta.fps, and falls back when force_rate == 0
+    rateW.value = 12;
+    vid.currentTime = 2.0; // 24 frames at 12fps (not 48 at stale 24fps)
+    vid.dispatch("seeked");
+    assert.equal(bar._mmApi.readout.textContent, "f24 / 311");
+    rateW.value = 0; // falls back to _minimaxVideoMeta.fps (24)
+    vid.dispatch("seeked");
+    assert.equal(bar._mmApi.readout.textContent, "f48 / 311");
+
+    // Swapping <video> inside prevEl rebuilds trim bar bound to the new <video> (no detached video ref)
+    const obs = observers[observers.length - 1];
+    vid.remove();
+    const vid2 = makeFakeElement("video");
+    vid2.duration = 10.0;
+    vid2.currentTime = 1.0; // f24 at 24fps
+    prevEl.appendChild(vid2);
+    obs.cb();
+    const bar2 = prevEl.querySelector(".mm-trim-bar");
+    assert.ok(bar2 && bar2 !== bar, "expected trim bar rebuilt for swapped <video>");
+    assert.equal(bar2._mmVideo, vid2);
+    assert.equal(bar2._mmApi.readout.textContent, "f24 / 311");
+    bar2._mmApi.nextBtn.dispatch("click");
+    assert.ok(Math.abs(vid2.currentTime - 25 / 24) < 1e-6, "expected step button to drive new <video>");
+
     // Removing widget cleans up trim bar
     pw.onRemove();
     assert.equal(prevEl.querySelector(".mm-trim-bar"), null);
