@@ -1,12 +1,171 @@
-"""True non-reclaimable RAM statistics and ComfyUI PromptServer route."""
+"""True non-reclaimable RAM + lightweight cached NVML GPU statistics and ComfyUI PromptServer route."""
 
 from __future__ import annotations
 
 import os
+import warnings
 from typing import Any
 
 _ROUTES_REGISTERED = False
 _CGROUP_V1_UNLIMITED = 10**15
+
+# Cached NVML handle state (zero background threads, zero WS push loop, lazy init on first GPU poll).
+_NVML_INIT_DONE = False
+_NVML_MOD: Any = None
+_NVML_HANDLE: Any = None
+_NVML_GPU_NAME: str | None = None
+_NVML_POWER_LIMIT_W: float | None = None
+_NVML_LOGICAL_IDX: int | None = None
+
+
+def reset_gpu_stats_cache() -> None:
+    """Reset cached NVML state (used by unit tests)."""
+    global _NVML_INIT_DONE, _NVML_MOD, _NVML_HANDLE, _NVML_GPU_NAME, _NVML_POWER_LIMIT_W, _NVML_LOGICAL_IDX
+    _NVML_INIT_DONE = False
+    _NVML_MOD = None
+    _NVML_HANDLE = None
+    _NVML_GPU_NAME = None
+    _NVML_POWER_LIMIT_W = None
+    _NVML_LOGICAL_IDX = None
+
+
+def _resolve_active_cuda_index() -> int | None:
+    """Return active logical CUDA device index (reusing _ffmpeg._active_cuda_index)."""
+    try:
+        try:
+            from ._ffmpeg import _active_cuda_index
+        except ImportError:
+            from _ffmpeg import _active_cuda_index
+        return _active_cuda_index()
+    except Exception:
+        try:
+            import torch
+
+            return 0 if torch.cuda.is_available() else None
+        except Exception:
+            return None
+
+
+def _resolve_nvml_handle(pynvml_mod: Any, logical_idx: int) -> Any:
+    """Resolve physical NVML handle for logical CUDA index, respecting CUDA_VISIBLE_DEVICES."""
+    cvd = os.environ.get("CUDA_VISIBLE_DEVICES", "").strip()
+    if cvd:
+        entries = [part.strip() for part in cvd.split(",") if part.strip()]
+        if 0 <= logical_idx < len(entries):
+            token = entries[logical_idx]
+            if token.startswith(("GPU-", "MIG-")):
+                return pynvml_mod.nvmlDeviceGetHandleByUUID(token.encode("utf-8"))
+            try:
+                return pynvml_mod.nvmlDeviceGetHandleByIndex(int(token))
+            except ValueError:
+                pass
+    return pynvml_mod.nvmlDeviceGetHandleByIndex(logical_idx)
+
+
+def _ensure_nvml_handle() -> bool:
+    """Lazily initialize NVML and cache the active GPU handle once."""
+    global _NVML_INIT_DONE, _NVML_MOD, _NVML_HANDLE, _NVML_GPU_NAME, _NVML_POWER_LIMIT_W, _NVML_LOGICAL_IDX
+    if _NVML_INIT_DONE:
+        return _NVML_HANDLE is not None
+    _NVML_INIT_DONE = True
+
+    logical_idx = _resolve_active_cuda_index()
+    if logical_idx is None:
+        return False
+    _NVML_LOGICAL_IDX = int(logical_idx)
+
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", FutureWarning)
+            import pynvml  # type: ignore[import-untyped]
+    except Exception:
+        return False
+
+    try:
+        pynvml.nvmlInit()
+        handle = _resolve_nvml_handle(pynvml, _NVML_LOGICAL_IDX)
+    except Exception:
+        return False
+
+    _NVML_MOD = pynvml
+    _NVML_HANDLE = handle
+
+    try:
+        raw_name = pynvml.nvmlDeviceGetName(handle)
+        _NVML_GPU_NAME = raw_name.decode("utf-8", errors="replace") if isinstance(raw_name, bytes) else str(raw_name)
+    except Exception:
+        _NVML_GPU_NAME = None
+
+    try:
+        _NVML_POWER_LIMIT_W = round(float(pynvml.nvmlDeviceGetEnforcedPowerLimit(handle)) / 1000.0, 1)
+    except Exception:
+        try:
+            _NVML_POWER_LIMIT_W = round(float(pynvml.nvmlDeviceGetPowerManagementLimit(handle)) / 1000.0, 1)
+        except Exception:
+            _NVML_POWER_LIMIT_W = None
+
+    return True
+
+
+def get_gpu_stats() -> dict[str, Any] | None:
+    """Query cached NVML device handle for GPU%, VRAM, Temp, and Power (returns None if unavailable)."""
+    if not _ensure_nvml_handle():
+        return None
+
+    nvml = _NVML_MOD
+    handle = _NVML_HANDLE
+
+    util_pct: int | None = None
+    try:
+        util = nvml.nvmlDeviceGetUtilizationRates(handle)
+        util_pct = int(util.gpu)
+    except Exception:
+        pass
+
+    vram_used: int | None = None
+    vram_total: int | None = None
+    try:
+        mem = nvml.nvmlDeviceGetMemoryInfo(handle)
+        vram_used = int(mem.used)
+        vram_total = int(mem.total)
+    except Exception:
+        pass
+
+    vram_peak: int | None = None
+    try:
+        import torch
+
+        if torch.cuda.is_available() and _NVML_LOGICAL_IDX is not None:
+            vram_peak = int(torch.cuda.max_memory_allocated(_NVML_LOGICAL_IDX))
+    except Exception:
+        pass
+
+    temp_c: int | None = None
+    try:
+        temp_sensor = getattr(nvml, "NVML_TEMPERATURE_GPU", 0)
+        temp_c = int(nvml.nvmlDeviceGetTemperature(handle, temp_sensor))
+    except Exception:
+        pass
+
+    power_w: float | None = None
+    try:
+        power_w = round(float(nvml.nvmlDeviceGetPowerUsage(handle)) / 1000.0, 1)
+    except Exception:
+        pass
+
+    if util_pct is None and vram_used is None and temp_c is None and power_w is None:
+        return None
+
+    return {
+        "name": _NVML_GPU_NAME,
+        "util_pct": util_pct,
+        "vram_used_bytes": vram_used,
+        "vram_total_bytes": vram_total,
+        "vram_peak_bytes": vram_peak,
+        "temp_c": temp_c,
+        "power_w": power_w,
+        "power_limit_w": _NVML_POWER_LIMIT_W,
+    }
 
 
 def _parse_kv_int(path: str) -> dict[str, int] | None:
@@ -167,7 +326,10 @@ def register_ram_stats_routes() -> bool:
 
     @routes.get("/shini_nodes/ram_stats")
     async def _minimax_ram_stats(request):
-        return web.json_response(get_true_ram_stats())
+        data = get_true_ram_stats()
+        if request.query.get("gpu") in ("1", "true", "yes"):
+            data["gpu"] = get_gpu_stats()
+        return web.json_response(data)
 
     _ROUTES_REGISTERED = True
     return True

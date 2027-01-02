@@ -24,6 +24,7 @@ globalThis.__MINIMAX_TEST_APP__ = {
     extensionManager: { toast: { add: (t) => state.toasts.push(t) } },
     registerExtension(ext) { registered[ext.name] = ext; },
 };
+const apiEventListeners = {};
 globalThis.__MINIMAX_TEST_API__ = {
     async fetchApi(url, opts) {
         fetchCalls.push({ url, opts });
@@ -33,27 +34,91 @@ globalThis.__MINIMAX_TEST_API__ = {
             async json() { return { cleared_files: 1, freed_bytes: 1024, nodes: {}, total_files: 0, total_bytes: 0 }; },
         };
     },
+    apiURL(p) { return p; },
+    addEventListener(type, cb) {
+        (apiEventListeners[type] ||= []).push(cb);
+    },
+    dispatchEvent(type, detail) {
+        for (const cb of apiEventListeners[type] || []) {
+            cb({ type, detail });
+        }
+    },
 };
 
 function makeFakeElement(tag = "div") {
     const attrs = {};
     const children = [];
+    const listeners = {};
     let connected = true;
+    const matchSel = (node, sel) => {
+        if (!sel) return false;
+        for (const part of sel.split(",").map((s) => s.trim())) {
+            if (part.startsWith(".")) {
+                const cls = part.slice(1);
+                if (String(node.className || "").split(/\s+/).includes(cls)) return true;
+            } else if (node.tagName === part.toUpperCase()) {
+                return true;
+            }
+        }
+        return false;
+    };
+    const walk = (node, out) => {
+        for (const c of node.children || []) {
+            out.push(c);
+            walk(c, out);
+        }
+    };
     const el = {
         tagName: tag.toUpperCase(),
+        className: "",
         style: {},
         dataset: {},
         attrs,
         hidden: false,
         innerHTML: "",
+        textContent: "",
         children,
+        paused: true,
+        currentTime: 0,
+        duration: 0,
+        volume: 1,
+        muted: false,
+        src: "",
         get isConnected() { return connected; },
         setConnected(v) { connected = v; },
         appendChild(c) { children.push(c); c.parentNode = el; return c; },
-        remove() { connected = false; },
-        querySelector() { return null; },
-        querySelectorAll() { return []; },
+        remove() {
+            connected = false;
+            if (el.parentNode?.children) {
+                const i = el.parentNode.children.indexOf(el);
+                if (i !== -1) el.parentNode.children.splice(i, 1);
+            }
+        },
+        querySelector(sel) {
+            const all = [];
+            walk(el, all);
+            return all.find((n) => matchSel(n, sel)) || null;
+        },
+        querySelectorAll(sel) {
+            const all = [];
+            walk(el, all);
+            return all.filter((n) => matchSel(n, sel));
+        },
         setAttribute(k, v) { attrs[k] = v; },
+        addEventListener(ev, cb) { (listeners[ev] ||= []).push(cb); },
+        removeEventListener(ev, cb) {
+            if (!listeners[ev]) return;
+            const i = listeners[ev].indexOf(cb);
+            if (i !== -1) listeners[ev].splice(i, 1);
+        },
+        dispatch(ev, payload = {}) {
+            for (const cb of listeners[ev] || []) cb(payload);
+        },
+        pause() { el.paused = true; },
+        play() { el.paused = false; return Promise.resolve(); },
+        load() {},
+        focus() {},
+        getBoundingClientRect() { return { left: 0, top: 0, width: 400, height: 300 }; },
     };
     return el;
 }
@@ -71,9 +136,26 @@ class FakeMutationObserver {
 }
 
 globalThis.MutationObserver = FakeMutationObserver;
-globalThis.document = { createElement: (tag) => makeFakeElement(tag) };
-globalThis.requestAnimationFrame = (fn) => fn();
-globalThis.LiteGraph = { vueNodesMode: false, NODE_SLOT_HEIGHT: 20 };
+globalThis.document = { createElement: (tag) => makeFakeElement(tag), hidden: false };
+let _rafDepth = 0;
+globalThis.requestAnimationFrame = (fn) => {
+    if (_rafDepth > 0) return 1;
+    _rafDepth++;
+    try {
+        fn();
+    } finally {
+        _rafDepth--;
+    }
+    return 1;
+};
+globalThis.cancelAnimationFrame = () => {};
+globalThis.LiteGraph = {
+    vueNodesMode: false,
+    NODE_SLOT_HEIGHT: 20,
+    NODE_TITLE_HEIGHT: 30,
+    NODE_DEFAULT_BGCOLOR: "#353535",
+    NODE_TITLE_COLOR: "#cccccc",
+};
 
 async function loadExt(filename) {
     const raw = fs.readFileSync(path.join(JS_DIR, filename), "utf8");
@@ -531,10 +613,11 @@ const statusExt = registered["shini_nodes.status_ui"];
     assert.equal(state.toasts[0].detail, "empty: f3-5 (3f)");
 }
 
-// #10: ram_monitor_ui mounts before settingsGroup, renders GiB, and toggles visibility
+// #10: ram_monitor_ui mounts before settingsGroup, renders RAM + GPU telemetry, skips ?gpu=1 when GPU disabled
 {
     const inserted = [];
     const settingListeners = {};
+    const ramUrls = [];
     globalThis.__MINIMAX_TEST_APP__.menu = {
         settingsGroup: { element: { before: (el) => inserted.push(el) } },
     };
@@ -545,13 +628,24 @@ const statusExt = registered["shini_nodes.status_ui"];
     };
     const origFetch = globalThis.__MINIMAX_TEST_API__.fetchApi;
     const GIB = 1024 ** 3;
+    const sampleGpu = {
+        name: "NVIDIA GeForce RTX 5090",
+        util_pct: 87,
+        vram_used_bytes: 18.2 * GIB,
+        vram_total_bytes: 32 * GIB,
+        vram_peak_bytes: 22.5 * GIB,
+        temp_c: 64,
+        power_w: 385.2,
+        power_limit_w: 575.0,
+    };
     globalThis.__MINIMAX_TEST_API__.fetchApi = async (url, opts) => {
-        if (url === "/shini_nodes/ram_stats") {
+        if (url.startsWith("/shini_nodes/ram_stats")) {
+            ramUrls.push(url);
             return {
                 ok: true,
                 status: 200,
                 async json() {
-                    return {
+                    const base = {
                         source: "cgroup_v2",
                         real_bytes: 18.4 * GIB,
                         cache_bytes: 42.0 * GIB,
@@ -559,6 +653,8 @@ const statusExt = registered["shini_nodes.status_ui"];
                         breakdown: { anon_bytes: 16 * GIB, shmem_bytes: 0.4 * GIB, kernel_bytes: 2 * GIB },
                         process: { rss_anon_bytes: 15.5 * GIB, vm_rss_bytes: 34 * GIB, vm_hwm_bytes: 38 * GIB },
                     };
+                    if (url.includes("gpu=1")) base.gpu = sampleGpu;
+                    return base;
                 },
             };
         }
@@ -576,21 +672,41 @@ const statusExt = registered["shini_nodes.status_ui"];
         ramExt.setup();
         await new Promise((r) => setTimeout(r, 0));
         assert.equal(inserted.length, 1);
+        assert.equal(ramUrls[0], "/shini_nodes/ram_stats?gpu=1");
         const pill = inserted[0];
         assert.equal(pill.id, "minimax-true-ram-monitor");
         assert.equal(pill.className, "mm-ram");
         assert.equal(pill.attrs.role, "group");
-        assert.equal(pill.attrs["aria-label"], "Real and cache RAM usage");
-        assert.equal(pill.children.length, 6);
-        assert.equal(pill.children[0].textContent, "Real RAM");
-        assert.equal(pill.children[2].textContent, "18.4/128G");
-        assert.equal(pill.children[3].textContent, "Cache");
-        assert.equal(pill.children[5].textContent, "42.0G");
+        const ramSec = pill.children[0];
+        const divider = pill.children[1];
+        const gpuSec = pill.children[2];
+        assert.equal(ramSec.children[0].textContent, "Real RAM");
+        assert.equal(ramSec.children[2].textContent, "18.4/128G");
+        assert.equal(ramSec.children[3].textContent, "Cache");
+        assert.equal(ramSec.children[5].textContent, "42.0G");
+        assert.equal(divider.hidden, false);
+        assert.equal(gpuSec.hidden, false);
+        assert.equal(gpuSec.querySelector(".mm-ram__val--gpu").textContent, "87%");
+        assert.equal(gpuSec.querySelector(".mm-ram__val--vram").textContent, "18.2/32.0G");
+        assert.equal(gpuSec.querySelector(".mm-ram__pill--temp").textContent, "64°C");
+        assert.equal(gpuSec.querySelector(".mm-ram__pill--power").textContent, "385W");
         assert.match(pill.title, /Page cache \(reclaimable\): 42\.0 GiB/);
         assert.match(pill.title, /RssAnon 15\.5/);
+        assert.match(pill.title, /RTX 5090/);
+        assert.match(pill.title, /Torch Peak 22\.5 GiB/);
+
+        // Disabling GPU stats omits ?gpu=1 (0 NVML queries) and hides GPU section + divider
+        settingListeners["shini_nodes.show_gpu_stats.change"]({ detail: { value: false } });
+        await new Promise((r) => setTimeout(r, 0));
+        assert.equal(ramUrls[ramUrls.length - 1], "/shini_nodes/ram_stats");
+        assert.equal(gpuSec.hidden, true);
+        assert.equal(divider.hidden, true);
+        assert.equal(ramSec.hidden, false);
+
+        // Disabling RAM too stops polling & hides whole pill
         settingListeners["shini_nodes.show_true_ram.change"]({ detail: { value: false } });
         assert.equal(pill.hidden, true);
-        assert.equal(cleared, 1);
+        assert.ok(cleared >= 1);
 
         // #10b: disabling aborts an in-flight ram_stats poll, prevents stale updates, and re-enabling resumes cleanly
         let aborted = false;
@@ -615,7 +731,7 @@ const statusExt = registered["shini_nodes.status_ui"];
             },
         });
         await new Promise((r) => setTimeout(r, 0));
-        assert.equal(pill.children[2].textContent, "18.4/128G", "stale response after disable must not update DOM");
+        assert.equal(ramSec.children[2].textContent, "18.4/128G", "stale response after disable must not update DOM");
 
         // Next poll after re-enable works (inflight was reset in finally)
         globalThis.__MINIMAX_TEST_API__.fetchApi = async () => ({
@@ -627,7 +743,7 @@ const statusExt = registered["shini_nodes.status_ui"];
         });
         settingListeners["shini_nodes.show_true_ram.change"]({ detail: { value: true } });
         await new Promise((r) => setTimeout(r, 0));
-        assert.equal(pill.children[2].textContent, "32.0/128G");
+        assert.equal(ramSec.children[2].textContent, "32.0/128G");
 
         // #10c: rapid disable -> immediate re-enable before aborted response settles must not drop refresh or apply stale json
         let resolveStaleRes = null;
@@ -662,7 +778,7 @@ const statusExt = registered["shini_nodes.status_ui"];
         await new Promise((r) => setTimeout(r, 0));
         resolveStaleJson({ source: "cgroup_v2", real_bytes: 99 * GIB, cache_bytes: 1 * GIB, limit_bytes: 128 * GIB });
         await new Promise((r) => setTimeout(r, 0));
-        assert.equal(pill.children[2].textContent, "40.0/128G", "stale aborted response must not overwrite DOM after re-enable");
+        assert.equal(ramSec.children[2].textContent, "40.0/128G", "stale aborted response must not overwrite DOM after re-enable");
 
         // #10d: network/server error flags data-stale="true" + tooltip, and subsequent success clears stale
         globalThis.__MINIMAX_TEST_API__.fetchApi = async () => {
@@ -678,15 +794,15 @@ const statusExt = registered["shini_nodes.status_ui"];
             ok: true,
             status: 200,
             async json() {
-                return { source: "cgroup_v2", real_bytes: 20 * GIB, cache_bytes: 8 * GIB, limit_bytes: 128 * GIB };
+                return { source: "cgroup_v2", real_bytes: 20 * GIB, cache_bytes: 8 * GIB, limit_bytes: 128 * GIB, gpu: null };
             },
         });
-        settingListeners["shini_nodes.show_true_ram.change"]({ detail: { value: false } });
-        settingListeners["shini_nodes.show_true_ram.change"]({ detail: { value: true } });
+        settingListeners["shini_nodes.show_gpu_stats.change"]({ detail: { value: true } });
         await new Promise((r) => setTimeout(r, 0));
         assert.equal(pill.dataset.stale, undefined, "expected stale flag cleared on recovery");
         assert.equal(pill.dataset.noCache, undefined, "expected cache row visible on Linux cgroup_v2");
-        assert.equal(pill.children[2].textContent, "20.0/128G");
+        assert.equal(gpuSec.hidden, true, "expected GPU section hidden gracefully when gpu is null");
+        assert.equal(ramSec.children[2].textContent, "20.0/128G");
         assert.doesNotMatch(pill.title, /stale/);
 
         // Windows psutil (cache_bytes=0) hides Cache row and omits Page cache tooltip line
@@ -708,5 +824,6 @@ const statusExt = registered["shini_nodes.status_ui"];
         globalThis.__MINIMAX_TEST_API__.fetchApi = origFetch;
     }
 }
+
 
 console.log("test_frontend_js.mjs: ALL PASSED");
