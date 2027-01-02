@@ -141,14 +141,15 @@ function drawRoundedRect(ctx, x, y, w, h, r) {
     }
 }
 
-function drawTimingBadge(ctx, durationSec) {
+function drawTimingBadge(ctx, durationSec, node) {
     const label = formatDuration(durationSec);
     if (!label) return;
     const LG = globalThis.LiteGraph || {};
     const titleH = Number(LG.NODE_TITLE_HEIGHT) || 30;
     const badgeH = Math.max(16, titleH - 10);
+    const isTitleless = LG.NO_TITLE != null && node?.title_mode === LG.NO_TITLE;
     const x = 0;
-    const y = -titleH - 20;
+    const y = isTitleless ? -badgeH - 4 : -titleH - 20;
 
     ctx.save();
     ctx.font = "12px Inter, system-ui, -apple-system, sans-serif";
@@ -188,21 +189,29 @@ function attachTimingDraw(proto) {
     WRAPPED_PROTOS.add(proto);
     const origDraw = proto.onDrawForeground;
     proto.onDrawForeground = function (ctx, ...rest) {
-        const res = origDraw?.apply(this, [ctx, ...rest]);
-        if (
-            !timingsEnabled ||
-            !ctx ||
-            !this._shiniExecDuration ||
-            globalThis.LiteGraph?.vueNodesMode
-        ) {
-            return res;
+        if (this._shiniDrawingTiming) {
+            return origDraw?.apply(this, [ctx, ...rest]);
         }
-        const scale = app.canvas?.ds?.scale ?? 1;
-        if (scale < (app.canvas?.low_quality_zoom_threshold ?? 0.5)) {
+        this._shiniDrawingTiming = true;
+        try {
+            const res = origDraw?.apply(this, [ctx, ...rest]);
+            if (
+                !timingsEnabled ||
+                !ctx ||
+                !this._shiniExecDuration ||
+                globalThis.LiteGraph?.vueNodesMode
+            ) {
+                return res;
+            }
+            const scale = app.canvas?.ds?.scale ?? 1;
+            if (scale < (app.canvas?.low_quality_zoom_threshold ?? 0.5)) {
+                return res;
+            }
+            drawTimingBadge(ctx, this._shiniExecDuration, this);
             return res;
+        } finally {
+            this._shiniDrawingTiming = false;
         }
-        drawTimingBadge(ctx, this._shiniExecDuration);
-        return res;
     };
 }
 
@@ -226,6 +235,7 @@ app.registerExtension({
         let activeStartMs = 0;
         let runActive = false;
         let runStartMs = 0;
+        let nonCachedCount = 0;
         let stageTotals = { Mask: 0, "Qwen+VAE": 0, Sample: 0, Decode: 0, Other: 0 };
 
         const nowMs = () =>
@@ -238,10 +248,10 @@ app.registerExtension({
             activeStartMs = 0;
             runActive = true;
             runStartMs = nowMs();
+            nonCachedCount = 0;
             stageTotals = { Mask: 0, "Qwen+VAE": 0, Sample: 0, Decode: 0, Other: 0 };
             for (const n of collectAllNodes(app.graph)) {
                 if (n._shiniExecDuration !== undefined) delete n._shiniExecDuration;
-                if (n._shiniExecCached !== undefined) delete n._shiniExecCached;
             }
         };
 
@@ -251,7 +261,6 @@ app.registerExtension({
             const { leaf, ancestors } = resolveExecutionNodes(app.graph, activeNodeId);
             if (leaf) {
                 leaf._shiniExecDuration = (leaf._shiniExecDuration || 0) + elapsedSec;
-                delete leaf._shiniExecCached;
                 const stage = classifyStage(leaf);
                 stageTotals[stage] = (stageTotals[stage] || 0) + elapsedSec;
             }
@@ -271,7 +280,7 @@ app.registerExtension({
             finalizeActive(endMs);
             if (!runActive) return;
             runActive = false;
-            if (!timingsEnabled) return;
+            if (!timingsEnabled || nonCachedCount <= 0) return;
             const totalSec = runStartMs > 0 ? Math.max(0, (endMs - runStartMs) / 1000) : 0;
             const summary = buildBreakdownSummary(stageTotals, totalSec);
             if (summary) {
@@ -289,20 +298,13 @@ app.registerExtension({
             resetRun();
         });
 
-        api.addEventListener?.("execution_cached", (ev) => {
-            const nodes = ev?.detail?.nodes;
-            if (!Array.isArray(nodes)) return;
-            for (const id of nodes) {
-                const { leaf } = resolveExecutionNodes(app.graph, id);
-                if (leaf && !leaf._shiniExecDuration) {
-                    leaf._shiniExecCached = true;
-                }
-            }
-        });
-
         api.addEventListener?.("executing", (ev) => {
             const t = nowMs();
-            const nextId = ev?.detail?.node ?? ev?.detail ?? null;
+            const d = ev?.detail;
+            const nextId =
+                d && typeof d === "object"
+                    ? (d.display_node ?? d.node ?? null)
+                    : (d ?? null);
             if (nextId == null) {
                 finishRun(t);
                 return;
@@ -311,12 +313,13 @@ app.registerExtension({
                 resetRun();
             }
             finalizeActive(t);
+            nonCachedCount += 1;
             activeNodeId = String(nextId);
             activeStartMs = t;
         });
 
         api.addEventListener?.("executed", (ev) => {
-            const id = ev?.detail?.node;
+            const id = ev?.detail?.display_node ?? ev?.detail?.node;
             if (id != null && activeNodeId != null && String(id) === String(activeNodeId)) {
                 finalizeActive(nowMs());
             }

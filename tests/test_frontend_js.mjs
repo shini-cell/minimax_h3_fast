@@ -1192,6 +1192,55 @@ const statusExt = registered["shini_nodes.status_ui"];
         const ctxOff = makeMockCtx();
         sampNode.onDrawForeground(ctxOff);
         assert.equal(ctxOff.ops.length, 0);
+
+        // Re-enable for regression checks
+        settingListeners["shini_nodes.show_node_timings.change"]({ detail: { value: true } });
+
+        // Regression #13b: object executing payload { node: null, prompt_id } MUST trigger finishRun,
+        // and executed/executing with display_node works cleanly
+        state.toasts.length = 0;
+        globalThis.__MINIMAX_TEST_API__.dispatchEvent("execution_start", {});
+        globalThis.__MINIMAX_TEST_API__.dispatchEvent("executing", { display_node: "166:9769", node: "9769", prompt_id: "p1" });
+        fakeNow += 400;
+        globalThis.__MINIMAX_TEST_API__.dispatchEvent("executed", { display_node: "166:9769", node: "9769" });
+        fakeNow += 100;
+        globalThis.__MINIMAX_TEST_API__.dispatchEvent("executing", { node: null, prompt_id: "p1" });
+        assert.ok(Math.abs(innerNode._shiniExecDuration - 0.4) < 1e-6);
+        assert.equal(state.toasts.length, 1, "expected finishRun toast on { node: null, prompt_id }");
+
+        // Regression #13c: 100%-cached run emits NO toast spam and leaves no _shiniExecCached state
+        state.toasts.length = 0;
+        globalThis.__MINIMAX_TEST_API__.dispatchEvent("execution_start", {});
+        globalThis.__MINIMAX_TEST_API__.dispatchEvent("execution_cached", { nodes: ["10", "125"] });
+        fakeNow += 50;
+        globalThis.__MINIMAX_TEST_API__.dispatchEvent("executing", { node: null, prompt_id: "p2" });
+        assert.equal(state.toasts.length, 0, "expected 100%-cached run to suppress run-timings toast");
+        assert.equal(maskNode._shiniExecCached, undefined);
+
+        // Regression #13d: prototype chain wrapping draws timing badge ONCE (re-entrancy guard)
+        function BaseNode() { this.id = 900; this._shiniExecDuration = 2.5; }
+        BaseNode.prototype.onDrawForeground = function () {};
+        function SubNode() { BaseNode.call(this); }
+        SubNode.prototype = Object.create(BaseNode.prototype);
+        SubNode.prototype.constructor = SubNode;
+        SubNode.prototype.onDrawForeground = function (ctx, ...rest) {
+            return BaseNode.prototype.onDrawForeground.apply(this, [ctx, ...rest]);
+        };
+        await profExt.beforeRegisterNodeDef(BaseNode, { name: "BaseNode" });
+        await profExt.beforeRegisterNodeDef(SubNode, { name: "SubNode" });
+        const subInst = new SubNode();
+        const ctxChain = makeMockCtx();
+        subInst.onDrawForeground(ctxChain);
+        const textOps = ctxChain.ops.filter((o) => o.op === "fillText");
+        assert.equal(textOps.length, 1, "expected timing badge drawn exactly once on prototype chain");
+
+        // Regression #13e: titleless node (LiteGraph.NO_TITLE) positions badge at y = -badgeH - 4 (-24)
+        globalThis.LiteGraph.NO_TITLE = 2;
+        subInst.title_mode = globalThis.LiteGraph.NO_TITLE;
+        const ctxNoTitle = makeMockCtx();
+        subInst.onDrawForeground(ctxNoTitle);
+        const boxNoTitle = ctxNoTitle.ops.find((o) => o.op === "roundRect" || o.op === "rect");
+        assert.equal(boxNoTitle.y, -24, "expected titleless badge at y = -badgeH - 4");
     } finally {
         globalThis.performance = origPerf;
     }
