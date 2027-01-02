@@ -825,5 +825,76 @@ const statusExt = registered["shini_nodes.status_ui"];
     }
 }
 
+// #11: video_compare_ui.js zero-encode interactive A/B widget (wipe, side, flick, diff, frame step + skip offset)
+{
+    await loadExt("video_compare_ui.js");
+    const cmpExt = registered["shini_nodes.video_compare_ui"];
+    assert.ok(cmpExt, "video_compare_ui registered");
+
+    const NT = makeNodeType("VideoCompareFilesFast");
+    await cmpExt.beforeRegisterNodeDef(NT, { name: "VideoCompareFilesFast" });
+    const node = new NT();
+    node.onExecuted({
+        minimax_compare: [{
+            source: { filename: "src.mp4", subfolder: "", type: "input" },
+            output: { filename: "out.mp4", subfolder: "sub", type: "output" },
+            skip_first_frames: 24,
+            fps: 24,
+            width: 512,
+            height: 768,
+            output_frames: 120,
+            source_frames: 240,
+        }],
+    });
+
+    const w = node.widgets.find((x) => x.name === "minimax_ab_compare");
+    assert.ok(w && w._abCompare, "expected minimax_ab_compare widget created");
+    const ab = w._abCompare;
+    assert.match(ab.vidA.src, /filename=src\.mp4/);
+    assert.match(ab.vidB.src, /filename=out\.mp4/);
+    assert.equal(ab.vidA.muted, true);
+    assert.equal(ab.vidB.volume, 0.15);
+    // skip_first_frames=24 at 24fps -> vidA offset by +1.0s
+    assert.ok(Math.abs(ab.vidA.currentTime - 1.0) < 1e-6);
+
+    // Step forward 1 frame -> vidB = 1/24s, vidA = 25/24s
+    ab.stepFrame(1);
+    assert.ok(Math.abs(ab.vidB.currentTime - 1 / 24) < 1e-6);
+    assert.ok(Math.abs(ab.vidA.currentTime - 25 / 24) < 1e-6);
+    assert.equal(ab.readout.textContent, "f1 / 120");
+
+    // Drag wipe slider to 25%
+    ab.updateSplitFromClientX(100); // rect width 400 -> 0.25
+    assert.equal(ab.divider.style.left, "25%");
+    assert.equal(ab.vidA.style.clipPath, "inset(0 75.0% 0 0)");
+
+    // Side, Flick, Diff modes
+    ab.setMode("side");
+    assert.equal(ab.vidA.style.width, "50%");
+    assert.equal(ab.vidB.style.left, "50%");
+
+    ab.setMode("flick");
+    assert.equal(ab.vidA.style.display, "none");
+    assert.equal(ab.vidB.style.display, "");
+    ab.stage.dispatch("pointerdown", { pointerId: 1, clientX: 50 });
+    assert.equal(ab.vidA.style.display, "");
+    assert.equal(ab.vidB.style.display, "none");
+    ab.stage.dispatch("pointerup", {});
+    assert.equal(ab.vidA.style.display, "none");
+
+    ab.setMode("diff");
+    assert.equal(ab.diffCanvas.style.display, "");
+
+    // Space key toggles play/pause
+    ab.root.dispatch("keydown", { key: " ", code: "Space" });
+    assert.equal(ab.vidB.paused, false);
+    ab.root.dispatch("keydown", { key: " ", code: "Space" });
+    assert.equal(ab.vidB.paused, true);
+
+    // Switching to save_output=True removes A/B widget cleanly
+    node.onExecuted({ images: [{ filename: "saved.mp4", type: "output", subfolder: "" }] });
+    assert.equal(node.widgets.find((x) => x.name === "minimax_ab_compare"), undefined);
+}
+
 
 console.log("test_frontend_js.mjs: ALL PASSED");

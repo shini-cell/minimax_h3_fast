@@ -271,10 +271,13 @@ def test_video_compare_node_execute_temp_output(
 ):
     temp_dir = tmp_path / "temp"
     out_dir = tmp_path / "output"
+    in_dir = tmp_path / "input"
     temp_dir.mkdir()
     out_dir.mkdir()
+    in_dir.mkdir()
     monkeypatch.setattr(folder_paths, "get_temp_directory", lambda: str(temp_dir))
     monkeypatch.setattr(folder_paths, "get_output_directory", lambda: str(out_dir))
+    monkeypatch.setattr(folder_paths, "get_input_directory", lambda: str(in_dir))
 
     schema = VideoCompareFilesFast.define_schema()
     assert schema.node_id == "VideoCompareFilesFast"
@@ -295,28 +298,54 @@ def test_video_compare_node_execute_temp_output(
     assert len(schema.outputs) == 1
     assert schema.outputs[0].display_name == "video_path"
 
-    res_temp = VideoCompareFilesFast.execute(
+    import video_io
+
+    # save_output=False: zero-encode interactive A/B mode skips ffmpeg completely
+    def _fail_compare(*a, **kw):
+        raise AssertionError("compare_video_files must NOT be called when save_output=False")
+
+    monkeypatch.setattr(video_io, "compare_video_files", _fail_compare)
+    res_zero = VideoCompareFilesFast.execute(
         source_video_path=str(rotated_mp4),
         output_video_path=str(sample_mp4),
         filename_prefix="cmp_sub/side_by_side",
         crf=23,
-        skip_first_frames=1,
+        skip_first_frames=3,
         save_output=False,
     )
-    dest_path = res_temp[0]
-    assert dest_path.endswith(".mp4")
-    assert os.path.isfile(dest_path)
-    assert str(temp_dir) in dest_path
-    probed = probe_video(dest_path)
-    assert (probed["width"], probed["height"]) == (256, 96)
-    assert probed["has_audio"] is True
+    assert res_zero[0] == str(sample_mp4)
+    ui_dict = res_zero.ui
+    assert "images" not in ui_dict
+    assert len(ui_dict["minimax_compare"]) == 1
+    cmp_meta = ui_dict["minimax_compare"][0]
+    assert cmp_meta["skip_first_frames"] == 3
+    assert cmp_meta["width"] == 128 and cmp_meta["height"] == 96
+    assert cmp_meta["fps"] == pytest.approx(30.0, abs=0.5)
+    assert cmp_meta["output_frames"] >= 24
+    # Both source and output are /view-aliased into temp/ because fixtures live outside ComfyUI dirs
+    assert cmp_meta["source"]["type"] == "temp"
+    assert cmp_meta["output"]["type"] == "temp"
+    assert (temp_dir / cmp_meta["source"]["filename"]).is_file()
+    assert (temp_dir / cmp_meta["output"]["filename"]).is_file()
+    assert "zero-encode" in ui_dict["minimax_status"][0]["text"]
 
-    ui_dict = res_temp.ui.as_dict()
-    assert len(ui_dict["images"]) == 1
-    assert ui_dict["images"][0]["type"] == "temp"
-    assert ui_dict["images"][0]["subfolder"] == "cmp_sub"
-    assert ui_dict["images"][0]["filename"].endswith("_.mp4")
+    # When files already live inside input/ or output/ dirs, no temp alias copy is created
+    in_copy = in_dir / "clean_src.mp4"
+    out_copy = out_dir / "sub" / "clean_out.mp4"
+    out_copy.parent.mkdir(parents=True, exist_ok=True)
+    in_copy.write_bytes(rotated_mp4.read_bytes())
+    out_copy.write_bytes(sample_mp4.read_bytes())
+    res_direct = VideoCompareFilesFast.execute(
+        source_video_path=str(in_copy),
+        output_video_path=str(out_copy),
+        save_output=False,
+    )
+    direct_meta = res_direct.ui["minimax_compare"][0]
+    assert direct_meta["source"] == {"filename": "clean_src.mp4", "subfolder": "", "type": "input"}
+    assert direct_meta["output"] == {"filename": "clean_out.mp4", "subfolder": "sub", "type": "output"}
 
+    # save_output=True: restores real compare_video_files and writes hstack MP4 to output/
+    monkeypatch.setattr(video_io, "compare_video_files", compare_video_files)
     res_saved = VideoCompareFilesFast.execute(
         source_video_path=str(rotated_mp4),
         output_video_path=str(sample_mp4),
@@ -327,6 +356,8 @@ def test_video_compare_node_execute_temp_output(
     assert saved_path.endswith(".mp4")
     assert os.path.isfile(saved_path)
     assert str(out_dir) in saved_path
+    probed = probe_video(saved_path)
+    assert (probed["width"], probed["height"]) == (256, 96)
     assert res_saved.ui.as_dict()["images"][0]["type"] == "output"
 
 

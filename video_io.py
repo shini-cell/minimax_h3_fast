@@ -321,15 +321,13 @@ def _needs_preview_alias(filename: str) -> bool:
     )
 
 
-def _preview_video_result(video_path: str, filename: str, subfolder: str) -> ui.SavedResult:
-    """Return a /view-safe SavedResult, aliasing problematic names into temp/ via hardlink (copy fallback)."""
-    if not _needs_preview_alias(filename):
-        return ui.SavedResult(filename, subfolder, io.FolderType.input)
+def _alias_video_to_temp(video_path: str, filename: str) -> ui.SavedResult:
+    """Create a deterministic hardlink (or copy fallback) of video_path inside ComfyUI's temp directory."""
     try:
         st = os.stat(video_path)
         key = f"{os.path.abspath(video_path)}|{st.st_size}|{st.st_mtime_ns}"
     except OSError:
-        return ui.SavedResult(filename, subfolder, io.FolderType.input)
+        key = os.path.abspath(video_path)
     ext = os.path.splitext(filename)[1].lower()
     if not ext or not re.fullmatch(r"\.[a-z0-9]{1,8}", ext):
         ext = ".mp4"
@@ -355,6 +353,40 @@ def _preview_video_result(video_path: str, filename: str, subfolder: str) -> ui.
                     pass
                 raise
     return ui.SavedResult(alias_name, "", io.FolderType.temp)
+
+
+def _preview_video_result(video_path: str, filename: str, subfolder: str) -> ui.SavedResult:
+    """Return a /view-safe SavedResult, aliasing problematic names into temp/ via hardlink (copy fallback)."""
+    if not _needs_preview_alias(filename):
+        return ui.SavedResult(filename, subfolder, io.FolderType.input)
+    if not os.path.isfile(video_path):
+        return ui.SavedResult(filename, subfolder, io.FolderType.input)
+    return _alias_video_to_temp(video_path, filename)
+
+
+def _view_result_for_path(video_path: str) -> ui.SavedResult:
+    """Resolve an arbitrary local video path to a /view-safe SavedResult with zero copy when inside ComfyUI dirs."""
+    abs_path = os.path.realpath(video_path)
+    base_name = os.path.basename(video_path) or "video.mp4"
+    candidates = (
+        (folder_paths.get_output_directory(), io.FolderType.output),
+        (folder_paths.get_input_directory(), io.FolderType.input),
+        (folder_paths.get_temp_directory(), io.FolderType.temp),
+    )
+    for root, folder_type in candidates:
+        if not root:
+            continue
+        try:
+            abs_root = os.path.realpath(root)
+            if os.path.commonpath([abs_root, abs_path]) == abs_root:
+                rel = os.path.relpath(abs_path, abs_root).replace("\\", "/")
+                if rel and not rel.startswith(".."):
+                    sub, _, fname = rel.rpartition("/")
+                    if fname and not _needs_preview_alias(fname) and not _needs_preview_alias(sub):
+                        return ui.SavedResult(fname, sub, folder_type)
+        except (OSError, ValueError):
+            continue
+    return _alias_video_to_temp(video_path, base_name)
 
 
 class LoadVideoFast(io.ComfyNode):
@@ -651,7 +683,7 @@ class VideoCompareFilesFast(io.ComfyNode):
                 io.Boolean.Input(
                     "save_output",
                     default=False,
-                    tooltip="Save to the output folder instead of the temporary preview folder.",
+                    tooltip="False = instant zero-encode interactive A/B compare; True = encode & save side-by-side hstack MP4 to output/.",
                 ),
                 io.Int.Input(
                     "crf",
@@ -687,9 +719,37 @@ class VideoCompareFilesFast(io.ComfyNode):
         out_info = probe_video(output_video_path)
         out_w = int(out_info["width"])
         out_h = int(out_info["height"])
+        out_fps = float(out_info["fps"] or 24.0)
 
-        folder_type = io.FolderType.output if save_output else io.FolderType.temp
-        base_dir = folder_paths.get_output_directory() if save_output else folder_paths.get_temp_directory()
+        if not save_output:
+            src_info = probe_video(source_video_path)
+            src_fps = float(src_info["fps"] or out_fps)
+            out_frames = _estimate_frame_count(out_info, out_fps, 0, 0)
+            src_frames = _estimate_frame_count(src_info, out_fps, 0, 0)
+            src_view = _view_result_for_path(source_video_path)
+            out_view = _view_result_for_path(output_video_path)
+            dur = format_duration_short(time.perf_counter() - t0)
+            status_text = f"A/B {out_w}\u00d7{out_h} \u2022 {out_fps:g}fps \u2022 {dur} (zero-encode)"
+            ui_payload = {
+                "minimax_compare": [
+                    {
+                        "source": dict(src_view),
+                        "output": dict(out_view),
+                        "skip_first_frames": int(skip_first_frames),
+                        "fps": out_fps,
+                        "source_fps": src_fps,
+                        "width": out_w,
+                        "height": out_h,
+                        "output_frames": int(out_frames),
+                        "source_frames": int(src_frames),
+                    }
+                ],
+                "minimax_status": [{"text": status_text, "tone": "info"}],
+            }
+            return io.NodeOutput(output_video_path, ui=ui_payload)
+
+        folder_type = io.FolderType.output
+        base_dir = folder_paths.get_output_directory()
         prefix = expand_filename_prefix(filename_prefix or "comparison")
         full_output_folder, filename, counter, subfolder, _ = folder_paths.get_save_image_path(
             prefix, base_dir, out_w * 2, out_h
