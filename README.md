@@ -1,4 +1,4 @@
-# shini_nodes (`v4.18.0`)
+# shini_nodes (`v4.18.1`)
 
 Fast, low-RAM ComfyUI custom nodes for **zero-prompt garment/accessory masking**, **streaming video I/O**, and **MiniMax H3 generation & inpainting**. Zero ComfyUI core edits required.
 
@@ -175,6 +175,7 @@ Restart ComfyUI after cloning.
 <details>
 <summary><strong>Changelog Highlights (v3.0 – v4.18)</strong></summary>
 
+- **`v4.18.1`:** Review-hardening pass across `v4.18.0`: clamped `MiniMaxH3FusedModulation` slice bounds, broadcast `row` dispatch, Triton 3.10+ `enable_fp_fusion=True` on `_fused_mod_gate_kernel`, dtype/attribute guards; added `1`/`2`-channel & RGBA transparent cutout compositing, neutralize-before-crop ordering, bidirectional `profileface` flip, and upscale/downscale batch interpolation on `RefSheetPrepFast`; guarded CUDA lazy init (`torch.cuda.is_initialized()`), added `nvidia-ml-py` dependency, NVML cooldown recovery, and compact `@media (max-width: 1360px)` top-bar styling; hardened `VideoCompareFilesFast` A/B Side-by-Side sizing, uniform Diff scaling, padded-tail sync, codec error UI & teardown; fixed `LoadVideoFast` trim bar video-swap rebinding, live `force_rate`, `[Out]` clamp, and `top: 6px` positioning; fixed `profiler_ui.js` object `executing` payloads, prototype-chain re-entrancy, 100%-cached toast suppression, and titleless badges.
 - **`v4.18.0`:** Added `MiniMaxH3FusedModulation` (bit-exact Triton AdaLN fusion eliminating 300 full-sequence gathers/step) and `RefSheetPrepFast` (zero-shot `<Picture 1>` backdrop/crop/secondary-face/resize prep); upgraded `VideoCompareFilesFast` with instant zero-encode interactive A/B compare (`save_output=False`), `LoadVideoFast` with a visual `[In]`/`[Out]` frame trim bar, the top-bar monitor with minimal-overhead cached-NVML GPU/VRAM/Temp/Power telemetry (retiring `ComfyUI-Crystools`), and added `profiler_ui.js` for Easy-Use-style per-node execution timings & run stage breakdown (retiring `ComfyUI-Easy-Use`).
 - **`v4.17.2`:** Hardened `MiniMaxH3MaskTokenSkip` (CFG-branch & multi-ref cache isolation, compacted `minimax_h3_layout` proxy, in-place `h` reconstruction + cooldown clone skip, 4D `context_mask` layouts, missing `sample_sigmas` fallback, non-H3 guard), fixed `MiniMaxH3RefDropSchedule` exact-boundary half-open split, guarded redundant post-Pass-A `s32` re-measure, folded 8 TokenSkip tuning inputs into `advanced=True`, and aligned defaults (`MaskTokenSkip` ON, `RefDropSchedule` OFF).
 - **`v4.16.0`–`v4.17.1`:** Adaptive mask-scoped `anti_brick_v2` (`anti_brick_mode="v2_adaptive"`, post-Pass-A `s32` gate fix, `2.1–2.9 ms/f` on RTX 5090), auto-scaled `dilate_patches=0` (`1` @ `≤1.6 MP`, `2` @ `>1.6 MP`), and updated `T3` defaults on `MiniMaxH3MaskTokenSkip`.
