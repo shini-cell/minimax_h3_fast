@@ -946,5 +946,85 @@ const statusExt = registered["shini_nodes.status_ui"];
     assert.equal(prevEl.querySelector(".mm-trim-bar"), null);
 }
 
+// #13: #7a profiler_ui.js Easy-Use timing badges, subgraph totals, and 1-line stage breakdown
+{
+    state.toasts.length = 0;
+    const settingListeners = {};
+    globalThis.__MINIMAX_TEST_APP__.ui = {
+        settings: {
+            addEventListener: (ev, cb) => { settingListeners[ev] = cb; },
+        },
+    };
+    await loadExt("profiler_ui.js");
+    const profExt = registered["shini_nodes.profiler_ui"];
+    assert.ok(profExt, "profiler_ui registered");
+
+    const MaskNT = makeNodeType("MaskPrepFast");
+    const SampNT = makeNodeType("SamplerCustomAdvanced");
+    const SubNT = makeNodeType("0da2565e-b5ba-49b2-a3ef-53ff9b7ac5e2");
+    const InnerNT = makeNodeType("H3SLAAttention");
+    await profExt.beforeRegisterNodeDef(MaskNT, { name: "MaskPrepFast" });
+    await profExt.beforeRegisterNodeDef(SampNT, { name: "SamplerCustomAdvanced" });
+    await profExt.beforeRegisterNodeDef(SubNT, { name: "0da2565e-b5ba-49b2-a3ef-53ff9b7ac5e2" });
+    await profExt.beforeRegisterNodeDef(InnerNT, { name: "H3SLAAttention" });
+
+    const maskNode = new MaskNT(); maskNode.id = 10;
+    const sampNode = new SampNT(); sampNode.id = 125;
+    const innerNode = new InnerNT(); innerNode.id = 9769;
+    const sg = { _nodes: [innerNode], subgraphs: new Map() };
+    const subNode = new SubNT(); subNode.id = 166; subNode.subgraph = sg;
+
+    state.graph = { _nodes: [maskNode, sampNode, subNode], subgraphs: new Map([["sg", sg]]) };
+
+    let fakeNow = 1000;
+    const origPerf = globalThis.performance;
+    globalThis.performance = { now: () => fakeNow };
+    try {
+        profExt.setup();
+        globalThis.__MINIMAX_TEST_API__.dispatchEvent("execution_start", {});
+        globalThis.__MINIMAX_TEST_API__.dispatchEvent("executing", "10");
+        fakeNow += 1250; // 1.25s Mask
+        globalThis.__MINIMAX_TEST_API__.dispatchEvent("executing", "166:9769");
+        fakeNow += 500; // 0.50s inside subgraph
+        globalThis.__MINIMAX_TEST_API__.dispatchEvent("executing", "125");
+        fakeNow += 65200; // 65.2s Sample (1m 5.2s)
+        globalThis.__MINIMAX_TEST_API__.dispatchEvent("executing", null);
+
+        assert.ok(Math.abs(maskNode._shiniExecDuration - 1.25) < 1e-6);
+        assert.ok(Math.abs(innerNode._shiniExecDuration - 0.5) < 1e-6);
+        assert.ok(Math.abs(subNode._shiniExecDuration - 0.5) < 1e-6);
+        assert.ok(Math.abs(sampNode._shiniExecDuration - 65.2) < 1e-6);
+
+        // Easy-Use badge drawn above top-left title bar (x=0, y=-30-20=-50)
+        const ctx = makeMockCtx();
+        sampNode.onDrawForeground(ctx);
+        const box = ctx.ops.find((o) => o.op === "roundRect" || o.op === "rect");
+        const txt = ctx.ops.find((o) => o.op === "fillText");
+        assert.equal(box.x, 0);
+        assert.equal(box.y, -50);
+        assert.equal(txt.text, "1m 5.2s");
+
+        // 1-line stage breakdown toast emitted
+        assert.equal(state.toasts.length, 1);
+        assert.match(state.toasts[0].detail, /Mask 1\.25s/);
+        assert.match(state.toasts[0].detail, /Sample 1m 5\.2s/);
+        assert.match(state.toasts[0].detail, /Total 1m 7\.0s/);
+
+        // Low zoom hides badge
+        state.canvas.ds.scale = 0.25;
+        const ctxZoom = makeMockCtx();
+        sampNode.onDrawForeground(ctxZoom);
+        assert.equal(ctxZoom.ops.length, 0);
+        state.canvas.ds.scale = 1;
+
+        // Disabling setting hides badge
+        settingListeners["shini_nodes.show_node_timings.change"]({ detail: { value: false } });
+        const ctxOff = makeMockCtx();
+        sampNode.onDrawForeground(ctxOff);
+        assert.equal(ctxOff.ops.length, 0);
+    } finally {
+        globalThis.performance = origPerf;
+    }
+}
 
 console.log("test_frontend_js.mjs: ALL PASSED");
