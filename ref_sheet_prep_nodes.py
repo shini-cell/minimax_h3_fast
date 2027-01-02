@@ -16,25 +16,28 @@ _NEUTRAL_GREY = 128
 _SOLID_WHITE_MIN = 230.0
 _SOLID_BLACK_MAX = 25.0
 _BORDER_STD_MAX = 18.0
-_FACE_CASCADES_CACHE: list[cv2.CascadeClassifier] | None = None
+_FACE_CASCADES_CACHE: list[tuple[cv2.CascadeClassifier, bool]] | None = None
 _FACE_CASCADE_WARNED = False
 
 
-def _load_face_cascades() -> list[cv2.CascadeClassifier]:
+def _load_face_cascades() -> list[tuple[cv2.CascadeClassifier, bool]]:
     """Lazily load bundled OpenCV Haar face cascades (no model downloads required)."""
     global _FACE_CASCADES_CACHE, _FACE_CASCADE_WARNED
     if _FACE_CASCADES_CACHE is not None:
         return _FACE_CASCADES_CACHE
 
-    cascades: list[cv2.CascadeClassifier] = []
+    cascades: list[tuple[cv2.CascadeClassifier, bool]] = []
     base = getattr(getattr(cv2, "data", None), "haarcascades", None)
     if base and os.path.isdir(base):
-        for fname in ("haarcascade_frontalface_alt2.xml", "haarcascade_profileface.xml"):
+        for fname, is_profile in (
+            ("haarcascade_frontalface_alt2.xml", False),
+            ("haarcascade_profileface.xml", True),
+        ):
             path = os.path.join(base, fname)
             if os.path.isfile(path):
                 clf = cv2.CascadeClassifier(path)
                 if not clf.empty():
-                    cascades.append(clf)
+                    cascades.append((clf, is_profile))
 
     if not cascades and not _FACE_CASCADE_WARNED:
         _FACE_CASCADE_WARNED = True
@@ -198,10 +201,16 @@ def detect_faces_lightweight(rgb: np.ndarray) -> list[tuple[int, int, int, int]]
 
     gray = cv2.cvtColor(work, cv2.COLOR_RGB2GRAY)
     gray = cv2.equalizeHist(gray)
+    work_w = int(work.shape[1])
     min_dim = max(24, int(round(min(work.shape[:2]) * 0.04)))
+    gray_flipped: np.ndarray | None = None
 
     raw_boxes: list[tuple[int, int, int, int]] = []
-    for clf in cascades:
+    for entry in cascades:
+        if isinstance(entry, tuple):
+            clf, is_profile = entry
+        else:
+            clf, is_profile = entry, False
         found = clf.detectMultiScale(gray, scaleFactor=1.1, minNeighbors=5, minSize=(min_dim, min_dim))
         if found is not None and len(found) > 0:
             for x, y, bw, bh in found:
@@ -213,6 +222,21 @@ def detect_faces_lightweight(rgb: np.ndarray) -> list[tuple[int, int, int, int]]
                         max(1, int(round(bh / scale))),
                     )
                 )
+        if is_profile:
+            if gray_flipped is None:
+                gray_flipped = cv2.flip(gray, 1)
+            found_flip = clf.detectMultiScale(gray_flipped, scaleFactor=1.1, minNeighbors=5, minSize=(min_dim, min_dim))
+            if found_flip is not None and len(found_flip) > 0:
+                for x, y, bw, bh in found_flip:
+                    mirrored_x = work_w - int(x) - int(bw)
+                    raw_boxes.append(
+                        (
+                            max(0, int(round(mirrored_x / scale))),
+                            int(round(y / scale)),
+                            max(1, int(round(bw / scale))),
+                            max(1, int(round(bh / scale))),
+                        )
+                    )
 
     return _nms_boxes(raw_boxes, iou_thresh=0.30)
 
@@ -283,10 +307,10 @@ def prep_ref_sheet_image(
 ) -> np.ndarray:
     """Run selected zero-shot reference-sheet cleanup steps on an HxWx3 uint8 RGB image."""
     out = rgb
-    if auto_crop_margin:
-        out = auto_crop_solid_margin(out, tolerance=bg_tolerance, padding=crop_padding)
     if neutralize_solid_bg:
         out = neutralize_solid_backdrop(out, tolerance=bg_tolerance)
+    if auto_crop_margin:
+        out = auto_crop_solid_margin(out, tolerance=bg_tolerance, padding=crop_padding)
     if mask_secondary_faces:
         out = mask_secondary_faces_soft(out, faces=_faces_override)
     if target_long_edge and int(target_long_edge) > 0:
@@ -378,10 +402,26 @@ class RefSheetPrepFast(io.ComfyNode):
 
         b = int(img.shape[0])
         c = int(img.shape[-1])
+        if c == 0:
+            return io.NodeOutput(image)
+        neutral_f = float(_NEUTRAL_GREY) / 255.0
         results: list[np.ndarray] = []
         for i in range(b):
-            frame = img[i, :, :, :3].detach().cpu().float().clamp(0.0, 1.0).numpy()
-            rgb_u8 = np.clip(np.round(frame * 255.0), 0, 255).astype(np.uint8)
+            frame_full = img[i].detach().cpu().float().clamp(0.0, 1.0).numpy()
+            if c == 1:
+                frame_rgb = np.repeat(frame_full, 3, axis=-1)
+            elif c == 2:
+                frame_rgb = np.concatenate(
+                    [frame_full, np.zeros(frame_full.shape[:2] + (1,), dtype=np.float32)],
+                    axis=-1,
+                )
+            elif c > 3:
+                rgb_f = frame_full[:, :, :3]
+                alpha_f = frame_full[:, :, 3:4]
+                frame_rgb = rgb_f * alpha_f + neutral_f * (1.0 - alpha_f)
+            else:
+                frame_rgb = frame_full[:, :, :3]
+            rgb_u8 = np.clip(np.round(frame_rgb * 255.0), 0, 255).astype(np.uint8)
             prepped = prep_ref_sheet_image(
                 rgb_u8,
                 neutralize_solid_bg=neutralize_solid_bg,
@@ -395,10 +435,14 @@ class RefSheetPrepFast(io.ComfyNode):
 
         # If a multi-image batch produced differing dimensions after auto-crop, match the first frame's HxW.
         th, tw = results[0].shape[:2]
-        normalized = [
-            r if r.shape[:2] == (th, tw) else cv2.resize(r, (tw, th), interpolation=cv2.INTER_AREA)
-            for r in results
-        ]
+        normalized: list[np.ndarray] = []
+        for r in results:
+            rh, rw = r.shape[:2]
+            if (rh, rw) == (th, tw):
+                normalized.append(r)
+            else:
+                interp = cv2.INTER_LANCZOS4 if (th > rh or tw > rw) else cv2.INTER_AREA
+                normalized.append(cv2.resize(r, (tw, th), interpolation=interp))
         stacked = np.stack(normalized, axis=0).astype(np.float32) / 255.0
         out_t = torch.from_numpy(stacked).to(device=image.device, dtype=image.dtype)
         if c > 3:

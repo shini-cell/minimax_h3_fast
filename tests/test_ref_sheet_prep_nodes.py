@@ -152,3 +152,132 @@ def test_prep_ref_sheet_image_combined_pipeline():
         _faces_override=[(40, 40, 60, 60), (110, 50, 24, 24)],
     )
     assert out.shape == (256, 256, 3)
+
+
+def test_execute_1ch_grayscale_and_2ch_images_do_not_crash():
+    """Regression: 1-channel grayscale and 2-channel IMAGE tensors must expand cleanly to 3-ch RGB."""
+    gray = torch.full((1, 128, 128, 1), 0.75, dtype=torch.float32)
+    gray[:, 32:96, 32:96, :] = 0.25
+    out1 = RefSheetPrepFast.execute(
+        image=gray,
+        neutralize_solid_bg=False,
+        auto_crop_margin=True,
+        target_long_edge=0,
+        crop_padding=4,
+    )[0]
+    assert out1.shape[-1] == 3
+    assert out1.shape[1] < 128 and out1.shape[2] < 128
+    # Grayscale replicated identically across R, G, B
+    assert torch.allclose(out1[..., 0], out1[..., 1])
+    assert torch.allclose(out1[..., 1], out1[..., 2])
+
+    two_ch = torch.zeros((1, 100, 100, 2), dtype=torch.float32)
+    two_ch[:, 20:80, 20:80, 0] = 0.6
+    two_ch[:, 20:80, 20:80, 1] = 0.4
+    out2 = RefSheetPrepFast.execute(
+        image=two_ch,
+        neutralize_solid_bg=False,
+        auto_crop_margin=False,
+        target_long_edge=0,
+    )[0]
+    assert out2.shape == (1, 100, 100, 3)
+    assert float(out2[0, 50, 50, 2]) == 0.0
+    assert abs(float(out2[0, 50, 50, 0]) - 0.6) < 0.02
+
+
+def test_execute_rgba_transparent_cutout_composites_over_mid_grey():
+    """Regression: transparent RGBA pixels must composite over #808080 instead of exposing hidden RGB."""
+    arr = np.zeros((1, 120, 120, 4), dtype=np.float32)
+    # Hidden neon-green RGB under alpha=0
+    arr[:, :, :, :3] = np.array([0.0, 1.0, 0.0], dtype=np.float32)
+    arr[:, :, :, 3] = 0.0
+    # Opaque red subject in center
+    arr[:, 30:90, 30:90, :3] = np.array([0.9, 0.1, 0.1], dtype=np.float32)
+    arr[:, 30:90, 30:90, 3] = 1.0
+
+    out = RefSheetPrepFast.execute(
+        image=torch.from_numpy(arr),
+        neutralize_solid_bg=False,
+        auto_crop_margin=False,
+        target_long_edge=0,
+    )[0]
+    assert out.shape == (1, 120, 120, 4)
+    # Transparent corner is composited to #808080 (~0.502), NOT hidden neon green!
+    corner = out[0, 5, 5, :3].numpy()
+    assert np.allclose(corner, 128.0 / 255.0, atol=0.02)
+    # Opaque subject center stays red
+    center = out[0, 60, 60, :3].numpy()
+    assert center[0] > 0.85 and center[1] < 0.15
+
+
+def test_pure_white_and_pure_black_full_frames_handled_safely():
+    """Regression: uniform pure-white and pure-black full frames must not crash on crop/neutralize."""
+    for fill_val in (0, 255):
+        img = np.full((128, 128, 3), fill_val, dtype=np.uint8)
+        out_neut = prep_ref_sheet_image(
+            img,
+            neutralize_solid_bg=True,
+            auto_crop_margin=True,
+            target_long_edge=0,
+            crop_padding=0,
+        )
+        assert out_neut.shape == (128, 128, 3)
+        assert abs(int(out_neut[64, 64, 0]) - 128) <= 2
+
+        out_no_neut = prep_ref_sheet_image(
+            img,
+            neutralize_solid_bg=False,
+            auto_crop_margin=True,
+            target_long_edge=0,
+            crop_padding=0,
+        )
+        assert out_no_neut.shape == (128, 128, 3)
+        assert int(out_no_neut[64, 64, 0]) == fill_val
+
+
+def test_crop_padding_zero_still_neutralizes_white_backdrop_pockets():
+    """Regression: neutralize_solid_backdrop must run BEFORE auto_crop_solid_margin when crop_padding=0."""
+    # L-shaped dark subject on white studio backdrop: tight crop_padding=0 leaves a large white pocket
+    # in the upper-right corner of the bounding box that is border-connected before cropping.
+    img = np.full((200, 200, 3), 255, dtype=np.uint8)
+    img[40:160, 40:80] = (50, 80, 120)    # vertical bar of L
+    img[120:160, 40:160] = (50, 80, 120)  # horizontal bar of L
+
+    out = prep_ref_sheet_image(
+        img,
+        neutralize_solid_bg=True,
+        auto_crop_margin=True,
+        target_long_edge=0,
+        bg_tolerance=14,
+        crop_padding=0,
+    )
+    # Cropped tightly to L bounding box (120 + ~3px edge-guard feather per side) from 200x200
+    assert 120 <= out.shape[0] <= 128 and 120 <= out.shape[1] <= 128
+    # Upper-right open pocket (inside cropped box, originally white studio backdrop) MUST be neutralized to #808080
+    # (Before running neutralize before crop, crop_padding=0 left 50% dark L on border and aborted neutralization.)
+    pocket_px = out[20, out.shape[1] - 20]
+    assert all(abs(int(c) - 128) <= 2 for c in pocket_px)
+    # Subject bar untouched
+    subj_px = out[out.shape[0] - 20, 20]
+    assert abs(int(subj_px[0]) - 50) <= 2
+
+
+def test_detect_faces_bidirectional_profile_mirrors_coordinates(monkeypatch: pytest.MonkeyPatch):
+    """Regression: profileface cascade runs on horizontally flipped grayscale and mirrors x = work_w - x - bw."""
+    import ref_sheet_prep_nodes as rsp
+
+    # Asymmetric image: bright marker only on the right half so flipped image has it on the left half
+    img = np.zeros((200, 300, 3), dtype=np.uint8)
+    img[50:110, 210:270] = 240  # right side (x=210..270)
+
+    class _FakeProfileCascade:
+        def detectMultiScale(self, gray, **kwargs):
+            # Only triggers when bright marker is on the LEFT side (i.e. on the flipped image!)
+            if float(gray[50:110, 30:90].mean()) > 100.0 and float(gray[50:110, 210:270].mean()) < 20.0:
+                return np.array([[30, 50, 60, 60]], dtype=np.int32)
+            return np.empty((0, 4), dtype=np.int32)
+
+    monkeypatch.setattr(rsp, "_FACE_CASCADES_CACHE", [(_FakeProfileCascade(), True)])
+    boxes = rsp.detect_faces_lightweight(img)
+    # Mirrored x = 300 - 30 - 60 = 210
+    assert boxes == [(210, 50, 60, 60)]
