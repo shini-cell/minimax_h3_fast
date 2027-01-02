@@ -331,7 +331,10 @@ function ensureLoadVideoTrimBar(element, node) {
         existing.remove?.();
     }
 
-    if (!element.style.position) {
+    const computedPos = typeof globalThis.getComputedStyle === "function"
+        ? globalThis.getComputedStyle(element)?.position
+        : element.style.position;
+    if (!element.style.position && (!computedPos || computedPos === "static")) {
         element.style.position = "relative";
     }
 
@@ -339,7 +342,7 @@ function ensureLoadVideoTrimBar(element, node) {
     bar.className = "mm-trim-bar";
     bar.title = TRIM_BAR_TOOLTIP;
     bar.style.cssText =
-        "position:absolute;left:6px;right:6px;top:6px;z-index:8;" +
+        "position:absolute;left:6px;right:6px;top:6px;z-index:30;pointer-events:auto;" +
         "display:flex;align-items:center;gap:4px;padding:3px 6px;border-radius:4px;" +
         "background:rgba(24,26,31,0.88);border:1px solid #3a3f4b;" +
         "font-family:system-ui,-apple-system,'Segoe UI',sans-serif;color:#f4f5f7;" +
@@ -348,12 +351,13 @@ function ensureLoadVideoTrimBar(element, node) {
     const stopProp = (e) => {
         e?.stopPropagation?.();
     };
-    bar.addEventListener?.("pointerdown", stopProp);
-    bar.addEventListener?.("mousedown", stopProp);
+    for (const ev of ["pointerdown", "pointerup", "mousedown", "mouseup", "click", "dblclick", "touchstart"]) {
+        bar.addEventListener?.(ev, stopProp);
+    }
 
     const btnCss =
         "padding:1px 6px;border-radius:3px;border:1px solid #454b59;background:#262a33;" +
-        "color:#e5e7eb;font:600 10px/1.4 monospace;cursor:pointer;";
+        "color:#e5e7eb;font:600 10px/1.4 monospace;cursor:pointer;pointer-events:auto;";
 
     const makeBtn = (text, title) => {
         const b = document.createElement("button");

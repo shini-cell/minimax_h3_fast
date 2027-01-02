@@ -1114,6 +1114,17 @@ const statusExt = registered["shini_nodes.status_ui"];
     vid.dispatch("seeked");
     assert.equal(textWrites, 1, "expected exactly one textContent write when frame actually changed");
 
+    // Trim bar must opt into pointer-events:auto (ComfyUI preview wrapper can disable pointer-events)
+    // and stop pointer/click/dblclick/touch propagation so clicks don't fall through to <video>.
+    assert.match(bar.style.cssText, /pointer-events:\s*auto/);
+    assert.match(bar._mmApi.prevBtn.style.cssText, /pointer-events:\s*auto/);
+    assert.match(bar._mmApi.inBtn.style.cssText, /pointer-events:\s*auto/);
+    for (const ev of ["pointerdown", "pointerup", "mousedown", "mouseup", "click", "dblclick", "touchstart"]) {
+        let stopped = false;
+        bar.dispatch(ev, { stopPropagation: () => { stopped = true; } });
+        assert.equal(stopped, true, `expected .mm-trim-bar to stopPropagation on ${ev}`);
+    }
+
     // Swapping <video> inside prevEl rebuilds trim bar bound to the new <video> (no detached video ref)
     const obs = observers[observers.length - 1];
     vid.remove();
