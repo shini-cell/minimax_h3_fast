@@ -32,6 +32,9 @@ except Exception:
 
 
 _TRITON_NO_FUSE_KW = {"enable_fp_fusion": False} if _TRITON_HAS_FP_FUSION_OPT else {}
+_TRITON_FUSE_KW = {"enable_fp_fusion": True} if _TRITON_HAS_FP_FUSION_OPT else {}
+_SUPPORTED_TRITON_DTYPES = (torch.bfloat16, torch.float16, torch.float32)
+_INT_ROW_DTYPES = (torch.int8, torch.int16, torch.int32, torch.int64, torch.uint8)
 
 
 if _TRITON_AVAILABLE:
@@ -125,7 +128,7 @@ if _TRITON_AVAILABLE:
 
         x_val = tl.load(x_ptr + x_offs, mask=mask)
         o_val = tl.load(other_ptr + o_offs, mask=mask)
-        g_val = tl.load(gate_ptr + g_offs, mask=mask).to(x_val.dtype)
+        g_val = tl.load(gate_ptr + g_offs, mask=mask).to(tl.float32).to(x_val.dtype)
 
         if IS_LOW_PREC:
             # PyTorch CUDA addcmul_ promotes operands to fp32 opmath_t, computes x + other * gate,
@@ -179,6 +182,39 @@ def _pick_block_d(d: int) -> int:
     return 1024
 
 
+def _classify_row_index(row, n: int, *tables: torch.Tensor):
+    """Return ('scalar', idx), ('tensor', row_c), or ('eager', None) for safe Triton dispatch."""
+    dev = tables[0].device
+    if isinstance(row, torch.Tensor):
+        if row.dtype not in _INT_ROW_DTYPES:
+            return "eager", None
+        if row.ndim <= 1 and row.numel() == 1:
+            idx = int(row.item())
+        elif row.ndim == 1 and int(row.shape[0]) == n:
+            if row.device != dev or not row.is_contiguous():
+                row_c = row.to(device=dev).contiguous()
+            else:
+                row_c = row
+            return "tensor", row_c
+        else:
+            return "eager", None
+    elif isinstance(row, int) and not isinstance(row, bool):
+        idx = int(row)
+    else:
+        return "eager", None
+
+    # Normalize negative scalar indices safely; fall back to eager if out of bounds or mismatched table rows.
+    if idx < 0:
+        first_rows = int(tables[0].shape[0])
+        if all(int(t.shape[0]) == first_rows for t in tables) and -first_rows <= idx < 0:
+            idx += first_rows
+        else:
+            return "eager", None
+    if any(idx < 0 or idx >= int(t.shape[0]) for t in tables):
+        return "eager", None
+    return "scalar", idx
+
+
 def fused_mod_scale_shift(
     h: torch.Tensor,
     shift: torch.Tensor,
@@ -188,7 +224,9 @@ def fused_mod_scale_shift(
     """In-place AdaLN scale+shift using Triton indexed register loads (auto-falls back to eager)."""
     if (
         not _can_use_triton(h, shift, scale)
-        or h.dtype not in (torch.bfloat16, torch.float16, torch.float32)
+        or h.dtype not in _SUPPORTED_TRITON_DTYPES
+        or shift.dtype not in _SUPPORTED_TRITON_DTYPES
+        or scale.dtype not in _SUPPORTED_TRITON_DTYPES
         or shift.shape[-1] != h.shape[-1]
         or scale.shape[-1] != h.shape[-1]
     ):
@@ -207,20 +245,21 @@ def fused_mod_scale_shift(
     dummy_row = h  # unused pointer when HAS_ROW_TENSOR=False
 
     for a, b, row in segments:
-        n = int(b) - int(a)
-        if n <= 0:
+        if b <= a:
             continue
         h_seg = h[a:b]
-        if isinstance(row, torch.Tensor):
-            if row.device != h.device or row.ndim != 1 or int(row.shape[0]) != n or not row.is_contiguous():
-                row_c = row.to(device=h.device, dtype=torch.long).reshape(-1).contiguous()
-            else:
-                row_c = row
+        n = int(h_seg.shape[0])
+        if n <= 0:
+            continue
+        kind, row_val = _classify_row_index(row, n, shift, scale)
+        if kind == "eager":
+            eager_mod_scale_shift(h, shift, scale, [(a, b, row)])
+        elif kind == "tensor":
             _fused_mod_scale_shift_kernel[(n, grid_d)](
                 h_seg,
                 shift,
                 scale,
-                row_c,
+                row_val,
                 0,
                 n,
                 d,
@@ -238,7 +277,7 @@ def fused_mod_scale_shift(
                 shift,
                 scale,
                 dummy_row,
-                int(row),
+                row_val,
                 n,
                 d,
                 stride_h_n,
@@ -261,7 +300,8 @@ def fused_mod_gate(
     """In-place gated residual add using Triton indexed register loads (auto-falls back to eager)."""
     if (
         not _can_use_triton(x, gate, other)
-        or x.dtype not in (torch.bfloat16, torch.float16, torch.float32)
+        or x.dtype not in _SUPPORTED_TRITON_DTYPES
+        or gate.dtype not in _SUPPORTED_TRITON_DTYPES
         or other.dtype != x.dtype
         or other.shape != x.shape
         or gate.shape[-1] != x.shape[-1]
@@ -281,21 +321,22 @@ def fused_mod_gate(
     dummy_row = x
 
     for a, b, row in segments:
-        n = int(b) - int(a)
-        if n <= 0:
+        if b <= a:
             continue
         x_seg = x[a:b]
         o_seg = other[a:b]
-        if isinstance(row, torch.Tensor):
-            if row.device != x.device or row.ndim != 1 or int(row.shape[0]) != n or not row.is_contiguous():
-                row_c = row.to(device=x.device, dtype=torch.long).reshape(-1).contiguous()
-            else:
-                row_c = row
+        n = int(x_seg.shape[0])
+        if n <= 0:
+            continue
+        kind, row_val = _classify_row_index(row, n, gate)
+        if kind == "eager":
+            eager_mod_gate(x, gate, other, [(a, b, row)])
+        elif kind == "tensor":
             _fused_mod_gate_kernel[(n, grid_d)](
                 x_seg,
                 gate,
                 o_seg,
-                row_c,
+                row_val,
                 0,
                 n,
                 d,
@@ -305,6 +346,7 @@ def fused_mod_gate(
                 HAS_ROW_TENSOR=True,
                 IS_LOW_PREC=is_low_prec,
                 BLOCK_D=block_d,
+                **_TRITON_FUSE_KW,
             )
         else:
             _fused_mod_gate_kernel[(n, grid_d)](
@@ -312,7 +354,7 @@ def fused_mod_gate(
                 gate,
                 o_seg,
                 dummy_row,
-                int(row),
+                row_val,
                 n,
                 d,
                 stride_x_n,
@@ -321,6 +363,7 @@ def fused_mod_gate(
                 HAS_ROW_TENSOR=False,
                 IS_LOW_PREC=is_low_prec,
                 BLOCK_D=block_d,
+                **_TRITON_FUSE_KW,
             )
     return x
 
@@ -336,6 +379,13 @@ def apply_fused_modulation(model, *, enable: bool = True):
         raise ValueError("MiniMaxH3FusedModulation requires a MiniMax H3 model")
 
     import comfy.ldm.minimax.model as mm_model
+
+    if not (hasattr(mm_model, "_mod_scale_shift") and hasattr(mm_model, "_mod_gate")):
+        logger.warning(
+            "MiniMaxH3FusedModulation: comfy.ldm.minimax.model missing _mod_scale_shift/_mod_gate; "
+            "returning model unchanged."
+        )
+        return model
 
     if not _TRITON_AVAILABLE:
         logger.info("MiniMaxH3FusedModulation: Triton not available; will run eager fallback.")

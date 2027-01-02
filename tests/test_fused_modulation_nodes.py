@@ -191,3 +191,89 @@ def test_apply_fused_modulation_wrapper_scope_and_restore(monkeypatch: pytest.Mo
         wrap(_boom, None, None, None, {})
     assert mm_model._mod_scale_shift is orig_ss
     assert mm_model._mod_gate is orig_g
+
+
+@pytest.mark.skipif(not (torch.cuda.is_available() and _TRITON_AVAILABLE), reason="CUDA + Triton required")
+def test_triton_broadcast_row_and_unclamped_slice_bounds():
+    """Regression: 0-D/(1,) broadcast row tensors and unclamped a:b slices must never OOB GPU read."""
+    torch.manual_seed(2027)
+    s_len, d, m_rows = 32, 256, 8
+    h0 = torch.randn(s_len, d, device="cuda", dtype=torch.bfloat16)
+    other = torch.randn(s_len, d, device="cuda", dtype=torch.bfloat16)
+    adaln = torch.randn(m_rows, 6 * d, device="cuda", dtype=torch.float32)
+    shift, scale, gate, *_ = adaln.chunk(6, dim=-1)
+
+    row_0d = torch.tensor(3, device="cuda", dtype=torch.long)
+    row_1d_single = torch.tensor([5], device="cuda", dtype=torch.int32)
+    row_cpu_single = torch.tensor([2], device="cpu", dtype=torch.long)
+    row_tail = torch.randint(0, m_rows, (6,), device="cuda", dtype=torch.long)
+
+    segments = [
+        (0, 8, row_0d),            # 0-D broadcast tensor -> scalar Triton path
+        (8, 16, row_1d_single),    # (1,) broadcast tensor -> scalar Triton path
+        (16, 20, row_cpu_single),  # CPU (1,) tensor -> scalar Triton path
+        (-12, -6, -1),             # negative a:b slice + negative scalar row
+        (26, 999, row_tail),       # b > h.shape[0] -> n clamped to 6
+        (100, 200, 0),             # completely past end -> n == 0 skipped safely
+    ]
+
+    assert torch.equal(
+        eager_mod_scale_shift(h0.clone(), shift, scale, segments),
+        fused_mod_scale_shift(h0.clone(), shift, scale, segments),
+    )
+    assert torch.equal(
+        eager_mod_gate(h0.clone(), gate, other, segments),
+        fused_mod_gate(h0.clone(), gate, other, segments),
+    )
+
+
+@pytest.mark.skipif(not (torch.cuda.is_available() and _TRITON_AVAILABLE), reason="CUDA + Triton required")
+def test_triton_unsupported_mod_dtype_and_non_int_row_fallback():
+    """Regression: float64 modulation tables and non-int/boolean row tensors fall back cleanly to eager."""
+    torch.manual_seed(303)
+    h0 = torch.randn(16, 128, device="cuda", dtype=torch.float32)
+    other = torch.randn(16, 128, device="cuda", dtype=torch.float32)
+    shift64 = torch.randn(4, 128, device="cuda", dtype=torch.float64)
+    scale64 = torch.randn(4, 128, device="cuda", dtype=torch.float64)
+    gate64 = torch.randn(4, 128, device="cuda", dtype=torch.float64)
+    segs = [(0, 16, 1)]
+
+    assert torch.equal(
+        eager_mod_scale_shift(h0.clone(), shift64, scale64, segs),
+        fused_mod_scale_shift(h0.clone(), shift64, scale64, segs),
+    )
+    assert torch.equal(
+        eager_mod_gate(h0.clone(), gate64, other, segs),
+        fused_mod_gate(h0.clone(), gate64, other, segs),
+    )
+
+    # Boolean mask row tensor must NOT be treated as integer row index (falls back to eager)
+    shift32 = shift64.to(torch.float32)
+    scale32 = scale64.to(torch.float32)
+    gate32 = gate64.to(torch.float32)
+    bool_row = torch.tensor([False, True, False, False], device="cuda", dtype=torch.bool)
+    bool_segs = [(0, 16, bool_row)]
+    assert torch.equal(
+        eager_mod_scale_shift(h0.clone(), shift32, scale32, bool_segs),
+        fused_mod_scale_shift(h0.clone(), shift32, scale32, bool_segs),
+    )
+    assert torch.equal(
+        eager_mod_gate(h0.clone(), gate32, other, bool_segs),
+        fused_mod_gate(h0.clone(), gate32, other, bool_segs),
+    )
+
+
+def test_apply_fused_modulation_missing_mm_model_attrs_returns_unchanged(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+):
+    """Regression: missing _mod_scale_shift/_mod_gate logs warning and returns model unchanged."""
+    monkeypatch.delattr(mm_model, "_mod_scale_shift", raising=False)
+    dm = SimpleNamespace(_run_blocks=lambda *a, **kw: None)
+    patcher = _FakeModelPatcher(dm)
+
+    with caplog.at_level("WARNING", logger="fused_modulation_nodes"):
+        out = apply_fused_modulation(patcher, enable=True)
+
+    assert out is patcher
+    assert not patcher.wrappers
+    assert any("_mod_scale_shift" in rec.message for rec in caplog.records)
