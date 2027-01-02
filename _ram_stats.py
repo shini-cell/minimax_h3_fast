@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import os
+import time
 import warnings
 from typing import Any
 
 _ROUTES_REGISTERED = False
 _CGROUP_V1_UNLIMITED = 10**15
+_NVML_RETRY_COOLDOWN_SEC = 30.0
 
 # Cached NVML handle state (zero background threads, zero WS push loop, lazy init on first GPU poll).
 _NVML_INIT_DONE = False
@@ -16,17 +18,31 @@ _NVML_HANDLE: Any = None
 _NVML_GPU_NAME: str | None = None
 _NVML_POWER_LIMIT_W: float | None = None
 _NVML_LOGICAL_IDX: int | None = None
+_NVML_RETRY_AFTER: float = 0.0
 
 
 def reset_gpu_stats_cache() -> None:
     """Reset cached NVML state (used by unit tests)."""
-    global _NVML_INIT_DONE, _NVML_MOD, _NVML_HANDLE, _NVML_GPU_NAME, _NVML_POWER_LIMIT_W, _NVML_LOGICAL_IDX
+    global _NVML_INIT_DONE, _NVML_MOD, _NVML_HANDLE, _NVML_GPU_NAME, _NVML_POWER_LIMIT_W, _NVML_LOGICAL_IDX, _NVML_RETRY_AFTER
     _NVML_INIT_DONE = False
     _NVML_MOD = None
     _NVML_HANDLE = None
     _NVML_GPU_NAME = None
     _NVML_POWER_LIMIT_W = None
     _NVML_LOGICAL_IDX = None
+    _NVML_RETRY_AFTER = 0.0
+
+
+def _invalidate_nvml_handle_with_cooldown() -> None:
+    """Clear a failed NVML handle and enforce a cooldown before attempting re-initialization."""
+    global _NVML_INIT_DONE, _NVML_MOD, _NVML_HANDLE, _NVML_GPU_NAME, _NVML_POWER_LIMIT_W, _NVML_LOGICAL_IDX, _NVML_RETRY_AFTER
+    _NVML_INIT_DONE = False
+    _NVML_MOD = None
+    _NVML_HANDLE = None
+    _NVML_GPU_NAME = None
+    _NVML_POWER_LIMIT_W = None
+    _NVML_LOGICAL_IDX = None
+    _NVML_RETRY_AFTER = time.monotonic() + _NVML_RETRY_COOLDOWN_SEC
 
 
 def _resolve_active_cuda_index() -> int | None:
@@ -63,11 +79,15 @@ def _resolve_nvml_handle(pynvml_mod: Any, logical_idx: int) -> Any:
 
 
 def _ensure_nvml_handle() -> bool:
-    """Lazily initialize NVML and cache the active GPU handle once."""
-    global _NVML_INIT_DONE, _NVML_MOD, _NVML_HANDLE, _NVML_GPU_NAME, _NVML_POWER_LIMIT_W, _NVML_LOGICAL_IDX
+    """Lazily initialize NVML and cache the active GPU handle once (with cooldown retry after reset)."""
+    global _NVML_INIT_DONE, _NVML_MOD, _NVML_HANDLE, _NVML_GPU_NAME, _NVML_POWER_LIMIT_W, _NVML_LOGICAL_IDX, _NVML_RETRY_AFTER
     if _NVML_INIT_DONE:
         return _NVML_HANDLE is not None
+    was_retry = _NVML_RETRY_AFTER > 0.0
+    if was_retry and time.monotonic() < _NVML_RETRY_AFTER:
+        return False
     _NVML_INIT_DONE = True
+    _NVML_RETRY_AFTER = 0.0
 
     logical_idx = _resolve_active_cuda_index()
     if logical_idx is None:
@@ -85,6 +105,8 @@ def _ensure_nvml_handle() -> bool:
         pynvml.nvmlInit()
         handle = _resolve_nvml_handle(pynvml, _NVML_LOGICAL_IDX)
     except Exception:
+        if was_retry:
+            _invalidate_nvml_handle_with_cooldown()
         return False
 
     _NVML_MOD = pynvml
@@ -135,7 +157,7 @@ def get_gpu_stats() -> dict[str, Any] | None:
     try:
         import torch
 
-        if torch.cuda.is_available() and _NVML_LOGICAL_IDX is not None:
+        if torch.cuda.is_initialized() and _NVML_LOGICAL_IDX is not None:
             vram_peak = int(torch.cuda.max_memory_allocated(_NVML_LOGICAL_IDX))
     except Exception:
         pass
@@ -154,6 +176,7 @@ def get_gpu_stats() -> dict[str, Any] | None:
         pass
 
     if util_pct is None and vram_used is None and temp_c is None and power_w is None:
+        _invalidate_nvml_handle_with_cooldown()
         return None
 
     return {

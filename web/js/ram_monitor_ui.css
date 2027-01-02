@@ -194,6 +194,40 @@
     color: var(--mm-ram-crit);
 }
 
+@media (max-width: 1360px) {
+    .mm-ram {
+        gap: 6px;
+        padding: 3px 6px;
+        margin: 0 2px;
+    }
+
+    .mm-ram__sec {
+        row-gap: 3px;
+        column-gap: 5px;
+    }
+
+    .mm-ram__sec--ram {
+        grid-template-columns: auto auto;
+    }
+
+    .mm-ram__sec--gpu {
+        grid-template-columns: auto auto auto;
+    }
+
+    .mm-ram__track {
+        display: none;
+    }
+
+    .mm-ram__val {
+        min-width: 5.4ch;
+        font-size: 10px;
+    }
+
+    .mm-ram__pill {
+        min-width: 3.6ch;
+    }
+}
+
 @media (prefers-reduced-motion: reduce) {
     .mm-ram,
     .mm-ram__fill {

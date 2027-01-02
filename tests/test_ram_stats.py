@@ -227,3 +227,155 @@ def test_gpu_stats_cached_nvml_handle_and_cuda_visible_devices(monkeypatch):
         assert get_gpu_stats() is None
     finally:
         reset_gpu_stats_cache()
+
+
+def test_gpu_stats_skips_torch_peak_when_cuda_not_initialized(monkeypatch):
+    """Regression: ?gpu=1 must never trigger torch.cuda._lazy_init() via max_memory_allocated."""
+    from types import SimpleNamespace
+    import torch
+    import _ram_stats
+
+    reset_gpu_stats_cache()
+
+    class _FakeNVML:
+        NVML_TEMPERATURE_GPU = 0
+
+        @staticmethod
+        def nvmlInit():
+            pass
+
+        @staticmethod
+        def nvmlDeviceGetHandleByIndex(idx):
+            return f"h-{idx}"
+
+        @staticmethod
+        def nvmlDeviceGetName(handle):
+            return "RTX Test"
+
+        @staticmethod
+        def nvmlDeviceGetEnforcedPowerLimit(handle):
+            return 300_000
+
+        @staticmethod
+        def nvmlDeviceGetUtilizationRates(handle):
+            return SimpleNamespace(gpu=10, memory=5)
+
+        @staticmethod
+        def nvmlDeviceGetMemoryInfo(handle):
+            return SimpleNamespace(used=2 * GIB, total=16 * GIB)
+
+        @staticmethod
+        def nvmlDeviceGetTemperature(handle, sensor):
+            return 45
+
+        @staticmethod
+        def nvmlDeviceGetPowerUsage(handle):
+            return 55_000
+
+    peak_calls = []
+
+    def _boom_peak(idx):
+        peak_calls.append(idx)
+        return 4 * GIB
+
+    monkeypatch.setitem(sys.modules, "pynvml", _FakeNVML)
+    monkeypatch.setattr(_ram_stats, "_resolve_active_cuda_index", lambda: 0)
+    monkeypatch.setattr(torch.cuda, "is_initialized", lambda: False)
+    monkeypatch.setattr(torch.cuda, "max_memory_allocated", _boom_peak)
+
+    try:
+        stats = get_gpu_stats()
+        assert stats is not None
+        assert stats["vram_peak_bytes"] is None
+        assert peak_calls == [], "max_memory_allocated must NOT be called before CUDA is initialized"
+
+        # Once CUDA is initialized, peak IS queried
+        monkeypatch.setattr(torch.cuda, "is_initialized", lambda: True)
+        stats2 = get_gpu_stats()
+        assert stats2 is not None
+        assert stats2["vram_peak_bytes"] == 4 * GIB
+        assert peak_calls == [0]
+    finally:
+        reset_gpu_stats_cache()
+
+
+def test_gpu_stats_nvml_recovery_after_failure_with_cooldown(monkeypatch):
+    """Regression: all-query NVML failure invalidates handle, backs off ~30s, then re-inits cleanly."""
+    from types import SimpleNamespace
+    import _ram_stats
+
+    reset_gpu_stats_cache()
+    state = {"fail": False, "init_calls": 0, "now": 100.0}
+
+    class _FlakyNVML:
+        NVML_TEMPERATURE_GPU = 0
+
+        @staticmethod
+        def nvmlInit():
+            state["init_calls"] += 1
+
+        @staticmethod
+        def nvmlDeviceGetHandleByIndex(idx):
+            return f"h-{state['init_calls']}"
+
+        @staticmethod
+        def nvmlDeviceGetName(handle):
+            return "RTX 5090"
+
+        @staticmethod
+        def nvmlDeviceGetEnforcedPowerLimit(handle):
+            return 575_000
+
+        @staticmethod
+        def nvmlDeviceGetUtilizationRates(handle):
+            if state["fail"]:
+                raise RuntimeError("NVML_ERROR_UNINITIALIZED")
+            return SimpleNamespace(gpu=50, memory=30)
+
+        @staticmethod
+        def nvmlDeviceGetMemoryInfo(handle):
+            if state["fail"]:
+                raise RuntimeError("NVML_ERROR_UNINITIALIZED")
+            return SimpleNamespace(used=8 * GIB, total=32 * GIB)
+
+        @staticmethod
+        def nvmlDeviceGetTemperature(handle, sensor):
+            if state["fail"]:
+                raise RuntimeError("NVML_ERROR_UNINITIALIZED")
+            return 55
+
+        @staticmethod
+        def nvmlDeviceGetPowerUsage(handle):
+            if state["fail"]:
+                raise RuntimeError("NVML_ERROR_UNINITIALIZED")
+            return 200_000
+
+    monkeypatch.setitem(sys.modules, "pynvml", _FlakyNVML)
+    monkeypatch.setattr(_ram_stats, "_resolve_active_cuda_index", lambda: 0)
+    monkeypatch.setattr(_ram_stats.time, "monotonic", lambda: state["now"])
+
+    try:
+        # Initial healthy poll
+        g1 = get_gpu_stats()
+        assert g1 is not None and g1["util_pct"] == 50
+        assert state["init_calls"] == 1
+
+        # Simulate GPU reset / external nvmlShutdown(): all 4 queries fail
+        state["fail"] = True
+        assert get_gpu_stats() is None
+        assert _ram_stats._NVML_HANDLE is None
+        assert _ram_stats._NVML_INIT_DONE is False
+
+        # During 30s cooldown: must NOT spam nvmlInit()
+        state["fail"] = False
+        state["now"] += 10.0
+        assert get_gpu_stats() is None
+        assert state["init_calls"] == 1
+
+        # After cooldown elapses: re-initializes and recovers!
+        state["now"] += 25.0
+        g_rec = get_gpu_stats()
+        assert g_rec is not None and g_rec["util_pct"] == 50
+        assert state["init_calls"] == 2
+    finally:
+        reset_gpu_stats_cache()
