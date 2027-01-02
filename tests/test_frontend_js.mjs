@@ -1096,6 +1096,24 @@ const statusExt = registered["shini_nodes.status_ui"];
     vid.dispatch("seeked");
     assert.equal(bar._mmApi.readout.textContent, "f48 / 311");
 
+    // Regression: unchanged readout textContent must NOT be rewritten (avoids MutationObserver childList spin loop)
+    // and mutations targeting inside .mm-trim-bar are ignored.
+    const obsPre = observers[observers.length - 1];
+    let textWrites = 0;
+    let storedText = bar._mmApi.readout.textContent;
+    Object.defineProperty(bar._mmApi.readout, "textContent", {
+        configurable: true,
+        get() { return storedText; },
+        set(v) { textWrites += 1; storedText = String(v); },
+    });
+    obsPre.cb();
+    obsPre.cb([{ target: bar._mmApi.readout }]);
+    obsPre.cb([{ target: bar }]);
+    assert.equal(textWrites, 0, "expected zero redundant textContent writes on unchanged frame");
+    vid.currentTime = 2.5;
+    vid.dispatch("seeked");
+    assert.equal(textWrites, 1, "expected exactly one textContent write when frame actually changed");
+
     // Swapping <video> inside prevEl rebuilds trim bar bound to the new <video> (no detached video ref)
     const obs = observers[observers.length - 1];
     vid.remove();

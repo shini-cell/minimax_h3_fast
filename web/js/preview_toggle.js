@@ -408,7 +408,10 @@ function ensureLoadVideoTrimBar(element, node) {
         const fps = resolveFps();
         const f = Math.max(0, Math.round((Number(video.currentTime) || 0) * fps));
         const tot = resolveTotalFrames(fps);
-        readout.textContent = tot > 0 ? `f${f} / ${tot}` : `f${f}`;
+        const next = tot > 0 ? `f${f} / ${tot}` : `f${f}`;
+        if (readout.textContent !== next) {
+            readout.textContent = next;
+        }
     };
 
     const step = (delta) => {
@@ -495,7 +498,24 @@ function observePreviewVolume(element, widget, node) {
         if (element.dataset) {
             element.dataset.minimaxVolObserved = "1";
         }
-        const obs = new MutationObserver(() => {
+        const isInsideTrimBar = (target) => {
+            let cur = target;
+            while (cur && cur !== element) {
+                if (cur.className === "mm-trim-bar" || cur.classList?.contains?.("mm-trim-bar")) {
+                    return true;
+                }
+                cur = cur.parentElement || cur.parentNode || null;
+            }
+            return false;
+        };
+        const obs = new MutationObserver((records) => {
+            if (
+                Array.isArray(records) &&
+                records.length > 0 &&
+                records.every((r) => isInsideTrimBar(r?.target))
+            ) {
+                return;
+            }
             applyDefaultVideoVolume(element);
             ensureLoadVideoTrimBar(element, node);
         });
